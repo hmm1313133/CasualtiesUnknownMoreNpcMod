@@ -1,0 +1,19 @@
+{
+    "npc.patrol_scout.name": "Patrol Scout",
+    "npc.patrol_scout.desc": "A hostile scout that patrols along a set route. Detects and pursues intruders within range.",
+
+    "npc.guard_sentinel.name": "Guard Sentinel",
+    "npc.guard_sentinel.desc": "A heavily armored sentinel that guards a fixed area. Tough but slow.",
+
+    "npc.wanderer_drifter.name": "Wanderer Drifter",
+    "npc.wanderer_drifter.desc": "A neutral drifter that wanders aimlessly. Will not attack unless provoked.",
+
+    "npc.hunter_stalker.name": "Hunter Stalker",
+    "npc.hunter_stalker.desc": "A relentless stalker that actively hunts the player across long distances.",
+
+    "npc.defensive_warden.name": "Defensive Warden",
+    "npc.defensive_warden.desc": "A passive warden that holds its ground. Counterattacks when provoked.",
+
+    "npc.friendly_companion.name": "Friendly Companion",
+    "npc.friendly_companion.desc": "A friendly NPC that follows the player and provides company."
+}

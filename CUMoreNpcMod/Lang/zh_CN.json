@@ -1,0 +1,19 @@
+{
+    "npc.patrol_scout.name": "巡逻侦察兵",
+    "npc.patrol_scout.desc": "沿固定路线巡逻的敌方侦察兵。会在检测范围内追击入侵者。",
+
+    "npc.guard_sentinel.name": "守卫哨兵",
+    "npc.guard_sentinel.desc": "在固定区域守卫的重甲哨兵。防御高但移动缓慢。",
+
+    "npc.wanderer_drifter.name": "游荡流浪者",
+    "npc.wanderer_drifter.desc": "在区域内随机游荡的中立NPC。除非被激怒，否则不会主动攻击。",
+
+    "npc.hunter_stalker.name": "猎杀追踪者",
+    "npc.hunter_stalker.desc": "会跨越长距离主动追猎玩家的无情追踪者。",
+
+    "npc.defensive_warden.name": "防御看守者",
+    "npc.defensive_warden.desc": "驻守原地的被动型NPC。被攻击后会进行反击。",
+
+    "npc.friendly_companion.name": "友好同伴",
+    "npc.friendly_companion.desc": "跟随玩家的友好NPC，提供陪伴。"
+}
