@@ -122,6 +122,9 @@ public sealed class NpcCombatHandler
 
     /// <summary>
     /// 尝试攻击目标Body。如果目标在攻击范围内且冷却完成，调用原生Attack()。
+    /// 
+    /// 原生Attack()只检测BlockGround和BuildingEntity碰撞，不检测Body limb。
+    /// 因此NPC攻击玩家时，原生Attack负责动画/音效/朝向，伤害由本方法直接施加到玩家limb。
     /// </summary>
     public bool TryAttack(Body target)
     {
@@ -130,18 +133,13 @@ public sealed class NpcCombatHandler
         var dist = Vector2.Distance(_npcBody.transform.position, target.transform.position);
         if (dist > _attackRange) return false;
 
-        // 设置视线朝向目标，使原生Attack()的射线检测能命中
-        // 限制Y差避免仰视/俯视
         var npcPos = (Vector2)_npcBody.transform.position;
         var clampedY = Mathf.Clamp(target.transform.position.y, npcPos.y - 1.5f, npcPos.y + 1.5f);
         _npcBody.targetLookPos = new Vector3(target.transform.position.x, clampedY, 0f);
 
-        // 确保面向目标方向：游戏用isRight决定朝向，targetLookPos.x与NPC位置比较触发SwitchDir
-        // SwitchDir在Body.Update中自动检查：isRight && targetLookPos.x < pos.x 时翻转
-
         _cooldownTimer = _attackCooldown;
 
-        // 使用原生Attack() - 自动播放动画/音效/朝向/射线命中
+        // 使用原生Attack() - 播放动画/音效/朝向/击中方块
         var atk = new AttackInfo
         {
             damage = _attackDamage,
@@ -164,10 +162,55 @@ public sealed class NpcCombatHandler
         }
         catch (System.Exception ex)
         {
-            Plugin.Log.LogWarning($"[NpcCombat] Attack failed: {ex.Message}");
+            Plugin.Log.LogWarning($"[NpcCombat] Attack anim failed: {ex.Message}");
+        }
+
+        // 直接对目标limb造成伤害（原生Attack不检测Body limb碰撞）
+        try
+        {
+            DamageTargetLimbs(target, atk);
+        }
+        catch (System.Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcCombat] DamageTargetLimbs failed: {ex.Message}");
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// 通过射线检测命中目标的limb并造成伤害。
+    /// 逻辑与NpcEntityPatches.Body_Attack_Patch一致（玩家攻击NPC的镜像实现）。
+    /// </summary>
+    private void DamageTargetLimbs(Body target, AttackInfo atk)
+    {
+        var origin = (Vector2)_npcBody.limbs[1].transform.position;
+        var dir = ((Vector2)_npcBody.targetLookPos - origin).normalized;
+        if (dir == Vector2.zero) return;
+
+        var hits = Physics2D.RaycastAll(origin, dir, atk.distance);
+        foreach (var hit in hits)
+        {
+            if (hit.transform == _npcBody.transform) continue;
+            if (!Utils.GetBody(hit.transform.gameObject, out var hitBody)) continue;
+            if (hitBody != target) continue;
+            if (!hitBody.alive) continue;
+
+            var limb = Body.LimbFromObject(hit.transform.gameObject, hit.point);
+            if (limb == null) continue;
+
+            var armor = limb.GetArmorReduction();
+            limb.DamageWearables(0.4f);
+            limb.skinHealth -= atk.damage * 0.6f / armor;
+            limb.muscleHealth -= atk.damage * 0.6f / armor;
+            limb.pain += atk.damage * 0.4f / armor;
+            limb.bleedAmount += atk.damage * 0.15f / armor;
+            hitBody.adrenaline += 50f;
+            target.Ragdoll();
+
+            Sound.Play("gore3", target.transform.position);
+            break;
+        }
     }
 }
 

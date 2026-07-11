@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using BepInEx.Logging;
+using CUMoreNpcMod.Behavior;
 using CUMoreNpcMod.Core;
 using UnityEngine;
 
@@ -125,7 +126,10 @@ public static class NpcSpawnManager
     {
         _log?.LogInfo($"[NpcSpawnManager] World unloading, cleaning up {NpcController.Count} NPCs...");
         NpcController.DestroyAll();
+        NpcEntityFactory.ClearPrefab();
+        NpcPathfinder.ClearCache();
         _worldReady = false;
+        _checkTimer = 0f;
     }
 
     /// <summary>

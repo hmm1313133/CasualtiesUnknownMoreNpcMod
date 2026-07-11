@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using CUMoreNpcMod.Core;
+using CUMoreNpcMod.Patches;
 using UnityEngine;
 
 namespace CUMoreNpcMod.Behavior;
@@ -149,7 +150,15 @@ public abstract class NpcBehaviorBase
         if (HasMoveTarget && State != NpcState.Attack && State != NpcState.Idle)
             FollowPath(dt);
         else
+        {
             NpcBody.moveDir = Vector2.zero;
+            NpcNativeSuppressor.SetCrouchRequested(NpcBody, false);
+        }
+
+        // 看向玩家：FollowPath会设置targetLookPos为移动方向，
+        // 如果能看到玩家则覆盖为玩家位置（ Chase/Investigate/Patrol等状态均适用）
+        if (Senses.CanSeePlayer && State is not NpcState.Idle)
+            SetLookAt(Senses.LastKnownPlayerPos);
 
         // Chase状态中如果玩家在攻击范围内，也尝试攻击（提高攻击欲望）
         if (State is NpcState.Chase or NpcState.Investigate)
@@ -287,16 +296,20 @@ public abstract class NpcBehaviorBase
     // ─── 移动辅助 ───
 
     /// <summary>
-    /// 让NPC面向目标方向。游戏Body.Update中SwitchDir需要moveDir.x!=0才触发。
-    /// 设一个微小moveDir.x值触发朝向切换但不实际移动。
+    /// 让NPC面向目标方向并翻转朝向。
+    /// 直接调用SwitchDir()确保立即翻转，不依赖moveDir触发HandleVisuals中的SwitchDir
+    /// （因为Tick()会在TickState后将moveDir清零，导致HandleVisuals的SwitchDir条件不满足）。
     /// </summary>
     protected void FaceTarget(Vector2 target)
     {
         var pos = (Vector2)NpcBody.transform.position;
         var dir = Mathf.Sign(target.x - pos.x);
         if (dir == 0f) dir = 1f;
-        // 微小值触发SwitchDir但不产生实际移动
-        NpcBody.moveDir = new Vector2(dir * 0.01f, 0f);
+
+        // 直接翻转朝向：dir>0需要isRight=true，dir<0需要isRight=false
+        if ((dir > 0 && !NpcBody.isRight) || (dir < 0 && NpcBody.isRight))
+            NpcBody.SwitchDir();
+
         SetLookAt(target);
     }
 
@@ -398,18 +411,24 @@ public abstract class NpcBehaviorBase
         var wantJump = false;
 
         var mask = NpcPathfinder.GroundMask;
-        var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.2f, mask);
+        // 站立碰撞体高度≈5.0，中心在pos，上半身延伸约2.6格
+        var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.6f, mask);
 
-        // 卡墙检测
-        if (NpcBody.grounded && Mathf.Abs(NpcBody.rb.velocity.x) < 0.3f && hasHeadroom)
+        // 低矮天花板检测：站立碰撞体上半身(2.6格)被阻挡 -> 蹲下通过
+        // 蹲下碰撞体上半身仅约1.35格，能通过更矮的通道
+        var ceilingLow = !hasHeadroom;
+        NpcNativeSuppressor.SetCrouchRequested(NpcBody, ceilingLow);
+
+        // 卡墙检测（蹲下时不跳，避免撞天花板）
+        if (NpcBody.grounded && Mathf.Abs(NpcBody.rb.velocity.x) < 0.3f && hasHeadroom && !ceilingLow)
         {
             var wallCheck = Physics2D.Raycast(pos, Vector2.right * horizontalDir, 0.7f, mask);
             if (wallCheck)
                 wantJump = true;
         }
 
-        // 目标更高
-        if (heightDiff > 0.5f && NpcBody.grounded && hasHeadroom)
+        // 目标更高（蹲下时不跳，避免撞天花板）
+        if (heightDiff > 0.5f && NpcBody.grounded && hasHeadroom && !ceilingLow)
             wantJump = true;
 
         // 蹬墙攀爬

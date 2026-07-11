@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using CUMoreNpcMod.Patches;
 using UnityEngine;
 
 namespace CUMoreNpcMod.Behavior;
@@ -24,6 +25,12 @@ public static class NpcPathfinder
     private const int MaxEdgeDistance = 8;      // 最大边水平距离（格）
     private const int MaxJumpArcSamples = 8;     // 跳跃弧线采样点数（24->8）
     private const float LandingMargin = 0.6f;
+
+    // ─── 碰撞体高度常量（运行时日志确认：origColSize.y≈5.0, edgeRadius=0.1） ───
+    // 站立碰撞体高度: 5.0 + 2*0.1 = 5.2 -> 需要5格空气
+    // 蹲下碰撞体高度: 2.5 + 2*0.1 = 2.7 -> 需要3格空气
+    private const int StandingClearance = 5;
+    private const int CrouchClearance = 3;
 
     // ─── 缓存的LayerMask（消除string查找开销） ───
     private static int _groundMask = -1;
@@ -187,9 +194,29 @@ public static class NpcPathfinder
 
         public bool IsAir(int wx, int wy) => !IsSolid(wx, wy);
 
+        /// <summary>
+        /// 站立可通行：角色碰撞体高度约5格(origColSize.y≈5.0, 运行时日志确认)，
+        /// 需要上方5格空气 + 下方1格实心地面。
+        /// </summary>
         public bool IsStandable(int wx, int wy)
         {
-            return !IsSolid(wx, wy) && !IsSolid(wx, wy + 1) && IsSolid(wx, wy - 1);
+            if (!IsSolid(wx, wy - 1)) return false;  // 地面
+            for (var i = 0; i < StandingClearance; i++)
+                if (IsSolid(wx, wy + i)) return false;
+            return true;
+        }
+
+        /// <summary>
+        /// 蹲下可通行：蹲下碰撞体高度约2.5格(col.size.y*0.5)，
+        /// 需要3格空气(ceil(2.5+0.2 edgeRadius)) + 1格实心地面。
+        /// 蹲下是站立的超集：3格空气<5格，因此蹲下能通过更矮的通道。
+        /// </summary>
+        public bool IsCrouchStandable(int wx, int wy)
+        {
+            if (!IsSolid(wx, wy - 1)) return false;  // 地面
+            for (var i = 0; i < CrouchClearance; i++)
+                if (IsSolid(wx, wy + i)) return false;
+            return true;
         }
     }
 
@@ -220,9 +247,19 @@ public static class NpcPathfinder
         {
             for (var y = minY; y <= maxY; y++)
             {
-                if (!bitmap.IsStandable(x, y)) continue;
-                if (IsKeyNode(bitmap, x, y, startBlock, goalBlock))
+                var standable = bitmap.IsStandable(x, y);
+                var crouchStandable = bitmap.IsCrouchStandable(x, y);
+                if (!standable && !crouchStandable) continue;
+
+                if (!standable && crouchStandable)
+                {
+                    // 蹲下专用位置（低矮通道内部）- 始终作为关键节点
                     surfacePoints.Add(new Vector2Int(x, y));
+                }
+                else if (IsKeyNode(bitmap, x, y, startBlock, goalBlock))
+                {
+                    surfacePoints.Add(new Vector2Int(x, y));
+                }
             }
         }
 
@@ -257,6 +294,11 @@ public static class NpcPathfinder
 
         // 平台边缘
         if (leftStandable != rightStandable) return true;
+
+        // 蹲下通道入口/出口：相邻位置是蹲下专用（有低矮天花板）
+        var leftCrouchOnly = bitmap.IsCrouchStandable(x - 1, y) && !bitmap.IsStandable(x - 1, y);
+        var rightCrouchOnly = bitmap.IsCrouchStandable(x + 1, y) && !bitmap.IsStandable(x + 1, y);
+        if (leftCrouchOnly || rightCrouchOnly) return true;
 
         // 高低差拐角
         if (leftStandable && rightStandable)
@@ -332,6 +374,13 @@ public static class NpcPathfinder
                 graph.AddEdge(i, j, PathAction.Walk, cost);
                 graph.AddEdge(j, i, PathAction.Walk, cost);
             }
+            else if (CanCrouchWalkBetween(bitmap, a, b))
+            {
+                // 蹲下行走：速度减半 + 额外代价
+                var cost = CrouchWalkPenalty + Mathf.Abs(dx) / GetCrouchSpeedEstimate();
+                graph.AddEdge(i, j, PathAction.Crouch, cost);
+                graph.AddEdge(j, i, PathAction.Crouch, cost);
+            }
             return;
         }
 
@@ -374,10 +423,30 @@ public static class NpcPathfinder
 
     private static bool CanWalkBetween(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b)
     {
+        // 端点必须可正常站立（5格空气）
+        if (!bitmap.IsStandable(a.x, a.y) || !bitmap.IsStandable(b.x, b.y)) return false;
+
         var step = b.x > a.x ? 1 : -1;
         for (var x = a.x + step; x != b.x; x += step)
         {
             if (!bitmap.IsStandable(x, a.y)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// 蹲下行走验证：所有位置需3格空气（蹲下碰撞体高度2.7格）。
+    /// 当正常行走(CanWalkBetween)因天花板过低(3-4格空气)失败时，尝试蹲下行走。
+    /// </summary>
+    private static bool CanCrouchWalkBetween(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b)
+    {
+        // 端点必须至少可蹲下站立（3格空气）
+        if (!bitmap.IsCrouchStandable(a.x, a.y) || !bitmap.IsCrouchStandable(b.x, b.y)) return false;
+
+        var step = b.x > a.x ? 1 : -1;
+        for (var x = a.x + step; x != b.x; x += step)
+        {
+            if (!bitmap.IsCrouchStandable(x, a.y)) return false;
         }
         return true;
     }
@@ -575,7 +644,9 @@ public static class NpcPathfinder
     private const float JumpPenalty = 0.5f;
     private const float FallPenalty = 0.3f;
     private const float WallClimbPenalty = 0.8f;
+    private const float CrouchWalkPenalty = 0.3f;  // 蹲下行走额外代价（速度减半+起身过渡）
     private static float GetWalkSpeedEstimate() => 6f;
+    private static float GetCrouchSpeedEstimate() => 3f;  // 蹲下速度约为行走的一半
 
     // ─── 物理参数获取 ───
     private static float GetJumpSpeed(Body? body)
@@ -600,7 +671,9 @@ public static class NpcPathfinder
     {
         var world = WorldGeneration.world;
         if (world == null) return false;
-        if (!IsAir(blockPos) || !IsAir(blockPos + new Vector2Int(0, 1))) return false;
+        // 站立需要5格空气（碰撞体高度≈5.0）
+        for (var i = 0; i < StandingClearance; i++)
+            if (!IsAir(blockPos + new Vector2Int(0, i))) return false;
         if (!IsAir(blockPos + new Vector2Int(0, -1))) return true;
         var worldPos = world.BlockToWorldPos(blockPos + new Vector2Int(0, -1));
         var col = Physics2D.OverlapPoint(worldPos, GroundMask);
@@ -724,7 +797,7 @@ public static class NpcPathfinder
 
 // ─── 路径步骤与动作枚举 ───
 
-public enum PathAction { Walk, Jump, Drop, WallClimb }
+public enum PathAction { Walk, Jump, Drop, WallClimb, Crouch }
 
 public readonly struct PathStep
 {
@@ -850,6 +923,7 @@ public sealed class NpcPathFollower
     {
         _path.Clear();
         _currentIndex = 0;
+        NpcNativeSuppressor.SetCrouchRequested(_body, false);
     }
 
     public bool Tick(float dt, float speedMult = 1f)
@@ -857,6 +931,7 @@ public sealed class NpcPathFollower
         if (IsFinished)
         {
             _body.moveDir = Vector2.zero;
+            NpcNativeSuppressor.SetCrouchRequested(_body, false);
             return false;
         }
 
@@ -919,6 +994,9 @@ public sealed class NpcPathFollower
         if (horizontalDir == 0f) horizontalDir = 1f;
         var heightDiff = target.y - pos.y;
 
+        // 蹲下状态管理：根据当前动作设置/清除蹲下请求
+        NpcNativeSuppressor.SetCrouchRequested(_body, step.Action == PathAction.Crouch);
+
         switch (step.Action)
         {
             case PathAction.Walk:
@@ -932,6 +1010,9 @@ public sealed class NpcPathFollower
                 break;
             case PathAction.WallClimb:
                 ExecuteWallClimb(horizontalDir, heightDiff, pos);
+                break;
+            case PathAction.Crouch:
+                ExecuteCrouch(horizontalDir, pos, dt);
                 break;
         }
 
@@ -949,12 +1030,27 @@ public sealed class NpcPathFollower
         _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
     }
 
+    /// <summary>
+    /// 蹲下行走：与ExecuteWalk相同的移动逻辑，但通过NpcNativeSuppressor
+    /// 设置crouching=true，游戏原生HandlePhysics会自动缩小碰撞体高度至一半
+    /// （col.size.y = origColSize.y * 0.5），使NPC能通过1格高通道。
+    /// 速度由游戏自动降低（actualMaxSpeed = maxSpeed * 0.5 when crouchAmount=1）。
+    /// </summary>
+    private void ExecuteCrouch(float horizontalDir, Vector2 pos, float dt)
+    {
+        var currentX = _body.moveDir.x;
+        var newX = Mathf.Lerp(currentX, horizontalDir, dt * 10f);
+        if (Mathf.Abs(newX) < 0.05f) newX = horizontalDir;
+        _body.moveDir = new Vector2(newX, 0f);
+        _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
+    }
+
     private void ExecuteJump(float horizontalDir, float heightDiff, Vector2 pos)
     {
         _body.moveDir = new Vector2(horizontalDir, 0f);
         _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
 
-        var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.2f, NpcPathfinder.GroundMask);
+        var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.6f, NpcPathfinder.GroundMask);
 
         if (_body.grounded && hasHeadroom)
         {
@@ -987,7 +1083,7 @@ public sealed class NpcPathFollower
             _body.moveDir = new Vector2(horizontalDir, 0f);
             if (_body.grounded)
             {
-                var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.2f, NpcPathfinder.GroundMask);
+                var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.6f, NpcPathfinder.GroundMask);
                 if (hasHeadroom) { try { _body.Jump(); } catch { } }
             }
         }
@@ -1023,10 +1119,12 @@ public sealed class NpcPathFollower
         return (_cachedRightWall, _cachedLeftWall);
     }
 
-    /// <summary>探路射线：检测前方微地形凸起，自动小跳（每3帧1次）。</summary>
+    /// <summary>探路射线：检测前方微地形凸起，自动小跳（每3帧1次）。蹲下时不跳（避免撞天花板）。</summary>
     private void ProbeRayMicroJump(Vector2 pos, float horizontalDir)
     {
         if (!_body.grounded || horizontalDir == 0f) return;
+        // 蹲下中不跳跃（低矮通道内跳跃会撞天花板）
+        if (_body.crouchAmount > 0.3f) return;
 
         var mask = NpcPathfinder.GroundMask;
         var dir = new Vector2(horizontalDir, 0f);
@@ -1034,7 +1132,7 @@ public sealed class NpcPathFollower
         var frontHit = Physics2D.Raycast(pos, dir, 0.5f, mask);
         if (frontHit)
         {
-            var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.2f, mask);
+            var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.6f, mask);
             if (hasHeadroom) { try { _body.Jump(); } catch { } }
         }
     }
