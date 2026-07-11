@@ -181,8 +181,7 @@ public sealed class NpcController : MonoBehaviour
     public void OnHit()
     {
         Behavior?.OnHit();
-        // 原生limb伤害已在Body_Attack_Patch中处理
-        // 这里检查是否应该死亡
+        Plugin.Log.LogInfo($"[NpcController] OnHit: brainHealth={Body.brainHealth:F1}, bloodVolume={Body.bloodVolume:F1}, bloodOxygen={Body.bloodOxygen:F1}, bloodPressure={Body.bloodPressure:F1}, shock={Body.shock:F1}, consciousness={Body.consciousness:F1}");
         CheckDeath();
     }
 
@@ -216,6 +215,8 @@ public sealed class NpcController : MonoBehaviour
     {
         if (Body == null) { _instances.Remove(this); return; }
         if (!Body.alive && !_deadHandled) { OnNpcDeath(); _deadHandled = true; }
+        if (!Body.alive && _deadHandled && _cleanupTimer == 0f)
+            Plugin.Log.LogInfo($"[NpcController] NPC dead! brainHealth={Body.brainHealth:F1}, bloodVolume={Body.bloodVolume:F1}, dismembered[0]={Body.limbs[0]?.dismembered}, dismembered[2]={Body.limbs[2]?.dismembered}");
 
         // 活体NPC维护
         if (Body.alive)

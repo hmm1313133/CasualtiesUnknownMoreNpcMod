@@ -66,6 +66,8 @@ public static class NpcEntityPatches
                 targetBody.adrenaline += 50f;
                 targetBody.Ragdoll();
 
+                Plugin.Log.LogInfo($"[Attack] Hit NPC: limb.isHead={limb.isHead}, damage={atk.damage:F1}, armor={armor:F1}, brainHealth={targetBody.brainHealth:F1}, bloodVolume={targetBody.bloodVolume:F1}, internalBleeding={targetBody.internalBleeding:F1}, bleedAmount={limb.bleedAmount:F1}, pain={limb.pain:F1}");
+
                 Sound.Play("gore3", targetBody.transform.position);
 
                 // 通知NPC行为系统被攻击

@@ -36,6 +36,9 @@ public static class NpcNativeSuppressor
     private static PropertyInfo? _currentWeightMoveMultProp;
     private static PropertyInfo? _bleedingSpeedMultProp;
 
+    // 调试日志节流
+    private static float _lastDebugLogTime;
+
     // ─── 蹲下请求（由NpcPathFollower设置） ───
     // 路径跟随器在执行Crouch动作时将Body加入此集合，
     // HandlePhysics Postfix据此允许crouching=true，让原生系统处理碰撞体缩小。
@@ -186,6 +189,9 @@ public static class NpcNativeSuppressor
         {
             if (!IsNpc(__instance)) return;
 
+            try
+            {
+
             // ── 简化血液循环（替代被跳过的HandleCirculation） ──
 
             // bloodOxygen 直接跟随 bloodVolume（bloodVolumePercentage=0.5+bloodVolume/200 有0.5偏移，不适合）
@@ -223,6 +229,23 @@ public static class NpcNativeSuppressor
 
             // ── 阻止"回光返照"（TryLastStand会恢复brainHealth到75-90） ──
             __instance.triedRollingLastStand = true;
+
+            // ── 调试日志（每0.5秒一次） ──
+            if (Time.time - _lastDebugLogTime > 0.5f && __instance.brainHealth < 100f)
+            {
+                _lastDebugLogTime = Time.time;
+                Plugin.Log.LogInfo($"[HandleBody Postfix] brainHealth={__instance.brainHealth:F1}, bloodVolume={__instance.bloodVolume:F1}, bloodOxygen={__instance.bloodOxygen:F1}, bloodPressure={__instance.bloodPressure:F1}, shock={__instance.shock:F1}, consciousness={__instance.consciousness:F1}, standing={__instance.standing}, internalBleeding={__instance.internalBleeding:F1}");
+            }
+
+            }
+            catch (System.Exception ex)
+            {
+                if (Time.time - _lastDebugLogTime > 1f)
+                {
+                    _lastDebugLogTime = Time.time;
+                    Plugin.Log.LogError($"[HandleBody Postfix] Exception: {ex.Message}\n{ex.StackTrace}");
+                }
+            }
         }
     }
 
