@@ -35,6 +35,7 @@ public static class NpcNativeSuppressor
     private static PropertyInfo? _currentTempMoveMultProp;
     private static PropertyInfo? _currentWeightMoveMultProp;
     private static PropertyInfo? _bleedingSpeedMultProp;
+    private static PropertyInfo? _bleedClottingSpeedProp;
     private static PropertyInfo? _thirstBloodPressureProp;
 
     // ─── 蹲下请求（由NpcPathFollower设置） ───
@@ -61,11 +62,13 @@ public static class NpcNativeSuppressor
         body.GetComponent<NpcEntityFactory.NpcMarker>() != null);
 
     /// <summary>
-    /// 通过反射设置原生HandlePeriodicChecks中管理但被跳过的关键属性。
-    /// 这些属性默认0f，不设置会导致严重的系统故障：
+    /// 通过反射设置原生HandlePeriodicChecks中管理但被跳过的关键属性（均为private set）。
+    /// 对照原生Awake() + Start() + HandlePeriodicChecks()初始化的所有属性。
+    /// 不设置会导致严重的系统故障：
     /// - currentTemperatureMovementMult=0 -> legSpeedMult=0 -> 无法移动
     /// - currentWeightMovementMult=0 -> legSpeedMult=0 -> 无法移动
-    /// - bleedingSpeedMultiplier=0 -> totalBleedSpeed永远为0
+    /// - bleedingSpeedMultiplier=0 -> bleedSpeedMult=0 -> 外出血不扣血
+    /// - bleedClottingSpeed=0 -> bleedAmount永不凝血 -> 无限失血
     /// - thirstBloodPressure=0 -> bloodPressure计算为0 -> 触发纤颤 -> 全部NPC死亡
     /// </summary>
     private static void EnsureMoveMults(Body body)
@@ -76,13 +79,15 @@ public static class NpcNativeSuppressor
             _currentWeightMoveMultProp = typeof(Body).GetProperty("currentWeightMovementMult");
         if (_bleedingSpeedMultProp == null)
             _bleedingSpeedMultProp = typeof(Body).GetProperty("bleedingSpeedMultiplier");
+        if (_bleedClottingSpeedProp == null)
+            _bleedClottingSpeedProp = typeof(Body).GetProperty("bleedClottingSpeed");
         if (_thirstBloodPressureProp == null)
             _thirstBloodPressureProp = typeof(Body).GetProperty("thirstBloodPressure");
 
         _currentTempMoveMultProp?.SetValue(body, 1f);
         _currentWeightMoveMultProp?.SetValue(body, 1f);
         _bleedingSpeedMultProp?.SetValue(body, 1f);
-        // thirstBloodPressure=1f（与原生Start一致），否则bloodPressure计算为0
+        _bleedClottingSpeedProp?.SetValue(body, 0.025f);
         _thirstBloodPressureProp?.SetValue(body, 1f);
         body.overEncumberance = 0f;
     }
@@ -180,19 +185,20 @@ public static class NpcNativeSuppressor
 
     /// <summary>
     /// 放行原生HandleBody，让NPC享受原生的：
-    /// - 失血: bloodVolume -= IntBleedingClamped() * dt * 0.0057
+    /// - 失血: bloodVolume -= IntBleedingClamped() * dt * 0.0057（内出血）
     /// - 疼痛->休克: averagePain > 99 -> shock=100 -> Ragdoll
     /// - 意识计算: 基于bloodOxygen/bloodPressure/brainHealth/pain等
     /// - shock衰减: shock -= dt * 10 (conscious时)
     /// - brainHealth自愈: +0.003/s
     /// - Ragdoll触发: standing && (!conscious || shock>10) -> Ragdoll
     ///
+    /// 外出血失血和凝血由Limb.Update()原生处理（bloodVolume -= bleedAmount * bleedSpeedMult * dt），
+    /// 不需要在Postfix中手动模拟。
     /// bloodOxygen/bloodPressure/brainHealth 由HandleCirculation原生管理（已放行）。
     /// Postfix只补充原生不做的：
-    /// 1. 外出血失血（原生只从internalBleeding扣血，不从bleedAmount扣）
-    /// 2. 凝血（原生HandleBody不衰减bleedAmount）
-    /// 3. 重置饥饿/口渴/疲劳（防止NPC饿死）
-    /// 4. 阻止回光返照
+    /// 1. internalBleeding 衰减（原生只有0.045/s太慢）
+    /// 2. 重置饥饿/口渴/疲劳（防止NPC饿死）
+    /// 3. 阻止回光返照
     /// </summary>
     [HarmonyPatch(typeof(Body), "HandleBody")]
     public static class HandleBody_Patch
@@ -202,19 +208,6 @@ public static class NpcNativeSuppressor
         {
             if (!IsNpc(__instance)) return;
             if (!__instance.alive) return;
-
-            // ── 外出血失血（原生HandleBody只从internalBleeding扣血，不从bleedAmount扣） ──
-            float externalBleed = 0f;
-            foreach (var limb in __instance.limbs)
-            {
-                if (limb == null || limb.dismembered) continue;
-                externalBleed += limb.bleedAmount;
-                // 凝血：bleedAmount 衰减
-                if (limb.bleedAmount > 0f)
-                    limb.bleedAmount = Mathf.Max(0f, limb.bleedAmount - Time.deltaTime * 1f);
-            }
-            __instance.bloodVolume -= externalBleed * Time.deltaTime * 0.05f;
-            __instance.bloodVolume = Mathf.Clamp(__instance.bloodVolume, 0f, 200f);
 
             // ── internalBleeding 衰减（原生只有0.045/s太慢，加快到2/s） ──
             __instance.internalBleeding = Mathf.Max(0f,

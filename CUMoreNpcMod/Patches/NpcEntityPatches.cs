@@ -54,10 +54,10 @@ public static class NpcEntityPatches
                 limb.skinHealth -= atk.damage * 0.6f / armor;
                 limb.muscleHealth -= atk.damage * 0.6f / armor;
                 limb.pain += atk.damage * 0.4f / armor;
-                limb.bleedAmount += atk.damage * 0.5f / armor;
+                limb.bleedAmount += atk.damage * 0.3f / armor;
 
                 // 内出血（原生HandleBody从internalBleeding扣血）
-                targetBody.internalBleeding += atk.damage * 0.5f / armor;
+                targetBody.internalBleeding += atk.damage * 0.3f / armor;
 
                 targetBody.adrenaline += 50f;
                 targetBody.Ragdoll();

@@ -186,22 +186,49 @@ public static class NpcEntityFactory
 
     private static void ResetVitals(Body body)
     {
+        // ── 核心生命体征（字段默认值 + Start()设置） ──
         body.brainHealth = 100f;
         body.bloodVolume = 100f;
         body.bloodOxygen = 100f;
         body.bloodPressure = 120f;
         body.heartRate = 70f;
+        body.respiratoryRate = 100f;
         body.stamina = 100f;
-        body.hunger = 100f;
-        body.thirst = 100f;
-        body.energy = 100f;
-        body.temperature = 37f;
-        body.happiness = 50f;
-        body.adrenaline = 0f;
-        body.sicknessAmount = 0f;
         body.consciousness = 100f;
         body.shock = 0f;
+        body.adrenaline = 0f;
+        body.energy = 100f;
+        body.hunger = 100f;
+        body.thirst = 100f;
+        body.temperature = 37f;
+        body.happiness = 50f;
+        body.sicknessAmount = 0f;
         body.radiationSickness = 0f;
+
+        // ── 血液循环系统（Start() + 字段默认值） ──
+        body.bloodVesselSize = 1f;       // 字段默认1f
+        body.bloodViscosity = 0f;        // 字段默认0f
+        body.fibrillationProgress = 0f;  // 字段默认0f
+        body.fibrillationForced = false;
+        body.heartRatePressureOffset = 0f;
+        body.strokeAmount = 0f;
+        body.hemothorax = 0f;
+        body.septicShock = 0f;
+        body.painShock = 0f;
+        body.traumaAmount = 0f;
+        body.internalBleeding = 0f;
+        body.venomTotal = 0f;
+        body.venomCurrent = 0f;
+        body.lastStandTime = -10000f;    // Start()设置
+
+        // ── 状态标志 ──
+        body.liquidRagdollBar = 1f;      // Awake()设置
+        body.wetness = 0f;
+        body.dirtyness = 0f;
+        body.hearingLoss = 0f;
+        body.caffeinated = 0f;
+        body.brainGrowSickness = 0f;
+        body.weightOffset = 0f;
     }
 
     // ─── NPC实例化 ───
