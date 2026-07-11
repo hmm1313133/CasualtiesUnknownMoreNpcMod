@@ -120,7 +120,3 @@ dotnet build CUMoreNpcMod/CUMoreNpcMod.csproj
 | F7 | 强制生成3个NPC |
 | F8 | 清理所有NPC |
 | F9 | 打印当前NPC状态 |
-
-## License
-
-MIT
