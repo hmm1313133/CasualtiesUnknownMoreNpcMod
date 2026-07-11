@@ -57,7 +57,8 @@ public static class NpcEntityPatches
                 limb.bleedAmount += atk.damage * 0.15f / armor;
 
                 // 内出血（原生HandleBody从internalBleeding扣血：bloodVolume -= IntBleedingClamped() * dt * 0.0057）
-                targetBody.internalBleeding += atk.damage * 0.5f / armor;
+                // IntBleedingClamped上限25，所以>25的部分无效。每次攻击加15*0.15=2.25，足够启动失血链
+                targetBody.internalBleeding += atk.damage * 0.15f / armor;
 
                 // 头部命中直接损伤脑健康（原生Limb.ImpactDamage用0.04~0.12f）
                 if (limb.isHead)

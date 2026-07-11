@@ -192,17 +192,14 @@ public sealed class NpcController : MonoBehaviour
     {
         if (_deadHandled) return;
 
-        // 头部或下躯干被截肢 -> 死亡
+        // 头部或下躯干被截肢 -> 立即死亡
         if (Body.limbs[0] != null && Body.limbs[0].dismembered)
             Body.brainHealth = 0f;
         if (Body.limbs[2] != null && Body.limbs[2].dismembered)
             Body.brainHealth = 0f;
 
-        // 血量过低 -> 死亡
-        if (Body.bloodVolume < 20f)
-            Body.brainHealth = 0f;
-
         // brainHealth <= 0 -> alive变为false（alive是只读属性: brainHealth > 0f）
+        // 失血/缺氧导致的brainHealth下降由HandleBody Postfix处理
         if (Body.brainHealth <= 0f && Body.alive)
         {
             Body.Ragdoll();

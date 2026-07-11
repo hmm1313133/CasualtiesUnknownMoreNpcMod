@@ -188,37 +188,52 @@ public static class NpcNativeSuppressor
         public static void Postfix(Body __instance)
         {
             if (!IsNpc(__instance)) return;
+            // 死亡后不再处理血液循环
+            if (!__instance.alive) return;
 
             try
             {
 
             // ── 简化血液循环（替代被跳过的HandleCirculation） ──
 
-            // bloodOxygen 直接跟随 bloodVolume（bloodVolumePercentage=0.5+bloodVolume/200 有0.5偏移，不适合）
+            // bloodOxygen 快速跟随 bloodVolume
             var targetOxygen = Mathf.Clamp01(__instance.bloodVolume / 100f) * 100f;
             __instance.bloodOxygen = Mathf.MoveTowards(
-                __instance.bloodOxygen, targetOxygen, Time.deltaTime * 0.75f);
+                __instance.bloodOxygen, targetOxygen, Time.deltaTime * 5f);
             __instance.bloodOxygen = Mathf.Clamp(__instance.bloodOxygen, 0f, 100f);
 
             // brainHealth 随 bloodOxygen 下降（缺氧性脑损伤）
-            // 原生用 /600f（极慢，适合玩家长期模拟），NPC用 /100f加速战斗节奏
             if (__instance.bloodOxygen < 80f && !__instance.brainDying)
                 __instance.brainHealth -= Time.deltaTime * (80f - __instance.bloodOxygen) / 100f;
             if (__instance.brainDying)
                 __instance.brainHealth -= Time.deltaTime * 1.5f;
+            __instance.brainHealth = Mathf.Clamp(__instance.brainHealth, 0f, 100f);
 
-            // bloodPressure 随 bloodVolume 下降（影响意识计算+isCriticallyDying判断）
+            // bloodPressure 随 bloodVolume 下降
             __instance.bloodPressure = 120f * Mathf.Clamp01(__instance.bloodVolume / 100f);
 
-            // ── 外出血失血（原生HandleBody只从internalBleeding扣血，不从bleedAmount扣） ──
-            // 速率0.01：以damage=25为例，bleedAmount≈3.75，失血≈2.25/s，约12秒致命（单次中等攻击）
+            // ── 外出血失血 + 凝血 ──
+            // bleedAmount 每帧衰减（凝血），否则只增不减会无限累积
             float externalBleed = 0f;
             foreach (var limb in __instance.limbs)
             {
-                if (limb != null && !limb.dismembered)
-                    externalBleed += limb.bleedAmount;
+                if (limb == null || limb.dismembered) continue;
+                externalBleed += limb.bleedAmount;
+                // 凝血：bleedAmount 以 0.5/s 速率衰减
+                limb.bleedAmount = Mathf.Max(0f, limb.bleedAmount - Time.deltaTime * 0.5f);
             }
             __instance.bloodVolume -= externalBleed * Time.deltaTime * 0.01f;
+
+            // ── 血液再生（HandleCirculation被跳过，原生的bloodVolume MoveTowards不会执行） ──
+            __instance.bloodVolume = Mathf.MoveTowards(
+                __instance.bloodVolume, 100f, Time.deltaTime * 0.035f);
+
+            // ── Clamp bloodVolume ──
+            __instance.bloodVolume = Mathf.Clamp(__instance.bloodVolume, 0f, 200f);
+
+            // ── internalBleeding 衰减（HandleBody原生只有缓慢衰减0.045/s，太慢） ──
+            __instance.internalBleeding = Mathf.Max(0f,
+                __instance.internalBleeding - Time.deltaTime * 1f);
 
             // ── 防止饥饿/脱水/疲劳（HandleBody会衰减这些值） ──
             __instance.hunger = 100f;
@@ -230,11 +245,11 @@ public static class NpcNativeSuppressor
             // ── 阻止"回光返照"（TryLastStand会恢复brainHealth到75-90） ──
             __instance.triedRollingLastStand = true;
 
-            // ── 调试日志（每0.5秒一次） ──
+            // ── 调试日志（每0.5秒一次，仅brainHealth<100时） ──
             if (Time.time - _lastDebugLogTime > 0.5f && __instance.brainHealth < 100f)
             {
                 _lastDebugLogTime = Time.time;
-                Plugin.Log.LogInfo($"[HandleBody Postfix] brainHealth={__instance.brainHealth:F1}, bloodVolume={__instance.bloodVolume:F1}, bloodOxygen={__instance.bloodOxygen:F1}, bloodPressure={__instance.bloodPressure:F1}, shock={__instance.shock:F1}, consciousness={__instance.consciousness:F1}, standing={__instance.standing}, internalBleeding={__instance.internalBleeding:F1}");
+                Plugin.Log.LogInfo($"[HandleBody Postfix] brainHealth={__instance.brainHealth:F1}, bloodVolume={__instance.bloodVolume:F1}, bloodOxygen={__instance.bloodOxygen:F1}, bloodPressure={__instance.bloodPressure:F1}, shock={__instance.shock:F1}, consciousness={__instance.consciousness:F1}, standing={__instance.standing}, internalBleeding={__instance.internalBleeding:F1}, externalBleed={externalBleed:F1}");
             }
 
             }
