@@ -220,8 +220,8 @@ public sealed class NpcController : MonoBehaviour
         // 活体NPC维护
         if (Body.alive)
         {
-            // 维持站立状态（原生HandleBody被跳过，不会自动Ragdoll）
-            if (Body.conscious && !Body.standing)
+            // 维持站立状态（原生HandleBody现在运行，受伤时shock>10会Ragdoll）
+            if (Body.conscious && !Body.standing && Body.shock <= 10f)
             {
                 _standRetryTimer += Time.deltaTime;
                 if (_standRetryTimer >= 1f)
@@ -234,10 +234,6 @@ public sealed class NpcController : MonoBehaviour
             {
                 _standRetryTimer = 0f;
             }
-
-            // 维持意识（原生HandleBody被跳过，consciousness不会自然下降）
-            if (Body.consciousness < 80f) Body.consciousness = 100f;
-            if (Body.shock > 0f) Body.shock = 0f;
 
             // 检查死亡条件
             CheckDeath();

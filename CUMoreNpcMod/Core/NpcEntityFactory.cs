@@ -189,6 +189,7 @@ public static class NpcEntityFactory
         body.brainHealth = 100f;
         body.bloodVolume = 100f;
         body.bloodOxygen = 100f;
+        body.bloodPressure = 120f;
         body.heartRate = 70f;
         body.stamina = 100f;
         body.hunger = 100f;
