@@ -1,4 +1,5 @@
 using CUMoreNpcMod.Controller;
+using CUMoreNpcMod.Util;
 using HarmonyLib;
 using UnityEngine;
 
@@ -58,8 +59,48 @@ public static class NpcEntityPatches
                 targetBody.Ragdoll();
 
                 Sound.Play("gore3", targetBody.transform.position);
+
+                // 通知NPC行为系统被攻击
+                var npcCtrl = targetBody.GetComponent<NpcController>();
+                npcCtrl?.OnHit();
+
                 break;
             }
+        }
+    }
+
+    /// <summary>
+    /// 补丁：当鼠标悬停在 NPC Body 上时，显示 NPC 名称而非 "You"。
+    /// 游戏原生的 HandlePlayerHover 对所有 tag=="Player" 的碰撞体都显示 "You"，
+    /// 而 NPC 是从玩家对象克隆的，继承了 "Player" 标签。
+    /// </summary>
+    [HarmonyPatch(typeof(PlayerCamera), "HandlePlayerHover")]
+    public static class PlayerCamera_HandlePlayerHover_Patch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(PlayerCamera __instance, ref int ___cursor)
+        {
+            // 重新检测鼠标下的碰撞体（与 HandleWorldHover 逻辑一致）
+            var mouseWorld = Camera.main.ScreenToWorldPoint(Input.mousePosition);
+            var col = Physics2D.OverlapPoint(mouseWorld,
+                LayerMask.GetMask("Item", "Ground", "Descriptor", "Limb"));
+            if (!col)
+                col = Physics2D.OverlapPoint(mouseWorld, LayerMask.GetMask("Body"));
+
+            if (col != null && Utils.GetBody(col.gameObject, out var body))
+            {
+                var ctrl = body.GetComponent<NpcController>();
+                if (ctrl != null)
+                {
+                    var name = ctrl.Definition.DisplayName;
+                    var desc = I18n.Tr($"npc.{ctrl.Definition.Key}.desc");
+                    GlobalDark.main.SetTooltip((name, desc));
+                    ___cursor = 4;
+                    return false; // 跳过原生方法
+                }
+            }
+
+            return true; // 非 NPC，正常显示 "You"
         }
     }
 }

@@ -5,37 +5,94 @@ using UnityEngine;
 namespace CUMoreNpcMod.Behavior;
 
 /// <summary>
-/// NPC行为基类：基于游戏原生 Body.moveDir 驱动2D移动。
-/// 不直接修改Transform，而是设置 Body 的 moveDir/targetLookPos，
-/// 由 Body.Update() 自动处理物理移动和动画。
+/// NPC行为FSM状态枚举。
+/// </summary>
+public enum NpcState
+{
+    Idle,
+    Patrol,
+    Wander,
+    Follow,
+    Chase,
+    Attack,
+    Flee,
+    Investigate,
+    ReturnToAnchor,
+}
+
+/// <summary>
+/// NPC行为基类：集成寻路、感知、战斗、对话系统。
+/// 通过有限状态机(FSM)驱动行为，子类通过重写ConfigureFsm和TickState实现差异化行为。
+/// 
+/// 移动通过 NpcPathFollower + A*寻路设置 Body.moveDir，由游戏原生Body.FixedUpdate处理物理移动。
+/// 感知通过 NpcSenses 的 OverlapCircle + Linecast 检测玩家。
+/// 战斗通过 NpcCombatHandler 对玩家Limb造成伤害。
+/// 对话通过 NpcDialogueHandler 调用原生 Talker 组件。
 /// </summary>
 public abstract class NpcBehaviorBase
 {
+    // ─── 组件引用 ───
     protected readonly NpcDefinition Definition;
     protected readonly Body NpcBody;
-    protected readonly Body? PlayerBody;
+    protected readonly NpcSenses Senses;
+    protected readonly NpcCombatHandler Combat;
+    protected readonly NpcDialogueHandler Dialogue;
+    protected readonly NpcPathFollower PathFollower;
 
-    protected Vector2 CurrentTarget;
+    // ─── 状态 ───
+    public NpcState State { get; protected set; } = NpcState.Idle;
     protected float StateTimer;
-    protected int PathIndex;
-    protected List<Vector2> PathPoints = new();
     protected Vector2 AnchorPoint;
-    protected float WanderRadius = 10f;
-    protected float AttackCooldown;
+    protected float WanderRadius;
+    protected List<Vector2> PatrolPoints = new();
+    protected int PatrolIndex;
+    protected Vector2 CurrentMoveTarget;
+    protected bool HasMoveTarget;
 
-    protected NpcBehaviorBase(NpcDefinition def, Body npcBody, Body? playerBody)
+    // ─── 配置（子类设置） ───
+    /// <summary>是否在检测到敌人时主动追击</summary>
+    protected bool AggressiveOnDetect = true;
+    /// <summary>是否在低血量时逃跑</summary>
+    protected bool FleeWhenLowHealth;
+    /// <summary>逃跑的血量阈值百分比</summary>
+    protected float FleeHealthPercent = 0.3f;
+    /// <summary>是否在失去目标后搜索最后位置</summary>
+    protected bool InvestigateLastPos = true;
+    /// <summary>是否返回锚点</summary>
+    protected bool ReturnToAnchor = true;
+
+    private float _repathTimer;
+    private const float RepathInterval = 1.5f;
+    private bool _wasAggro;
+
+    // ─── CanReachDirectly节流（避免每帧调用Physics2D） ───
+    private float _directReachTimer;
+    private bool _cachedDirectReach;
+    private const float DirectReachCheckInterval = 0.3f;
+
+    protected NpcBehaviorBase(NpcDefinition def, Body npcBody)
     {
         Definition = def;
         NpcBody = npcBody;
-        PlayerBody = playerBody;
+        Senses = new NpcSenses(npcBody, def.DetectionRange);
+        Combat = new NpcCombatHandler(npcBody, def.AttackRange, def.AttackDamage);
+        Dialogue = new NpcDialogueHandler(npcBody, def.Key);
+        PathFollower = new NpcPathFollower(npcBody, def.MoveSpeed);
         AnchorPoint = npcBody.transform.position;
-        CurrentTarget = AnchorPoint;
+        CurrentMoveTarget = AnchorPoint;
     }
+
+    // ─── 公共接口 ───
 
     public void SetPathPoints(IEnumerable<Vector2> pts)
     {
-        PathPoints = new List<Vector2>(pts);
-        if (PathPoints.Count > 0) { PathIndex = 0; CurrentTarget = PathPoints[0]; }
+        PatrolPoints = new List<Vector2>(pts);
+        if (PatrolPoints.Count > 0)
+        {
+            PatrolIndex = 0;
+            CurrentMoveTarget = PatrolPoints[0];
+            HasMoveTarget = true;
+        }
     }
 
     public void SetAnchor(Vector2 anchor, float radius)
@@ -44,220 +101,371 @@ public abstract class NpcBehaviorBase
         WanderRadius = radius;
     }
 
-    public abstract void Tick(float dt);
+    /// <summary>
+    /// NPC生成时调用，触发生成对话。
+    /// </summary>
+    public void OnSpawn()
+    {
+        Dialogue.OnEvent("spawn");
+    }
 
-    protected void MoveTowards(Vector2 target, float speedMult = 1f)
+    /// <summary>
+    /// NPC被玩家攻击时调用。触发被击对话和防御行为激怒。
+    /// 关键：设置 _wasAggro=true 使状态机进入 Investigate/Chase 流程。
+    /// </summary>
+    public virtual void OnHit()
+    {
+        Dialogue.OnEvent("hit");
+
+        // 被攻击时获取玩家位置
+        var player = PlayerCamera.main?.body;
+        if (player != null)
+            Senses.AlertTo(player.transform.position);
+
+        // 标记为已激怒，使状态机进入 Investigate 而非 ReturnToDefault
+        _wasAggro = true;
+
+        // Defensive行为在被攻击时激怒
+        if (this is DefensiveBehavior defensive)
+            defensive.Provocate();
+    }
+
+    /// <summary>
+    /// 每帧Tick：更新感知、战斗冷却、对话，然后执行状态逻辑。
+    /// </summary>
+    public void Tick(float dt)
+    {
+        Senses.Tick(dt);
+        Combat.Tick(dt);
+        Dialogue.Tick(dt);
+
+        // 检测状态转换
+        UpdateStateTransitions(dt);
+
+        // 执行当前状态
+        TickState(dt);
+
+        // 沿路径移动（Attack/Idle状态停止移动）
+        if (HasMoveTarget && State != NpcState.Attack && State != NpcState.Idle)
+            FollowPath(dt);
+        else
+            NpcBody.moveDir = Vector2.zero;
+
+        // Chase状态中如果玩家在攻击范围内，也尝试攻击（提高攻击欲望）
+        if (State is NpcState.Chase or NpcState.Investigate)
+        {
+            var player = PlayerCamera.main?.body;
+            if (player != null && player.alive && Senses.CanSeePlayer)
+            {
+                var dist = Vector2.Distance(NpcBody.transform.position, player.transform.position);
+                if (dist <= Definition.AttackRange)
+                {
+                    SetLookAt(player.transform.position);
+                    Combat.TryAttack(player);
+                }
+            }
+        }
+    }
+
+    // ─── 状态转换逻辑 ───
+
+    protected virtual void UpdateStateTransitions(float dt)
+    {
+        StateTimer += dt;
+        var canSee = Senses.CanSeePlayer;
+        var dist = Senses.DistanceToPlayer;
+
+        // 被激怒后即使看不到玩家，只要有记忆就追击
+        var aggroRange = _wasAggro ? Definition.DetectionRange * 1.5f : Definition.DetectionRange;
+
+        // 检测到玩家
+        if (canSee && dist < aggroRange)
+        {
+            if (!_wasAggro)
+            {
+                _wasAggro = true;
+                Dialogue.OnEvent("alert");
+            }
+
+            if (ShouldFlee())
+            {
+                ChangeState(NpcState.Flee);
+            }
+            else if (AggressiveOnDetect && Definition.Faction == NpcFaction.Hostile)
+            {
+                // 敌对NPC：追击+攻击
+                if (dist <= Definition.AttackRange)
+                    ChangeState(NpcState.Attack);
+                else
+                    ChangeState(NpcState.Chase);
+            }
+            else if (_wasAggro && WasProvoked())
+            {
+                // 被激怒的中立NPC（如Defensive被攻击后）也会追击
+                if (dist <= Definition.AttackRange)
+                    ChangeState(NpcState.Attack);
+                else
+                    ChangeState(NpcState.Chase);
+            }
+            else if (Definition.Faction == NpcFaction.Neutral)
+            {
+                if (ShouldFleeFromHostile())
+                    ChangeState(NpcState.Flee);
+            }
+        }
+        else
+        {
+            // 失去视线但有记忆 -> 调查最后已知位置
+            if (_wasAggro && Senses.HasMemory && InvestigateLastPos)
+            {
+                ChangeState(NpcState.Investigate);
+            }
+            else if (!Senses.HasMemory)
+            {
+                // 记忆也消失了，返回默认行为
+                _wasAggro = false;
+                ReturnToDefaultBehavior();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 返回默认行为状态（由子类实现）。
+    /// </summary>
+    protected abstract void ReturnToDefaultBehavior();
+
+    /// <summary>
+    /// 子类实现的状态特定逻辑。
+    /// </summary>
+    protected abstract void TickState(float dt);
+
+    /// <summary>
+    /// 是否应该逃跑（低血量）。
+    /// </summary>
+    protected virtual bool ShouldFlee()
+    {
+        if (!FleeWhenLowHealth) return false;
+        var healthPercent = NpcBody.brainHealth / 100f;
+        return healthPercent < FleeHealthPercent;
+    }
+
+    /// <summary>
+    /// 是否被激怒（由Defensive等子类重写）。
+    /// </summary>
+    protected virtual bool WasProvoked() => false;
+
+    /// <summary>
+    /// 中立NPC是否应该从敌对玩家逃跑。
+    /// </summary>
+    protected virtual bool ShouldFleeFromHostile() => false;
+
+    /// <summary>
+    /// 状态切换。
+    /// </summary>
+    protected virtual void ChangeState(NpcState newState)
+    {
+        if (State == newState) return;
+        State = newState;
+        StateTimer = 0f;
+        HasMoveTarget = false;
+        PathFollower.Clear();
+
+        switch (newState)
+        {
+            case NpcState.Chase:
+                Dialogue.OnEvent("chase");
+                break;
+            case NpcState.Attack:
+                Dialogue.OnEvent("attack");
+                break;
+            case NpcState.Flee:
+                Dialogue.OnEvent("flee");
+                break;
+        }
+    }
+
+    // ─── 移动辅助 ───
+
+    /// <summary>
+    /// 让NPC面向目标方向。游戏Body.Update中SwitchDir需要moveDir.x!=0才触发。
+    /// 设一个微小moveDir.x值触发朝向切换但不实际移动。
+    /// </summary>
+    protected void FaceTarget(Vector2 target)
+    {
+        var pos = (Vector2)NpcBody.transform.position;
+        var dir = Mathf.Sign(target.x - pos.x);
+        if (dir == 0f) dir = 1f;
+        // 微小值触发SwitchDir但不产生实际移动
+        NpcBody.moveDir = new Vector2(dir * 0.01f, 0f);
+        SetLookAt(target);
+    }
+
+    /// <summary>
+    /// 设置NPC视线方向。游戏原生用targetLookPos旋转躯干/手臂和决定朝向(SwitchDir)。
+    /// </summary>
+    protected void SetLookDirection(float horizontalDir)
+    {
+        var pos = (Vector2)NpcBody.transform.position;
+        NpcBody.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
+    }
+
+    /// <summary>
+    /// 设置NPC视线朝向目标位置（如玩家）。用于攻击/追击时精确瞄准。
+    /// 限制Y差值避免极端仰视/俯视 - 游戏用targetLookPos.y旋转躯干和手臂。
+    /// </summary>
+    protected void SetLookAt(Vector2 target)
+    {
+        var pos = (Vector2)NpcBody.transform.position;
+        // 限制Y差在±1.5格内，避免大幅仰视/俯视
+        var clampedY = Mathf.Clamp(target.y, pos.y - 1.5f, pos.y + 1.5f);
+        NpcBody.targetLookPos = new Vector3(target.x, clampedY, 0f);
+    }
+
+    /// <summary>
+    /// 沿路径跟随移动。优先LOS直扑，其次A*路点寻路，最后fallback直接移动。
+    /// </summary>
+    protected void FollowPath(float dt)
+    {
+        _repathTimer += dt;
+
+        // Chase/Investigate状态：优先LOS直扑（节流到每0.3s检查1次）
+        if (State is NpcState.Chase or NpcState.Investigate && HasMoveTarget)
+        {
+            _directReachTimer += dt;
+            if (_directReachTimer >= DirectReachCheckInterval)
+            {
+                _directReachTimer = 0f;
+                var npcPos = (Vector2)NpcBody.transform.position;
+                _cachedDirectReach = NpcPathfinder.CanReachDirectly(npcPos, CurrentMoveTarget, NpcBody);
+            }
+
+            if (_cachedDirectReach)
+            {
+                // LOS无遮挡且可达 -> 直接冲
+                PathFollower.Clear();
+                MoveDirectly(CurrentMoveTarget, GetSpeedMultiplier());
+                return;
+            }
+        }
+
+        // 路径完成或需要重算
+        var repathInterval = State is NpcState.Chase or NpcState.Investigate ? 0.5f : RepathInterval;
+        if (PathFollower.IsFinished || _repathTimer >= repathInterval)
+        {
+            _repathTimer = 0f;
+            if (HasMoveTarget)
+            {
+                var path = NpcPathfinder.FindPath(NpcBody.transform.position, CurrentMoveTarget, NpcBody);
+                if (path.Count > 0)
+                    PathFollower.SetPath(path);
+                else
+                {
+                    // 寻路失败，直接朝目标移动（fallback）
+                    MoveDirectly(CurrentMoveTarget, GetSpeedMultiplier());
+                    return;
+                }
+            }
+        }
+
+        PathFollower.ResetRepathTimer();
+        if (!PathFollower.Tick(dt, GetSpeedMultiplier()))
+        {
+            // 路径完成
+            HasMoveTarget = false;
+        }
+    }
+
+    /// <summary>
+    /// 直接朝目标移动（无寻路，用于短距离或fallback）。
+    /// 包含卡墙跳跃和蹬墙攀爬检测。
+    /// </summary>
+    protected void MoveDirectly(Vector2 target, float speedMult = 1f)
     {
         var pos = (Vector2)NpcBody.transform.position;
         var dir = target - pos;
         var dist = dir.magnitude;
-        if (dist < 0.5f) { NpcBody.moveDir = Vector2.zero; return; }
+        if (dist < 0.5f)
+        {
+            NpcBody.moveDir = Vector2.zero;
+            return;
+        }
         dir.Normalize();
-        NpcBody.moveDir = dir;
-        NpcBody.targetLookPos = target;
-        NpcBody.maxSpeed = Definition.MoveSpeed * speedMult;
+        var horizontalDir = Mathf.Sign(dir.x);
+        NpcBody.moveDir = new Vector2(dir.x, 0f);
+        SetLookDirection(horizontalDir);
+
+        var heightDiff = target.y - pos.y;
+        var wantJump = false;
+
+        var mask = NpcPathfinder.GroundMask;
+        var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.2f, mask);
+
+        // 卡墙检测
+        if (NpcBody.grounded && Mathf.Abs(NpcBody.rb.velocity.x) < 0.3f && hasHeadroom)
+        {
+            var wallCheck = Physics2D.Raycast(pos, Vector2.right * horizontalDir, 0.7f, mask);
+            if (wallCheck)
+                wantJump = true;
+        }
+
+        // 目标更高
+        if (heightDiff > 0.5f && NpcBody.grounded && hasHeadroom)
+            wantJump = true;
+
+        // 蹬墙攀爬
+        if (!NpcBody.grounded && heightDiff > 0.5f)
+        {
+            var rightWall = Physics2D.Raycast(pos, Vector2.right, 0.8f, mask);
+            var leftWall = Physics2D.Raycast(pos, Vector2.left, 0.8f, mask);
+            if (rightWall || leftWall)
+            {
+                var wallDir = rightWall ? 1f : -1f;
+                NpcBody.moveDir = new Vector2(wallDir, 0f);
+                wantJump = true;
+            }
+        }
+
+        if (wantJump)
+        {
+            try { NpcBody.Jump(); }
+            catch { }
+        }
     }
 
-    protected void StopMove() => NpcBody.moveDir = Vector2.zero;
+    /// <summary>
+    /// 获取当前速度倍率（由子类重写以实现不同速度）。
+    /// </summary>
+    protected virtual float GetSpeedMultiplier() => 1f;
 
-    protected bool IsPlayerInRange(float range)
-        => PlayerBody != null && Vector2.Distance(NpcBody.transform.position, PlayerBody.transform.position) <= range;
+    /// <summary>
+    /// 设置移动目标并触发寻路。
+    /// </summary>
+    protected void SetMoveTarget(Vector2 target)
+    {
+        CurrentMoveTarget = target;
+        HasMoveTarget = true;
+        _repathTimer = RepathInterval; // 立即触发寻路
+    }
 
-    protected float DistanceToPlayer => PlayerBody != null
-        ? Vector2.Distance(NpcBody.transform.position, PlayerBody.transform.position)
-        : float.MaxValue;
-
+    /// <summary>
+    /// 在锚点附近生成随机点。
+    /// </summary>
     protected Vector2 RandomPointAroundAnchor()
     {
         var a = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
-        var r = UnityEngine.Random.Range(1f, WanderRadius);
+        var r = UnityEngine.Random.Range(2f, WanderRadius);
         return AnchorPoint + new Vector2(Mathf.Cos(a) * r, Mathf.Sin(a) * r);
     }
 
-    protected void TryAttackPlayer(float damage)
+    /// <summary>
+    /// 朝远离玩家的方向逃跑。
+    /// </summary>
+    protected Vector2 GetFleePosition()
     {
-        if (PlayerBody == null || AttackCooldown > 0) return;
-        AttackCooldown = 2f;
-        var limb = PlayerBody.limbs[UnityEngine.Random.Range(0, PlayerBody.limbs.Length)];
-        var armor = limb.GetArmorReduction();
-        limb.DamageWearables(0.4f);
-        limb.skinHealth -= damage / armor;
-        limb.muscleHealth -= damage / armor;
-        limb.pain += damage * 0.6f / armor;
-        limb.bleedAmount += damage * 0.2f / armor;
-        PlayerBody.adrenaline += 60f;
-        PlayerBody.stamina = 100f;
-        PlayerBody.Ragdoll();
-        Sound.Play("gore3", NpcBody.transform.position);
-    }
-}
-
-public sealed class PatrolBehavior : NpcBehaviorBase
-{
-    private const float WpThreshold = 1.5f;
-    public PatrolBehavior(NpcDefinition d, Body n, Body? p) : base(d, n, p) { }
-
-    public override void Tick(float dt)
-    {
-        AttackCooldown -= dt;
-        if (PathPoints.Count == 0) { StopMove(); return; }
-
-        if (IsPlayerInRange(Definition.DetectionRange) && Definition.Faction == NpcFaction.Hostile)
-        {
-            CurrentTarget = PlayerBody!.transform.position;
-            MoveTowards(CurrentTarget, 1.5f);
-            if (DistanceToPlayer <= Definition.AttackRange) TryAttackPlayer(Definition.AttackDamage);
-            return;
-        }
-
-        if (Vector2.Distance(NpcBody.transform.position, CurrentTarget) < WpThreshold)
-        {
-            PathIndex = (PathIndex + 1) % PathPoints.Count;
-            CurrentTarget = PathPoints[PathIndex];
-        }
-        MoveTowards(CurrentTarget, 1f);
-    }
-}
-
-public sealed class GuardBehavior : NpcBehaviorBase
-{
-    private bool _returning;
-    public GuardBehavior(NpcDefinition d, Body n, Body? p) : base(d, n, p) { }
-
-    public override void Tick(float dt)
-    {
-        AttackCooldown -= dt;
-        if (IsPlayerInRange(Definition.DetectionRange) && Definition.Faction == NpcFaction.Hostile)
-        {
-            _returning = false;
-            CurrentTarget = PlayerBody!.transform.position;
-            MoveTowards(CurrentTarget, 1f);
-            if (DistanceToPlayer <= Definition.AttackRange) TryAttackPlayer(Definition.AttackDamage);
-            return;
-        }
-
-        var distToAnchor = Vector2.Distance(NpcBody.transform.position, AnchorPoint);
-        if (distToAnchor > WanderRadius * 0.5f || _returning)
-        {
-            _returning = true;
-            MoveTowards(AnchorPoint, 0.8f);
-            if (distToAnchor < 1f) _returning = false;
-        }
-        else
-        {
-            StateTimer -= dt;
-            if (StateTimer <= 0 || Vector2.Distance(NpcBody.transform.position, CurrentTarget) < 1f)
-            {
-                CurrentTarget = RandomPointAroundAnchor();
-                StateTimer = UnityEngine.Random.Range(3f, 6f);
-            }
-            MoveTowards(CurrentTarget, 0.5f);
-        }
-    }
-}
-
-public sealed class WanderBehavior : NpcBehaviorBase
-{
-    public WanderBehavior(NpcDefinition d, Body n, Body? p) : base(d, n, p) { }
-    public override void Tick(float dt)
-    {
-        StateTimer -= dt;
-        if (StateTimer <= 0 || Vector2.Distance(NpcBody.transform.position, CurrentTarget) < 1.5f)
-        {
-            CurrentTarget = RandomPointAroundAnchor();
-            StateTimer = UnityEngine.Random.Range(2f, 5f);
-        }
-        MoveTowards(CurrentTarget, 0.7f);
-    }
-}
-
-public sealed class HunterBehavior : NpcBehaviorBase
-{
-    public HunterBehavior(NpcDefinition d, Body n, Body? p) : base(d, n, p) { }
-    public override void Tick(float dt)
-    {
-        AttackCooldown -= dt;
-        if (PlayerBody == null || DistanceToPlayer > Definition.DetectionRange)
-        {
-            StateTimer -= dt;
-            if (StateTimer <= 0 || Vector2.Distance(NpcBody.transform.position, CurrentTarget) < 1f)
-            {
-                CurrentTarget = RandomPointAroundAnchor();
-                StateTimer = UnityEngine.Random.Range(2f, 4f);
-            }
-            MoveTowards(CurrentTarget, 0.6f);
-            return;
-        }
-        CurrentTarget = PlayerBody.transform.position;
-        MoveTowards(CurrentTarget, 1.2f);
-        if (DistanceToPlayer <= Definition.AttackRange) TryAttackPlayer(Definition.AttackDamage);
-    }
-}
-
-public sealed class DefensiveBehavior : NpcBehaviorBase
-{
-    private bool _provoked;
-    private float _provTimer;
-    public DefensiveBehavior(NpcDefinition d, Body n, Body? p) : base(d, n, p) { }
-
-    public void Provocate(float dur = 10f) { _provoked = true; _provTimer = dur; }
-
-    public override void Tick(float dt)
-    {
-        AttackCooldown -= dt;
-        if (_provoked)
-        {
-            _provTimer -= dt;
-            if (_provTimer <= 0) { _provoked = false; return; }
-            if (PlayerBody != null && DistanceToPlayer <= Definition.DetectionRange * 1.5f)
-            {
-                CurrentTarget = PlayerBody.transform.position;
-                MoveTowards(CurrentTarget, 1f);
-                if (DistanceToPlayer <= Definition.AttackRange) TryAttackPlayer(Definition.AttackDamage);
-            }
-        }
-        else
-        {
-            StateTimer -= dt;
-            if (StateTimer <= 0 || Vector2.Distance(NpcBody.transform.position, CurrentTarget) < 1f)
-            {
-                CurrentTarget = RandomPointAroundAnchor();
-                StateTimer = UnityEngine.Random.Range(5f, 10f);
-            }
-            MoveTowards(CurrentTarget, 0.3f);
-        }
-    }
-}
-
-public sealed class FollowerBehavior : NpcBehaviorBase
-{
-    private const float FollowDist = 4f;
-    private const float StopDist = 2.5f;
-    public FollowerBehavior(NpcDefinition d, Body n, Body? p) : base(d, n, p) { }
-
-    public override void Tick(float dt)
-    {
-        if (PlayerBody == null) { StopMove(); return; }
-        var d = DistanceToPlayer;
-        if (d > FollowDist) MoveTowards(PlayerBody.transform.position, 1f);
-        else if (d > StopDist) MoveTowards(PlayerBody.transform.position, 0.5f);
-        else StopMove();
-    }
-}
-
-public static class NpcBehaviorFactory
-{
-    public static NpcBehaviorBase Create(NpcDefinition def, Body npc, Body? player)
-    {
-        return def.Behavior switch
-        {
-            NpcBehaviorType.Patrol => new PatrolBehavior(def, npc, player),
-            NpcBehaviorType.Guard => new GuardBehavior(def, npc, player),
-            NpcBehaviorType.Wander => new WanderBehavior(def, npc, player),
-            NpcBehaviorType.Hunter => new HunterBehavior(def, npc, player),
-            NpcBehaviorType.Defensive => new DefensiveBehavior(def, npc, player),
-            NpcBehaviorType.Follower => new FollowerBehavior(def, npc, player),
-            _ => new WanderBehavior(def, npc, player),
-        };
+        var pos = (Vector2)NpcBody.transform.position;
+        var playerPos = Senses.LastKnownPlayerPos;
+        var fleeDir = (pos - playerPos).normalized;
+        if (fleeDir == Vector2.zero) fleeDir = UnityEngine.Random.insideUnitCircle.normalized;
+        return pos + fleeDir * 15f;
     }
 }

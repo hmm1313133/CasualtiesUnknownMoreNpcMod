@@ -2,18 +2,64 @@
     "npc.patrol_scout.name": "Patrol Scout",
     "npc.patrol_scout.desc": "A hostile scout that patrols along a set route. Detects and pursues intruders within range.",
 
+    "npc.patrol_scout.talk.spawn": "Position secured...",
+    "npc.patrol_scout.talk.idle": "All clear.",
+    "npc.patrol_scout.talk.alert": "Intruder spotted!",
+    "npc.patrol_scout.talk.chase": "You won't escape!",
+    "npc.patrol_scout.talk.attack": "Take this!",
+    "npc.patrol_scout.talk.flee": "Need to fall back!",
+    "npc.patrol_scout.talk.hit": "Argh!",
+
     "npc.guard_sentinel.name": "Guard Sentinel",
     "npc.guard_sentinel.desc": "A heavily armored sentinel that guards a fixed area. Tough but slow.",
+
+    "npc.guard_sentinel.talk.spawn": "Guard post established.",
+    "npc.guard_sentinel.talk.idle": "Stay vigilant.",
+    "npc.guard_sentinel.talk.alert": "Intruder! Intercept!",
+    "npc.guard_sentinel.talk.chase": "No crossing the perimeter!",
+    "npc.guard_sentinel.talk.attack": "Eliminate the intruder!",
+    "npc.guard_sentinel.talk.flee": "Falling back to regroup!",
+    "npc.guard_sentinel.talk.hit": "Ugh!",
 
     "npc.wanderer_drifter.name": "Wanderer Drifter",
     "npc.wanderer_drifter.desc": "A neutral drifter that wanders aimlessly. Will not attack unless provoked.",
 
+    "npc.wanderer_drifter.talk.spawn": "Another day...",
+    "npc.wanderer_drifter.talk.idle": "This place ain't bad.",
+    "npc.wanderer_drifter.talk.alert": "Who's there?!",
+    "npc.wanderer_drifter.talk.flee": "Run!",
+    "npc.wanderer_drifter.talk.hit": "Ah!",
+
     "npc.hunter_stalker.name": "Hunter Stalker",
     "npc.hunter_stalker.desc": "A relentless stalker that actively hunts the player across long distances.",
+
+    "npc.hunter_stalker.talk.spawn": "Hunting grounds locked.",
+    "npc.hunter_stalker.talk.idle": "Scent of prey...",
+    "npc.hunter_stalker.talk.alert": "Found you.",
+    "npc.hunter_stalker.talk.chase": "Nowhere to run.",
+    "npc.hunter_stalker.talk.attack": "Terminated!",
+    "npc.hunter_stalker.talk.flee": "Lucky... this time.",
+    "npc.hunter_stalker.talk.hit": "Tch...",
 
     "npc.defensive_warden.name": "Defensive Warden",
     "npc.defensive_warden.desc": "A passive warden that holds its ground. Counterattacks when provoked.",
 
+    "npc.defensive_warden.talk.spawn": "Warden stationed.",
+    "npc.defensive_warden.talk.idle": "All quiet.",
+    "npc.defensive_warden.talk.provoked": "You dare attack me?!",
+    "npc.defensive_warden.talk.alert": "What-- counterattack!",
+    "npc.defensive_warden.talk.chase": "You won't get away!",
+    "npc.defensive_warden.talk.attack": "You brought this on yourself!",
+    "npc.defensive_warden.talk.flee": "Need to survive...",
+    "npc.defensive_warden.talk.hit": "You!",
+
     "npc.friendly_companion.name": "Friendly Companion",
-    "npc.friendly_companion.desc": "A friendly NPC that follows the player and provides company."
+    "npc.friendly_companion.desc": "A friendly NPC that follows the player and provides company.",
+
+    "npc.friendly_companion.talk.spawn": "Hey, I'll come with you!",
+    "npc.friendly_companion.talk.idle": "Nice scenery around here.",
+    "npc.friendly_companion.talk.alert": "Careful, something's up!",
+    "npc.friendly_companion.talk.chase": "Wait, let me help!",
+    "npc.friendly_companion.talk.attack": "Take that!",
+    "npc.friendly_companion.talk.hit": "Ow!"
 }

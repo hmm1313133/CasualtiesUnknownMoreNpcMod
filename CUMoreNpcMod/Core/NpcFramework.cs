@@ -18,37 +18,37 @@ public static class NpcCatalog
             "patrol_scout", I18n.Tr("npc.patrol_scout.name"),
             NpcBehaviorType.Patrol, NpcFaction.Hostile,
             spawnWeight: 10, minCount: 1, maxCount: 3,
-            moveSpeed: 4f, detectionRange: 20f, attackRange: 2f, attackDamage: 18f, maxHealth: 80),
+            moveSpeed: 4f, detectionRange: 30f, attackRange: 3f, attackDamage: 18f, maxHealth: 80),
 
         new NpcDefinition(
             "guard_sentinel", I18n.Tr("npc.guard_sentinel.name"),
             NpcBehaviorType.Guard, NpcFaction.Hostile,
             spawnWeight: 8, minCount: 1, maxCount: 2,
-            moveSpeed: 2.5f, detectionRange: 15f, attackRange: 2f, attackDamage: 22f, maxHealth: 120),
+            moveSpeed: 2.5f, detectionRange: 25f, attackRange: 3f, attackDamage: 22f, maxHealth: 120),
 
         new NpcDefinition(
             "wanderer_drifter", I18n.Tr("npc.wanderer_drifter.name"),
             NpcBehaviorType.Wander, NpcFaction.Neutral,
             spawnWeight: 12, minCount: 1, maxCount: 4,
-            moveSpeed: 3f, detectionRange: 10f, attackRange: 1.5f, attackDamage: 10f, maxHealth: 60),
+            moveSpeed: 3f, detectionRange: 15f, attackRange: 2.5f, attackDamage: 10f, maxHealth: 60),
 
         new NpcDefinition(
             "hunter_stalker", I18n.Tr("npc.hunter_stalker.name"),
             NpcBehaviorType.Hunter, NpcFaction.Hostile,
             spawnWeight: 6, minCount: 1, maxCount: 2,
-            moveSpeed: 5f, detectionRange: 30f, attackRange: 2.5f, attackDamage: 20f, maxHealth: 90),
+            moveSpeed: 5f, detectionRange: 40f, attackRange: 3f, attackDamage: 20f, maxHealth: 90),
 
         new NpcDefinition(
             "defensive_warden", I18n.Tr("npc.defensive_warden.name"),
             NpcBehaviorType.Defensive, NpcFaction.Neutral,
             spawnWeight: 7, minCount: 1, maxCount: 2,
-            moveSpeed: 2f, detectionRange: 12f, attackRange: 2f, attackDamage: 25f, maxHealth: 150),
+            moveSpeed: 2f, detectionRange: 18f, attackRange: 3f, attackDamage: 25f, maxHealth: 150),
 
         new NpcDefinition(
             "friendly_companion", I18n.Tr("npc.friendly_companion.name"),
             NpcBehaviorType.Follower, NpcFaction.Friendly,
             spawnWeight: 4, minCount: 0, maxCount: 1,
-            moveSpeed: 3.5f, detectionRange: 25f, attackRange: 2f, attackDamage: 12f, maxHealth: 100),
+            moveSpeed: 3.5f, detectionRange: 30f, attackRange: 3f, attackDamage: 12f, maxHealth: 100),
     };
 }
 

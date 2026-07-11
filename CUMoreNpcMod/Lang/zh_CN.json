@@ -2,18 +2,64 @@
     "npc.patrol_scout.name": "巡逻侦察兵",
     "npc.patrol_scout.desc": "沿固定路线巡逻的敌方侦察兵。会在检测范围内追击入侵者。",
 
+    "npc.patrol_scout.talk.spawn": "区域已就位...",
+    "npc.patrol_scout.talk.idle": "一切正常。",
+    "npc.patrol_scout.talk.alert": "发现入侵者！",
+    "npc.patrol_scout.talk.chase": "别想跑！",
+    "npc.patrol_scout.talk.attack": "吃我一拳！",
+    "npc.patrol_scout.talk.flee": "需要撤退！",
+    "npc.patrol_scout.talk.hit": "呃啊！",
+
     "npc.guard_sentinel.name": "守卫哨兵",
     "npc.guard_sentinel.desc": "在固定区域守卫的重甲哨兵。防御高但移动缓慢。",
+
+    "npc.guard_sentinel.talk.spawn": "守卫岗位已就位。",
+    "npc.guard_sentinel.talk.idle": "保持警惕。",
+    "npc.guard_sentinel.talk.alert": "入侵者！拦截！",
+    "npc.guard_sentinel.talk.chase": "不许越过警戒线！",
+    "npc.guard_sentinel.talk.attack": "消灭入侵者！",
+    "npc.guard_sentinel.talk.flee": "临时撤退，重新整备！",
+    "npc.guard_sentinel.talk.hit": "呃！",
 
     "npc.wanderer_drifter.name": "游荡流浪者",
     "npc.wanderer_drifter.desc": "在区域内随机游荡的中立NPC。除非被激怒，否则不会主动攻击。",
 
+    "npc.wanderer_drifter.talk.spawn": "又是新的一天...",
+    "npc.wanderer_drifter.talk.idle": "这里...好像还不错。",
+    "npc.wanderer_drifter.talk.alert": "谁在那里？！",
+    "npc.wanderer_drifter.talk.flee": "快跑！",
+    "npc.wanderer_drifter.talk.hit": "啊！",
+
     "npc.hunter_stalker.name": "猎杀追踪者",
     "npc.hunter_stalker.desc": "会跨越长距离主动追猎玩家的无情追踪者。",
+
+    "npc.hunter_stalker.talk.spawn": "猎场已锁定。",
+    "npc.hunter_stalker.talk.idle": "猎物的气味...",
+    "npc.hunter_stalker.talk.alert": "找到你了。",
+    "npc.hunter_stalker.talk.chase": "跑不掉的。",
+    "npc.hunter_stalker.talk.attack": "终结！",
+    "npc.hunter_stalker.talk.flee": "这次算你走运...",
+    "npc.hunter_stalker.talk.hit": "嘶...",
 
     "npc.defensive_warden.name": "防御看守者",
     "npc.defensive_warden.desc": "驻守原地的被动型NPC。被攻击后会进行反击。",
 
+    "npc.defensive_warden.talk.spawn": "看守就位。",
+    "npc.defensive_warden.talk.idle": "平安无事。",
+    "npc.defensive_warden.talk.provoked": "你竟敢袭击我？！",
+    "npc.defensive_warden.talk.alert": "什么——反击！",
+    "npc.defensive_warden.talk.chase": "别以为你能逃掉！",
+    "npc.defensive_warden.talk.attack": "这是你自找的！",
+    "npc.defensive_warden.talk.flee": "得先保住性命...",
+    "npc.defensive_warden.talk.hit": "你！",
+
     "npc.friendly_companion.name": "友好同伴",
-    "npc.friendly_companion.desc": "跟随玩家的友好NPC，提供陪伴。"
+    "npc.friendly_companion.desc": "跟随玩家的友好NPC，提供陪伴。",
+
+    "npc.friendly_companion.talk.spawn": "嘿，我跟你一起走吧！",
+    "npc.friendly_companion.talk.idle": "这里的风景不错啊。",
+    "npc.friendly_companion.talk.alert": "小心，有情况！",
+    "npc.friendly_companion.talk.chase": "别跑，让我帮你！",
+    "npc.friendly_companion.talk.attack": "看招！",
+    "npc.friendly_companion.talk.hit": "呜！"
 }

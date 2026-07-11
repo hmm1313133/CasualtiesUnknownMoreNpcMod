@@ -181,12 +181,53 @@ public static class NpcSpawnManager
     {
         if (player != null)
         {
-            var angle = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
-            var dist = UnityEngine.Random.Range(15f, 40f);
-            return (Vector2)player.transform.position + new Vector2(Mathf.Cos(angle) * dist, Mathf.Sin(angle) * dist);
+            // 尝试多次找到一个有地面的生成位置
+            for (var attempt = 0; attempt < 8; attempt++)
+            {
+                var angle = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
+                var dist = UnityEngine.Random.Range(15f, 40f);
+                var candidate = (Vector2)player.transform.position + new Vector2(Mathf.Cos(angle) * dist, Mathf.Sin(angle) * dist);
+
+                var groundPos = FindGroundPosition(candidate);
+                if (groundPos.HasValue)
+                    return groundPos.Value;
+            }
+
+            // 所有尝试失败，返回最后一次随机位置
+            _log?.LogWarning("[NpcSpawnManager] Failed to find ground position after 8 attempts, using raw position.");
+            var angle2 = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
+            var dist2 = UnityEngine.Random.Range(15f, 40f);
+            return (Vector2)player.transform.position + new Vector2(Mathf.Cos(angle2) * dist2, Mathf.Sin(angle2) * dist2);
         }
         _log?.LogWarning("[NpcSpawnManager] Player body is null, spawning at origin area.");
         return UnityEngine.Random.insideUnitCircle * 20f;
+    }
+
+    /// <summary>
+    /// 从候选位置向下射线检测，找到地面表面位置。
+    /// 如果候选位置在地下（墙内），向上搜索直到找到空气。
+    /// </summary>
+    private static Vector2? FindGroundPosition(Vector2 candidate)
+    {
+        var groundMask = LayerMask.GetMask("Ground");
+
+        // 如果候选位置在墙内，向上搜索空气
+        var startCheck = candidate;
+        for (var i = 0; i < 10; i++)
+        {
+            var col = Physics2D.OverlapPoint(startCheck, groundMask);
+            if (col == null) break;
+            startCheck += Vector2.up * 2f;
+        }
+
+        // 从空气位置向下射线找地面
+        var hit = Physics2D.Raycast(startCheck, Vector2.down, 30f, groundMask);
+        if (hit.collider != null)
+        {
+            return hit.point + Vector2.up * 1.5f; // 在地面上方1.5单位生成
+        }
+
+        return null;
     }
 
     private static Body? GetPlayerBody()
