@@ -54,20 +54,15 @@ public static class NpcEntityPatches
                 limb.skinHealth -= atk.damage * 0.6f / armor;
                 limb.muscleHealth -= atk.damage * 0.6f / armor;
                 limb.pain += atk.damage * 0.4f / armor;
-                limb.bleedAmount += atk.damage * 0.15f / armor;
+                limb.bleedAmount += atk.damage * 0.5f / armor;
 
-                // 内出血（原生HandleBody从internalBleeding扣血：bloodVolume -= IntBleedingClamped() * dt * 0.0057）
-                // IntBleedingClamped上限25，所以>25的部分无效。每次攻击加15*0.15=2.25，足够启动失血链
-                targetBody.internalBleeding += atk.damage * 0.15f / armor;
-
-                // 头部命中直接损伤脑健康（原生Limb.ImpactDamage用0.04~0.12f）
-                if (limb.isHead)
-                    targetBody.brainHealth -= atk.damage * 0.06f / armor;
+                // 内出血（原生HandleBody从internalBleeding扣血）
+                targetBody.internalBleeding += atk.damage * 0.5f / armor;
 
                 targetBody.adrenaline += 50f;
                 targetBody.Ragdoll();
 
-                Plugin.Log.LogInfo($"[Attack] Hit NPC: limb.isHead={limb.isHead}, damage={atk.damage:F1}, armor={armor:F1}, brainHealth={targetBody.brainHealth:F1}, bloodVolume={targetBody.bloodVolume:F1}, internalBleeding={targetBody.internalBleeding:F1}, bleedAmount={limb.bleedAmount:F1}, pain={limb.pain:F1}");
+                Plugin.Log.LogInfo($"[Attack] Hit NPC: limb.isHead={limb.isHead}, damage={atk.damage:F1}, armor={armor:F1}, brainHealth={targetBody.brainHealth:F1}, bloodVolume={targetBody.bloodVolume:F1}, internalBleeding={targetBody.internalBleeding:F1}, bleedAmount={limb.bleedAmount:F1}");
 
                 Sound.Play("gore3", targetBody.transform.position);
 

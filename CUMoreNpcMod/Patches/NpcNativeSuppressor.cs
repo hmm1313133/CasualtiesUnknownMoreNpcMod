@@ -13,7 +13,7 @@ namespace CUMoreNpcMod.Patches;
 ///
 /// 原生Body.Update()每帧调用以下方法：
 ///   HandleVariableUpdates  - 保留（计时器更新，attackCooldown/jumpCooldown等）
-///   HandleBody             - 保留（血液循环/疼痛/意识/失血/Ragdoll），Postfix补充简化循环
+///   HandleBody             - 保留（失血/疼痛/休克/意识/Ragdoll），Postfix补充外出血+凝血
 ///   HandleBodyTemperature   - 跳过（温度模拟）
 ///   HandleDogWaterShaking   - 跳过（视觉效果）
 ///   HandleRadiationSickness - 跳过（辐射病）
@@ -22,7 +22,7 @@ namespace CUMoreNpcMod.Patches;
 ///   HandlePhysics           - 保留（物理/crouch检测，NPC移动依赖）
 ///   HandleVisuals           - 跳过（镜头特效/动画，引用PlayerCamera）
 ///   HandleSounds            - 跳过（玩家音效）
-///   HandleCirculation       - 跳过（避免心跳2D音效），由HandleBody Postfix替代
+///   HandleCirculation       - 保留（bloodOxygen/bloodPressure/brainHealth原生管理），Postfix抑制心跳声
 ///
 /// 关键修复：
 /// - Stand() Postfix: standLerpTime=1f（Stand设置0导致actualMaxSpeed=0，NPC无法水平移动）
@@ -35,9 +35,6 @@ public static class NpcNativeSuppressor
     private static PropertyInfo? _currentTempMoveMultProp;
     private static PropertyInfo? _currentWeightMoveMultProp;
     private static PropertyInfo? _bleedingSpeedMultProp;
-
-    // 调试日志节流
-    private static float _lastDebugLogTime;
 
     // ─── 蹲下请求（由NpcPathFollower设置） ───
     // 路径跟随器在执行Crouch动作时将Body加入此集合，
@@ -113,8 +110,17 @@ public static class NpcNativeSuppressor
     [HarmonyPatch(typeof(Body), nameof(Body.HandleCirculation))]
     public static class HandleCirculation_Patch
     {
-        [HarmonyPrefix]
-        public static bool Prefix(Body __instance) => !IsNpc(__instance);
+        // 放行原生HandleCirculation，让NPC享受完整的血液循环：
+        // bloodOxygen/bloodPressure/heartRate/brainHealth 全部由原生系统管理。
+
+        [HarmonyPostfix]
+        public static void Postfix(Body __instance)
+        {
+            if (!IsNpc(__instance)) return;
+            // 抑制心跳音效：heartProg归零，使其永远到不了0.3阈值
+            // 原生在heartProg>0.3 && !didThump时播放2D心跳声
+            __instance.heartProg = 0f;
+        }
     }
 
     [HarmonyPatch(typeof(Body), "HandleBodyTemperature")]
@@ -164,22 +170,23 @@ public static class NpcNativeSuppressor
         public static bool Prefix(Body __instance) => !IsNpc(__instance);
     }
 
-    // ─── HandleBody: 放行原生逻辑，Postfix补充简化血液循环+清理 ───
+    // ─── HandleBody: 放行原生逻辑，Postfix只补充原生缺失的部分 ───
 
     /// <summary>
-    /// 放行原生HandleBody（Painkillers参数），让NPC享受原生的：
+    /// 放行原生HandleBody，让NPC享受原生的：
     /// - 失血: bloodVolume -= IntBleedingClamped() * dt * 0.0057
     /// - 疼痛->休克: averagePain > 99 -> shock=100 -> Ragdoll
     /// - 意识计算: 基于bloodOxygen/bloodPressure/brainHealth/pain等
     /// - shock衰减: shock -= dt * 10 (conscious时)
-    /// - brainHealth缓慢自愈: +0.003/s (可被失血覆盖)
+    /// - brainHealth自愈: +0.003/s
     /// - Ragdoll触发: standing && (!conscious || shock>10) -> Ragdoll
     ///
-    /// HandleCirculation被跳过（避免心跳声2D音效），因此Postfix手动补充：
-    /// - bloodOxygen 随 bloodVolume 下降
-    /// - brainHealth 随 bloodOxygen 下降（失血->缺氧->脑损伤->死亡）
-    /// - bloodPressure 随 bloodVolume 下降（影响意识计算+isCriticallyDying）
-    /// - 外出血失血: limb.bleedAmount -> bloodVolume下降（原生只从internalBleeding扣血）
+    /// bloodOxygen/bloodPressure/brainHealth 由HandleCirculation原生管理（已放行）。
+    /// Postfix只补充原生不做的：
+    /// 1. 外出血失血（原生只从internalBleeding扣血，不从bleedAmount扣）
+    /// 2. 凝血（原生HandleBody不衰减bleedAmount）
+    /// 3. 重置饥饿/口渴/疲劳（防止NPC饿死）
+    /// 4. 阻止回光返照
     /// </summary>
     [HarmonyPatch(typeof(Body), "HandleBody")]
     public static class HandleBody_Patch
@@ -188,52 +195,24 @@ public static class NpcNativeSuppressor
         public static void Postfix(Body __instance)
         {
             if (!IsNpc(__instance)) return;
-            // 死亡后不再处理血液循环
             if (!__instance.alive) return;
 
-            try
-            {
-
-            // ── 简化血液循环（替代被跳过的HandleCirculation） ──
-
-            // bloodOxygen 快速跟随 bloodVolume
-            var targetOxygen = Mathf.Clamp01(__instance.bloodVolume / 100f) * 100f;
-            __instance.bloodOxygen = Mathf.MoveTowards(
-                __instance.bloodOxygen, targetOxygen, Time.deltaTime * 5f);
-            __instance.bloodOxygen = Mathf.Clamp(__instance.bloodOxygen, 0f, 100f);
-
-            // brainHealth 随 bloodOxygen 下降（缺氧性脑损伤）
-            if (__instance.bloodOxygen < 80f && !__instance.brainDying)
-                __instance.brainHealth -= Time.deltaTime * (80f - __instance.bloodOxygen) / 100f;
-            if (__instance.brainDying)
-                __instance.brainHealth -= Time.deltaTime * 1.5f;
-            __instance.brainHealth = Mathf.Clamp(__instance.brainHealth, 0f, 100f);
-
-            // bloodPressure 随 bloodVolume 下降
-            __instance.bloodPressure = 120f * Mathf.Clamp01(__instance.bloodVolume / 100f);
-
-            // ── 外出血失血 + 凝血 ──
-            // bleedAmount 每帧衰减（凝血），否则只增不减会无限累积
+            // ── 外出血失血（原生HandleBody只从internalBleeding扣血，不从bleedAmount扣） ──
             float externalBleed = 0f;
             foreach (var limb in __instance.limbs)
             {
                 if (limb == null || limb.dismembered) continue;
                 externalBleed += limb.bleedAmount;
-                // 凝血：bleedAmount 以 0.5/s 速率衰减
-                limb.bleedAmount = Mathf.Max(0f, limb.bleedAmount - Time.deltaTime * 0.5f);
+                // 凝血：bleedAmount 衰减
+                if (limb.bleedAmount > 0f)
+                    limb.bleedAmount = Mathf.Max(0f, limb.bleedAmount - Time.deltaTime * 1f);
             }
-            __instance.bloodVolume -= externalBleed * Time.deltaTime * 0.01f;
-
-            // ── 血液再生（HandleCirculation被跳过，原生的bloodVolume MoveTowards不会执行） ──
-            __instance.bloodVolume = Mathf.MoveTowards(
-                __instance.bloodVolume, 100f, Time.deltaTime * 0.035f);
-
-            // ── Clamp bloodVolume ──
+            __instance.bloodVolume -= externalBleed * Time.deltaTime * 0.05f;
             __instance.bloodVolume = Mathf.Clamp(__instance.bloodVolume, 0f, 200f);
 
-            // ── internalBleeding 衰减（HandleBody原生只有缓慢衰减0.045/s，太慢） ──
+            // ── internalBleeding 衰减（原生只有0.045/s太慢，加快到2/s） ──
             __instance.internalBleeding = Mathf.Max(0f,
-                __instance.internalBleeding - Time.deltaTime * 1f);
+                __instance.internalBleeding - Time.deltaTime * 2f);
 
             // ── 防止饥饿/脱水/疲劳（HandleBody会衰减这些值） ──
             __instance.hunger = 100f;
@@ -244,23 +223,6 @@ public static class NpcNativeSuppressor
 
             // ── 阻止"回光返照"（TryLastStand会恢复brainHealth到75-90） ──
             __instance.triedRollingLastStand = true;
-
-            // ── 调试日志（每0.5秒一次，仅brainHealth<100时） ──
-            if (Time.time - _lastDebugLogTime > 0.5f && __instance.brainHealth < 100f)
-            {
-                _lastDebugLogTime = Time.time;
-                Plugin.Log.LogInfo($"[HandleBody Postfix] brainHealth={__instance.brainHealth:F1}, bloodVolume={__instance.bloodVolume:F1}, bloodOxygen={__instance.bloodOxygen:F1}, bloodPressure={__instance.bloodPressure:F1}, shock={__instance.shock:F1}, consciousness={__instance.consciousness:F1}, standing={__instance.standing}, internalBleeding={__instance.internalBleeding:F1}, externalBleed={externalBleed:F1}");
-            }
-
-            }
-            catch (System.Exception ex)
-            {
-                if (Time.time - _lastDebugLogTime > 1f)
-                {
-                    _lastDebugLogTime = Time.time;
-                    Plugin.Log.LogError($"[HandleBody Postfix] Exception: {ex.Message}\n{ex.StackTrace}");
-                }
-            }
         }
     }
 
