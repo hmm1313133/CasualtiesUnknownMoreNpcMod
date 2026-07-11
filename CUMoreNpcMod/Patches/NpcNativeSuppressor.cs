@@ -188,16 +188,16 @@ public static class NpcNativeSuppressor
 
             // ── 简化血液循环（替代被跳过的HandleCirculation） ──
 
-            // bloodOxygen 随 bloodVolume 下降（低血容量时氧气输送不足）
-            var volPct = __instance.bloodVolumePercentage; // 0.5 + bloodVolume/200
-            var targetOxygen = volPct < 0.6f ? volPct / 0.6f * 100f : 100f;
+            // bloodOxygen 直接跟随 bloodVolume（bloodVolumePercentage=0.5+bloodVolume/200 有0.5偏移，不适合）
+            var targetOxygen = Mathf.Clamp01(__instance.bloodVolume / 100f) * 100f;
             __instance.bloodOxygen = Mathf.MoveTowards(
                 __instance.bloodOxygen, targetOxygen, Time.deltaTime * 0.75f);
             __instance.bloodOxygen = Mathf.Clamp(__instance.bloodOxygen, 0f, 100f);
 
-            // brainHealth 随 bloodOxygen 下降（缺氧性脑损伤，与原生HandleCirculation一致）
+            // brainHealth 随 bloodOxygen 下降（缺氧性脑损伤）
+            // 原生用 /600f（极慢，适合玩家长期模拟），NPC用 /100f加速战斗节奏
             if (__instance.bloodOxygen < 80f && !__instance.brainDying)
-                __instance.brainHealth -= Time.deltaTime * (80f - __instance.bloodOxygen) / 600f;
+                __instance.brainHealth -= Time.deltaTime * (80f - __instance.bloodOxygen) / 100f;
             if (__instance.brainDying)
                 __instance.brainHealth -= Time.deltaTime * 1.5f;
 
@@ -205,13 +205,14 @@ public static class NpcNativeSuppressor
             __instance.bloodPressure = 120f * Mathf.Clamp01(__instance.bloodVolume / 100f);
 
             // ── 外出血失血（原生HandleBody只从internalBleeding扣血，不从bleedAmount扣） ──
+            // 速率0.01：以damage=25为例，bleedAmount≈3.75，失血≈2.25/s，约12秒致命（单次中等攻击）
             float externalBleed = 0f;
             foreach (var limb in __instance.limbs)
             {
                 if (limb != null && !limb.dismembered)
                     externalBleed += limb.bleedAmount;
             }
-            __instance.bloodVolume -= externalBleed * Time.deltaTime * 0.1f;
+            __instance.bloodVolume -= externalBleed * Time.deltaTime * 0.01f;
 
             // ── 防止饥饿/脱水/疲劳（HandleBody会衰减这些值） ──
             __instance.hunger = 100f;

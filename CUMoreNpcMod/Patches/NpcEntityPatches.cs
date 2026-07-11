@@ -59,9 +59,9 @@ public static class NpcEntityPatches
                 // 内出血（原生HandleBody从internalBleeding扣血：bloodVolume -= IntBleedingClamped() * dt * 0.0057）
                 targetBody.internalBleeding += atk.damage * 0.5f / armor;
 
-                // 头部命中直接损伤脑健康（与原生Limb.ImpactDamage一致）
+                // 头部命中直接损伤脑健康（原生Limb.ImpactDamage用0.04~0.12f）
                 if (limb.isHead)
-                    targetBody.brainHealth -= atk.damage * 0.3f / armor;
+                    targetBody.brainHealth -= atk.damage * 0.06f / armor;
 
                 targetBody.adrenaline += 50f;
                 targetBody.Ragdoll();

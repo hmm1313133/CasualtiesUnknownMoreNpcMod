@@ -86,17 +86,24 @@ public sealed class DefensiveBehavior : NpcBehaviorBase
 
     protected override void UpdateStateTransitions(float dt)
     {
+        StateTimer += dt;
+
+        // 视线滞后
+        var canSee = CanSeePlayerWithHysteresis(dt, _provoked);
+
         // 只有被激怒后才追击
-        if (Senses.CanSeePlayer && _provoked)
+        if (canSee && _provoked)
         {
-            if (Senses.DistanceToPlayer <= Definition.AttackRange)
-                ChangeState(NpcState.Attack);
-            else
-                ChangeState(NpcState.Chase);
+            if (ShouldFlee())
+            {
+                ChangeState(NpcState.Flee);
+                return;
+            }
+            TransitionToCombatState(Senses.DistanceToPlayer);
             return;
         }
 
-        if (Senses.CanSeePlayer && !_provoked)
+        if (canSee && !_provoked)
         {
             // 未激怒时看到玩家不主动攻击
             return;

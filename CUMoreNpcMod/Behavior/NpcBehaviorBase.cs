@@ -71,6 +71,13 @@ public abstract class NpcBehaviorBase
     private bool _cachedDirectReach;
     private const float DirectReachCheckInterval = 0.3f;
 
+    // ─── 速度控制 ───
+    private float _baseMaxSpeed;
+
+    // ─── 视线滞后（Hysteresis） ───
+    private float _lostSightTimer;
+    private const float LostSightDelay = 0.3f;
+
     protected NpcBehaviorBase(NpcDefinition def, Body npcBody)
     {
         Definition = def;
@@ -79,6 +86,7 @@ public abstract class NpcBehaviorBase
         Combat = new NpcCombatHandler(npcBody, def.AttackRange, def.AttackDamage);
         Dialogue = new NpcDialogueHandler(npcBody, def.Key);
         PathFollower = new NpcPathFollower(npcBody, def.MoveSpeed);
+        _baseMaxSpeed = npcBody.maxSpeed;
         AnchorPoint = npcBody.transform.position;
         CurrentMoveTarget = AnchorPoint;
     }
@@ -136,6 +144,9 @@ public abstract class NpcBehaviorBase
     /// </summary>
     public void Tick(float dt)
     {
+        // 应用速度倍率（状态相关）
+        NpcBody.maxSpeed = _baseMaxSpeed * GetSpeedMultiplier();
+
         Senses.Tick(dt);
         Combat.Tick(dt);
         Dialogue.Tick(dt);
@@ -161,7 +172,8 @@ public abstract class NpcBehaviorBase
             SetLookAt(Senses.LastKnownPlayerPos);
 
         // Chase状态中如果玩家在攻击范围内，也尝试攻击（提高攻击欲望）
-        if (State is NpcState.Chase or NpcState.Investigate)
+        // 友好NPC不攻击玩家
+        if (State is NpcState.Chase or NpcState.Investigate && Definition.Faction != NpcFaction.Friendly)
         {
             var player = PlayerCamera.main?.body;
             if (player != null && player.alive && Senses.CanSeePlayer)
@@ -181,7 +193,9 @@ public abstract class NpcBehaviorBase
     protected virtual void UpdateStateTransitions(float dt)
     {
         StateTimer += dt;
-        var canSee = Senses.CanSeePlayer;
+
+        // 视线滞后：失去视线后短暂延迟，防止视线边缘频繁切状态
+        var canSee = CanSeePlayerWithHysteresis(dt, _wasAggro);
         var dist = Senses.DistanceToPlayer;
 
         // 被激怒后即使看不到玩家，只要有记忆就追击
@@ -202,22 +216,17 @@ public abstract class NpcBehaviorBase
             }
             else if (AggressiveOnDetect && Definition.Faction == NpcFaction.Hostile)
             {
-                // 敌对NPC：追击+攻击
-                if (dist <= Definition.AttackRange)
-                    ChangeState(NpcState.Attack);
-                else
-                    ChangeState(NpcState.Chase);
+                // 敌对NPC：追击+攻击（带攻击范围滞后）
+                TransitionToCombatState(dist);
             }
             else if (_wasAggro && WasProvoked())
             {
                 // 被激怒的中立NPC（如Defensive被攻击后）也会追击
-                if (dist <= Definition.AttackRange)
-                    ChangeState(NpcState.Attack);
-                else
-                    ChangeState(NpcState.Chase);
+                TransitionToCombatState(dist);
             }
-            else if (Definition.Faction == NpcFaction.Neutral)
+            else if (Definition.Faction != NpcFaction.Friendly)
             {
+                // 非攻击性非友好NPC：逃跑
                 if (ShouldFleeFromHostile())
                     ChangeState(NpcState.Flee);
             }
@@ -235,6 +244,48 @@ public abstract class NpcBehaviorBase
                 _wasAggro = false;
                 ReturnToDefaultBehavior();
             }
+        }
+    }
+
+    /// <summary>
+    /// 带滞后的视线检查。失去视线后短暂延迟，防止视线边缘频繁切状态。
+    /// </summary>
+    protected bool CanSeePlayerWithHysteresis(float dt, bool aggro)
+    {
+        var canSee = Senses.CanSeePlayer;
+        if (!canSee && aggro)
+        {
+            _lostSightTimer += dt;
+            if (_lostSightTimer < LostSightDelay)
+                canSee = true;
+        }
+        else
+        {
+            _lostSightTimer = 0f;
+        }
+        return canSee;
+    }
+
+    /// <summary>
+    /// 进入战斗状态（Attack/Chase），带攻击范围滞后防止边界抖动。
+    /// 在Attack状态时需要更远才退出到Chase，避免冲刺-急停循环。
+    /// </summary>
+    protected void TransitionToCombatState(float dist)
+    {
+        var attackEnterRange = Definition.AttackRange;
+        var attackExitRange = Definition.AttackRange * 1.4f;
+
+        if (State == NpcState.Attack)
+        {
+            if (dist > attackExitRange)
+                ChangeState(NpcState.Chase);
+        }
+        else
+        {
+            if (dist <= attackEnterRange)
+                ChangeState(NpcState.Attack);
+            else
+                ChangeState(NpcState.Chase);
         }
     }
 
@@ -404,7 +455,11 @@ public abstract class NpcBehaviorBase
         }
         dir.Normalize();
         var horizontalDir = Mathf.Sign(dir.x);
-        NpcBody.moveDir = new Vector2(dir.x, 0f);
+        if (horizontalDir == 0f) horizontalDir = 1f;
+        var currentX = NpcBody.moveDir.x;
+        var newX = Mathf.Lerp(currentX, horizontalDir, Time.deltaTime * 10f);
+        if (Mathf.Abs(newX) < 0.05f) newX = horizontalDir;
+        NpcBody.moveDir = new Vector2(newX, 0f);
         SetLookDirection(horizontalDir);
 
         var heightDiff = target.y - pos.y;
@@ -461,9 +516,12 @@ public abstract class NpcBehaviorBase
     /// </summary>
     protected void SetMoveTarget(Vector2 target)
     {
+        var movedDist = HasMoveTarget ? Vector2.Distance(target, CurrentMoveTarget) : float.MaxValue;
         CurrentMoveTarget = target;
         HasMoveTarget = true;
-        _repathTimer = RepathInterval; // 立即触发寻路
+        // 仅在目标显著移动或路径已完成时触发重算，避免每帧寻路
+        if (movedDist > 2f || PathFollower.IsFinished)
+            _repathTimer = RepathInterval;
     }
 
     /// <summary>
