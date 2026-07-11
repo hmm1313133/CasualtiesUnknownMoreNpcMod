@@ -92,6 +92,34 @@ public static class NpcNativeSuppressor
         body.overEncumberance = 0f;
     }
 
+    // ─── Limb.ImpactDamage: 抑制PlayerCamera引用，让NPC使用原生伤害系统 ───
+
+    /// <summary>
+    /// 原生Limb.ImpactDamage在第390行调用PlayerCamera.main.shaker.Shake(force)，
+    /// 对NPC会导致NRE。通过Prefix设置fallShakeCooldown>=0使该分支被跳过。
+    ///
+    /// 这样NPC就能完整使用原生伤害系统：
+    /// - muscleHealth -= force * 0.33 / armor
+    /// - skinHealth -= force * 0.33 / armor (概率触发)
+    /// - bleedAmount = Max(bleedAmount, random(bleedAmount, (100-skinHealth)*0.4)) (force > jumpSpeed*2.6时)
+    /// - internalBleeding += force * 0.22 / armor (vital/head, 概率触发)
+    /// - brainHealth -= force * 0.04 / armor (head, force > jumpSpeed*1.8时)
+    /// - Dislocate / BreakBone (概率触发)
+    /// - pain += force * 0.4 / armor
+    /// </summary>
+    [HarmonyPatch(typeof(Limb), nameof(Limb.ImpactDamage))]
+    public static class Limb_ImpactDamage_Patch
+    {
+        [HarmonyPrefix]
+        public static void Prefix(Limb __instance)
+        {
+            if (__instance.body == null) return;
+            if (!IsNpc(__instance.body)) return;
+            // 使 if (body.fallShakeCooldown < 0f) 为false，跳过PlayerCamera.shaker.Shake
+            __instance.body.fallShakeCooldown = 1f;
+        }
+    }
+
     // ─── Stand Postfix: 修复actualMaxSpeed=0 ───
 
     /// <summary>
@@ -196,9 +224,8 @@ public static class NpcNativeSuppressor
     /// 不需要在Postfix中手动模拟。
     /// bloodOxygen/bloodPressure/brainHealth 由HandleCirculation原生管理（已放行）。
     /// Postfix只补充原生不做的：
-    /// 1. internalBleeding 衰减（原生只有0.045/s太慢）
-    /// 2. 重置饥饿/口渴/疲劳（防止NPC饿死）
-    /// 3. 阻止回光返照
+    /// 1. 重置饥饿/口渴/疲劳（防止NPC饿死）
+    /// 2. 阻止回光返照
     /// </summary>
     [HarmonyPatch(typeof(Body), "HandleBody")]
     public static class HandleBody_Patch
@@ -208,10 +235,6 @@ public static class NpcNativeSuppressor
         {
             if (!IsNpc(__instance)) return;
             if (!__instance.alive) return;
-
-            // ── internalBleeding 衰减（原生只有0.045/s太慢，加快到2/s） ──
-            __instance.internalBleeding = Mathf.Max(0f,
-                __instance.internalBleeding - Time.deltaTime * 2f);
 
             // ── 防止饥饿/脱水/疲劳（HandleBody会衰减这些值） ──
             __instance.hunger = 100f;

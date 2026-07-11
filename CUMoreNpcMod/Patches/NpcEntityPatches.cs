@@ -49,20 +49,14 @@ public static class NpcEntityPatches
                 var limb = Body.LimbFromObject(hit.transform.gameObject, hit.point);
                 if (limb == null) continue;
 
-                var armor = limb.GetArmorReduction();
-                limb.DamageWearables(0.4f);
-                limb.skinHealth -= atk.damage * 0.6f / armor;
-                limb.muscleHealth -= atk.damage * 0.6f / armor;
-                limb.pain += atk.damage * 0.4f / armor;
-                limb.bleedAmount += atk.damage * 0.3f / armor;
-
-                // 内出血（原生HandleBody从internalBleeding扣血）
-                targetBody.internalBleeding += atk.damage * 0.3f / armor;
+                // 使用原生Limb.ImpactDamage - 完整的原生伤害系统
+                // Limb_ImpactDamage_Patch会抑制PlayerCamera.shaker.Shake的NRE
+                limb.ImpactDamage(atk.damage, dir);
 
                 targetBody.adrenaline += 50f;
                 targetBody.Ragdoll();
 
-                Plugin.Log.LogInfo($"[Attack] Hit NPC: limb.isHead={limb.isHead}, damage={atk.damage:F1}, armor={armor:F1}, brainHealth={targetBody.brainHealth:F1}, bloodVolume={targetBody.bloodVolume:F1}, internalBleeding={targetBody.internalBleeding:F1}, bleedAmount={limb.bleedAmount:F1}");
+                Plugin.Log.LogInfo($"[Attack] Hit NPC: limb.isHead={limb.isHead}, damage={atk.damage:F1}, brainHealth={targetBody.brainHealth:F1}, bloodVolume={targetBody.bloodVolume:F1}, internalBleeding={targetBody.internalBleeding:F1}, bleedAmount={limb.bleedAmount:F1}, skinHealth={limb.skinHealth:F1}, muscleHealth={limb.muscleHealth:F1}");
 
                 Sound.Play("gore3", targetBody.transform.position);
 
