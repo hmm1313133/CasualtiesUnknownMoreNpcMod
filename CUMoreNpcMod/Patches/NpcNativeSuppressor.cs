@@ -35,6 +35,7 @@ public static class NpcNativeSuppressor
     private static PropertyInfo? _currentTempMoveMultProp;
     private static PropertyInfo? _currentWeightMoveMultProp;
     private static PropertyInfo? _bleedingSpeedMultProp;
+    private static PropertyInfo? _thirstBloodPressureProp;
 
     // ─── 蹲下请求（由NpcPathFollower设置） ───
     // 路径跟随器在执行Crouch动作时将Body加入此集合，
@@ -60,8 +61,12 @@ public static class NpcNativeSuppressor
         body.GetComponent<NpcEntityFactory.NpcMarker>() != null);
 
     /// <summary>
-    /// 通过反射设置currentTemperatureMovementMult（private setter，无法直接赋值）。
-    /// 该值默认0f，如果不设置会导致legSpeedMult=0，NPC完全无法移动。
+    /// 通过反射设置原生HandlePeriodicChecks中管理但被跳过的关键属性。
+    /// 这些属性默认0f，不设置会导致严重的系统故障：
+    /// - currentTemperatureMovementMult=0 -> legSpeedMult=0 -> 无法移动
+    /// - currentWeightMovementMult=0 -> legSpeedMult=0 -> 无法移动
+    /// - bleedingSpeedMultiplier=0 -> totalBleedSpeed永远为0
+    /// - thirstBloodPressure=0 -> bloodPressure计算为0 -> 触发纤颤 -> 全部NPC死亡
     /// </summary>
     private static void EnsureMoveMults(Body body)
     {
@@ -69,16 +74,17 @@ public static class NpcNativeSuppressor
             _currentTempMoveMultProp = typeof(Body).GetProperty("currentTemperatureMovementMult");
         if (_currentWeightMoveMultProp == null)
             _currentWeightMoveMultProp = typeof(Body).GetProperty("currentWeightMovementMult");
+        if (_bleedingSpeedMultProp == null)
+            _bleedingSpeedMultProp = typeof(Body).GetProperty("bleedingSpeedMultiplier");
+        if (_thirstBloodPressureProp == null)
+            _thirstBloodPressureProp = typeof(Body).GetProperty("thirstBloodPressure");
 
         _currentTempMoveMultProp?.SetValue(body, 1f);
         _currentWeightMoveMultProp?.SetValue(body, 1f);
-        body.overEncumberance = 0f;
-
-        // bleedingSpeedMultiplier 默认0f(private set)，不设置则bleedSpeedMult=0，
-        // totalBleedSpeed永远为0，isCriticallyDying判断失效。
-        if (_bleedingSpeedMultProp == null)
-            _bleedingSpeedMultProp = typeof(Body).GetProperty("bleedingSpeedMultiplier");
         _bleedingSpeedMultProp?.SetValue(body, 1f);
+        // thirstBloodPressure=1f（与原生Start一致），否则bloodPressure计算为0
+        _thirstBloodPressureProp?.SetValue(body, 1f);
+        body.overEncumberance = 0f;
     }
 
     // ─── Stand Postfix: 修复actualMaxSpeed=0 ───
