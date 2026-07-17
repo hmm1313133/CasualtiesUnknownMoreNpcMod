@@ -51,6 +51,7 @@ public sealed class NpcController : MonoBehaviour
 
     /// <summary>
     /// 创建NPC实例。优先使用KrokMP（联机），否则通过NpcEntityFactory创建。
+    /// 无论哪种路径，创建后都会通过CleanBody确保Body状态干净。
     /// </summary>
     public static NpcController? Create(NpcDefinition def, Vector2 pos)
     {
@@ -58,6 +59,7 @@ public sealed class NpcController : MonoBehaviour
 
         Body? body = null;
         object? krokNetBody = null;
+        var fromKrokMp = false;
 
         // 尝试 KrokMP
         if (_krokCreateNpc != null)
@@ -69,6 +71,7 @@ public sealed class NpcController : MonoBehaviour
                 if (krokNetBody != null && _krokBodyProp != null)
                     body = _krokBodyProp.GetValue(krokNetBody) as Body;
                 Plugin.Log.LogInfo($"[NpcController] KrokMP body: {body != null}");
+                fromKrokMp = body != null;
             }
             catch (Exception ex) { Plugin.Log.LogWarning($"[NpcController] KrokMP CreateNewNPC failed: {ex.Message}"); }
         }
@@ -84,6 +87,23 @@ public sealed class NpcController : MonoBehaviour
         {
             Plugin.Log.LogError("[NpcController] Failed to create Body.");
             return null;
+        }
+
+        // ★ KrokMP路径需要额外清理：
+        // KrokMP的CHARACTER_PREFAB是"Experiment"的直接克隆（ClientMain._InitializePlayerCharacter中
+        // 仅保存铰链状态，无任何状态剥离），保留了玩家全部状态（物品/穿戴/流血/生命体征）。
+        // 且_Internal_CreateNetBody在创建后立即SetActive(true)，导致Body.Start()以原始代码运行
+        // （NpcMarker尚未添加，Harmony补丁未生效），启动了不需要的协程（LastHappinessUpdater/排便协程）。
+        if (fromKrokMp)
+        {
+            Plugin.Log.LogInfo("[NpcController] KrokMP body needs cleanup: stopping coroutines, adding marker, cleaning state...");
+            // 停止Start()启动的协程
+            body.StopAllCoroutines();
+            // 添加NpcMarker使后续NpcNativeSuppressor补丁生效
+            if (body.GetComponent<NpcEntityFactory.NpcMarker>() == null)
+                body.gameObject.AddComponent<NpcEntityFactory.NpcMarker>();
+            // 清理克隆的玩家状态（物品/穿戴/流血/生命体征）
+            NpcEntityFactory.CleanBody(body);
         }
 
         Plugin.Log.LogInfo($"[NpcController] Adding NpcController to Body '{body.name}', limbs={body.limbs.Length}");

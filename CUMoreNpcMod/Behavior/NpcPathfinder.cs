@@ -20,6 +20,7 @@ public static class NpcPathfinder
     private const int MaxJumpHeight = 3;
     private const int MaxFallDepth = 10;
     private const int MaxWallClimbHeight = 12;
+    private const int MaxBounceHeight = 50;     // Fix 4.7: 弹射地形最大上升高度（y=65可达215格，实用上限50）
     private const int MaxSearchNodes = 800;
     private const int MaxScanRadius = 30;
     private const int MaxEdgeDistance = 8;      // 最大边水平距离（格）
@@ -42,6 +43,217 @@ public static class NpcPathfinder
     private static readonly Dictionary<(int, int), List<PathStep>> _pathCache = new();
     private const int MaxCacheEntries = 64;
 
+    // ─── Fix 5.1: 32x32分块地形持久化缓存 ───
+    // 持久化缓存地形数据，仅在方块变化时增量更新（通过SetBlock patch触发）。
+    // 消除多NPC同时寻路时重复扫描同一区域的性能浪费。
+    // 世界最大1024x1024 -> 32x32=1024个tile，每个~2KB(solid+liquid)，总计~2MB。
+
+    private static class TileCache
+    {
+        private const int TileSize = 32;
+        private static readonly Dictionary<(int tx, int ty), TileData> _tiles = new();
+
+        private sealed class TileData
+        {
+            public readonly bool[] Solid = new bool[TileSize * TileSize];
+            public readonly byte[] Liquid = new byte[TileSize * TileSize];
+            public bool Dirty = true;
+
+            public void Scan(int tx, int ty)
+            {
+                var world = WorldGeneration.world;
+                if (world == null) return;
+                var fm = FluidManager.main;
+                var baseX = tx * TileSize;
+                var baseY = ty * TileSize;
+
+                for (var x = 0; x < TileSize; x++)
+                {
+                    for (var y = 0; y < TileSize; y++)
+                    {
+                        var idx = x * TileSize + y;
+                        // GetBlock内部clamp，越界返回边缘方块（与原TerrainBitmap行为一致）
+                        Solid[idx] = world.GetBlock(new Vector2Int(baseX + x, baseY + y)) != 0;
+                        if (fm != null && fm.fluid != null)
+                            Liquid[idx] = fm.GetLiquid(baseX + x, baseY + y);
+                        else
+                            Liquid[idx] = 0;
+                    }
+                }
+                Dirty = false;
+            }
+        }
+
+        /// <summary>O(1)查询方块是否实心。dirty时lazy重扫该tile。</summary>
+        public static bool GetSolid(int wx, int wy)
+        {
+            var tx = wx >> 5;  // 算术右移=地板除法，正确处理负数
+            var ty = wy >> 5;
+            if (!_tiles.TryGetValue((tx, ty), out var tile))
+            {
+                tile = new TileData();
+                _tiles[(tx, ty)] = tile;
+            }
+            if (tile.Dirty) tile.Scan(tx, ty);
+
+            var lx = wx - (tx << 5);
+            var ly = wy - (ty << 5);
+            return tile.Solid[lx * TileSize + ly];
+        }
+
+        /// <summary>O(1)查询液体类型。</summary>
+        public static byte GetLiquid(int wx, int wy)
+        {
+            var tx = wx >> 5;
+            var ty = wy >> 5;
+            if (!_tiles.TryGetValue((tx, ty), out var tile))
+            {
+                tile = new TileData();
+                _tiles[(tx, ty)] = tile;
+            }
+            if (tile.Dirty) tile.Scan(tx, ty);
+
+            var lx = wx - (tx << 5);
+            var ly = wy - (ty << 5);
+            return tile.Liquid[lx * TileSize + ly];
+        }
+
+        /// <summary>标记方块所在tile为dirty并清除路径缓存。</summary>
+        public static void Invalidate(int blockX, int blockY)
+        {
+            var tx = blockX >> 5;
+            var ty = blockY >> 5;
+            if (_tiles.TryGetValue((tx, ty), out var tile))
+                tile.Dirty = true;
+            // Fix 5.5: 地形变化时清除路径缓存，避免NPC按旧路径移动
+            ClearCache();
+        }
+
+        /// <summary>场景卸载时清空所有缓存。</summary>
+        public static void ClearAll()
+        {
+            _tiles.Clear();
+        }
+    }
+
+    // ─── Fix 5.3: 16x16粗粒度导航网格 ───
+    // 长距离寻路时先在粗网格上BFS规划全局路由，再分段局部A*细化。
+    // 突破MaxScanRadius=30的距离限制，避免远距离追击退化为无绕障的MoveDirectly。
+
+    private static class CoarseNavGrid
+    {
+        private const int CellSize = 16;
+        private static readonly Dictionary<(int cx, int cy), bool> _navigable = new();
+        private const int MaxBfsIterations = 5000;
+
+        /// <summary>检查cell是否包含可站立点（利用TileCache的O(1)查询，每2格采样）。</summary>
+        private static bool IsNavigable(int cx, int cy)
+        {
+            if (_navigable.TryGetValue((cx, cy), out var nav))
+                return nav;
+
+            var baseX = cx * CellSize;
+            var baseY = cy * CellSize;
+            var found = false;
+
+            for (var x = 0; x < CellSize && !found; x += 2)
+            {
+                for (var y = 0; y < CellSize && !found; y += 2)
+                {
+                    var wx = baseX + x;
+                    var wy = baseY + y;
+                    // 可站立：下方实心 + 上方5格空气（StandingClearance=5）
+                    if (TileCache.GetSolid(wx, wy - 1) &&
+                        !TileCache.GetSolid(wx, wy) &&
+                        !TileCache.GetSolid(wx, wy + 1) &&
+                        !TileCache.GetSolid(wx, wy + 2) &&
+                        !TileCache.GetSolid(wx, wy + 3) &&
+                        !TileCache.GetSolid(wx, wy + 4))
+                    {
+                        found = true;
+                    }
+                }
+            }
+
+            _navigable[(cx, cy)] = found;
+            return found;
+        }
+
+        /// <summary>BFS从起点cell到终点cell，返回途径cell中心的block坐标列表。</summary>
+        public static List<Vector2Int>? FindCoarsePath(Vector2Int startBlock, Vector2Int goalBlock)
+        {
+            (int x, int y) startCell = (startBlock.x >> 4, startBlock.y >> 4);
+            (int x, int y) goalCell = (goalBlock.x >> 4, goalBlock.y >> 4);
+
+            if (startCell == goalCell) return null;
+
+            var queue = new Queue<(int x, int y)>();
+            var cameFrom = new Dictionary<(int x, int y), (int x, int y)>();
+            var visited = new HashSet<(int x, int y)> { startCell };
+
+            queue.Enqueue(startCell);
+            cameFrom[startCell] = startCell;
+
+            var iter = 0;
+            while (queue.Count > 0 && iter < MaxBfsIterations)
+            {
+                iter++;
+                var current = queue.Dequeue();
+
+                if (current == goalCell)
+                {
+                    // 重建路径
+                    var path = new List<Vector2Int>();
+                    (int x, int y) cell = current;
+                    while (true)
+                    {
+                        path.Add(new Vector2Int(
+                            cell.x * CellSize + CellSize / 2,
+                            cell.y * CellSize + CellSize / 2));
+                        if (cell == startCell) break;
+                        cell = cameFrom[cell];
+                    }
+                    path.Reverse();
+                    return path;
+                }
+
+                // 8方向邻居
+                for (var dx = -1; dx <= 1; dx++)
+                {
+                    for (var dy = -1; dy <= 1; dy++)
+                    {
+                        if (dx == 0 && dy == 0) continue;
+                        (int x, int y) next = (current.x + dx, current.y + dy);
+                        if (visited.Contains(next)) continue;
+                        visited.Add(next);
+
+                        // 只通过navigable的cell（或goal cell，goal可能不在navigable上但需到达）
+                        if (next == goalCell || IsNavigable(next.x, next.y))
+                        {
+                            cameFrom[next] = current;
+                            queue.Enqueue(next);
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>地形变化时失效受影响的cell。</summary>
+        public static void Invalidate(int blockX, int blockY)
+        {
+            var cx = blockX >> 4;
+            var cy = blockY >> 4;
+            _navigable.Remove((cx, cy));
+        }
+
+        public static void ClearAll()
+        {
+            _navigable.Clear();
+        }
+    }
+
     // ─── 公共接口 ───
 
     public static List<PathStep> FindPath(Vector2 from, Vector2 to, Body? body = null)
@@ -57,13 +269,47 @@ public static class NpcPathfinder
         goalBlock = FindNearestStandable(goalBlock, 5);
         if (goalBlock == InvalidPos) return new List<PathStep>();
 
-        // 缓存检查
-        var cacheKey = (HashPos(startBlock), HashPos(goalBlock));
-        if (TryGetCached(cacheKey, out var cached))
+        var dist = Vector2Int.Distance(startBlock, goalBlock);
+
+        // Fix 5.3: 长距离寻路使用粗粒度网格找中间目标，返回部分路径
+        var actualGoalBlock = goalBlock;
+        var actualGoalWorld = to;
+        var isPartialPath = false;
+
+        if (dist > MaxScanRadius)
+        {
+            var coarsePath = CoarseNavGrid.FindCoarsePath(startBlock, goalBlock);
+            if (coarsePath != null && coarsePath.Count > 1)
+            {
+                // 取粗路径上距起点MaxScanRadius范围内的最远cell中心
+                var bestIdx = -1;
+                for (var i = 1; i < coarsePath.Count; i++)
+                {
+                    if (Vector2Int.Distance(startBlock, coarsePath[i]) <= MaxScanRadius - 5)
+                        bestIdx = i;
+                    else
+                        break;
+                }
+                if (bestIdx > 0)
+                {
+                    var intermediateBlock = FindNearestStandable(coarsePath[bestIdx], 5);
+                    if (intermediateBlock != InvalidPos)
+                    {
+                        actualGoalBlock = intermediateBlock;
+                        actualGoalWorld = world.BlockToWorldPos(intermediateBlock);
+                        isPartialPath = true;
+                    }
+                }
+            }
+        }
+
+        // 缓存检查（仅对完整路径）
+        var cacheKey = (HashPos(startBlock), HashPos(actualGoalBlock));
+        if (!isPartialPath && TryGetCached(cacheKey, out var cached))
             return new List<PathStep>(cached);
 
         // 构建局部路点图
-        var graph = BuildLocalGraph(startBlock, goalBlock);
+        var graph = BuildLocalGraph(startBlock, actualGoalBlock, body);
 
         // A*搜索
         var nodePath = AStarSearch(graph, graph.StartIdx, graph.GoalIdx);
@@ -80,9 +326,10 @@ public static class NpcPathfinder
         }
 
         if (result.Count > 0)
-            result[result.Count - 1] = new PathStep(to, result[result.Count - 1].Action);
+            result[result.Count - 1] = new PathStep(actualGoalWorld, result[result.Count - 1].Action);
 
-        AddToCache(cacheKey, result);
+        if (!isPartialPath)
+            AddToCache(cacheKey, result);
         return result;
     }
 
@@ -103,18 +350,51 @@ public static class NpcPathfinder
         var dy = to.y - from.y;
         var dx = Mathf.Abs(to.x - from.x);
 
-        if (Mathf.Abs(dy) < 1.5f && dx < 25f) return true;
+        // Fix 6.1: 长距离同高度直扑需检查地面连续性，防止冲入深坑
+        if (Mathf.Abs(dy) < 1.5f && dx < 25f)
+        {
+            if (dx > 5f && !HasGroundContinuity(from, to)) return false;
+            return true;
+        }
 
         if (dy > 0.5f && dy < MaxJumpHeight + 0.5f && dx < 12f)
         {
-            var jumpSpeed = GetJumpSpeed(body);
-            var maxSpeed = GetMaxSpeed(body);
+            var (jumpSpeed, maxSpeed) = GetActualJumpParams(body);
             return PredictJumpTrajectory(from, to, jumpSpeed, maxSpeed);
         }
 
         if (dy < -0.5f && dy > -MaxFallDepth && dx < 15f) return true;
 
         return false;
+    }
+
+    /// <summary>
+    /// Fix 6.1: 检查两同高度点之间的地面连续性，防止直扑时冲入深坑。
+    /// 沿x轴每2格采样，检查NPC脚下±1格是否有实心地面。
+    /// 使用GetBlock（O(1)数组查找），CanReachDirectly已有0.3s节流。
+    /// </summary>
+    private static bool HasGroundContinuity(Vector2 from, Vector2 to)
+    {
+        var world = WorldGeneration.world;
+        if (world == null) return true; // 无世界数据时保守返回true
+        var fromBlock = world.WorldToBlockPos(from);
+        var toBlock = world.WorldToBlockPos(to);
+        var step = toBlock.x > fromBlock.x ? 1 : (toBlock.x < fromBlock.x ? -1 : 0);
+        if (step == 0) return true;
+
+        // NPC中心约在地面上方2.5格（碰撞体半高），地面层在脚下3格
+        var groundY = fromBlock.y - 3;
+
+        for (var x = fromBlock.x; x != toBlock.x; x += step)
+        {
+            if (Mathf.Abs(x - fromBlock.x) % 2 != 0) continue; // 每2格采样一次
+            // ±1格容差适应微小高差
+            var hasGround = world.GetBlock(new Vector2Int(x, groundY)) != 0 ||
+                            world.GetBlock(new Vector2Int(x, groundY + 1)) != 0 ||
+                            world.GetBlock(new Vector2Int(x, groundY - 1)) != 0;
+            if (!hasGround) return false;
+        }
+        return true;
     }
 
     /// <summary>
@@ -130,7 +410,7 @@ public static class NpcPathfinder
         var dirX = Mathf.Sign(dx);
         if (dirX == 0f) dirX = 1f;
 
-        var vy = Mathf.Abs(jumpSpeed) * 1.45f;
+        var vy = Mathf.Abs(jumpSpeed);
         var vx = dirX * Mathf.Abs(maxSpeed);
 
         var jumpMultipliers = new[] { 1.0f, 0.75f, 0.5f };
@@ -159,6 +439,7 @@ public static class NpcPathfinder
     private readonly struct TerrainBitmap
     {
         private readonly bool[] _solid;
+        private readonly byte[] _liquid;  // Fix 4.5: 液体类型 (0=无, 1=地下水, 2=发光藻, 3=油, 4=树液, 5=脏水, 6=水/岩浆)
         private readonly int _width;
         private readonly int _height;
         private readonly int _minX;
@@ -170,16 +451,45 @@ public static class NpcPathfinder
             _minY = minY;
             _width = maxX - minX + 1;
             _height = maxY - minY + 1;
-            _solid = new bool[_width * _height];
+            var cellCount = _width * _height;
+            _solid = new bool[cellCount];
+            _liquid = new byte[cellCount];
 
             var world = WorldGeneration.world;
             if (world == null) return;
 
+            // Fix 5.1: 从TileCache获取地形数据（持久化缓存，dirty时lazy重扫）
             for (var x = 0; x < _width; x++)
             {
                 for (var y = 0; y < _height; y++)
                 {
-                    _solid[x * _height + y] = world.GetBlock(new Vector2Int(minX + x, minY + y)) != 0;
+                    _solid[x * _height + y] = TileCache.GetSolid(minX + x, minY + y);
+                    _liquid[x * _height + y] = TileCache.GetLiquid(minX + x, minY + y);
+                }
+            }
+
+            // Fix 4.6: 扫描 BuildingEntity 动态障碍物（有Ground层Collider2D但不在worldBlocks中）
+            var center = world.BlockToWorldPos(new Vector2Int((minX + maxX) / 2, (minY + maxY) / 2));
+            var size = new Vector2(_width, _height);
+            var colliders = Physics2D.OverlapBoxAll(center, size, 0f, GroundMask);
+            foreach (var col in colliders)
+            {
+                if (col == null) continue;
+                if (!col.TryGetComponent<BuildingEntity>(out _)) continue;
+
+                var b = col.bounds;
+                var bMin = world.WorldToBlockPos(b.min);
+                var bMax = world.WorldToBlockPos(b.max);
+
+                for (var bx = bMin.x; bx <= bMax.x; bx++)
+                {
+                    for (var by = bMin.y; by <= bMax.y; by++)
+                    {
+                        var lx = bx - _minX;
+                        var ly = by - _minY;
+                        if (lx < 0 || lx >= _width || ly < 0 || ly >= _height) continue;
+                        _solid[lx * _height + ly] = true;
+                    }
                 }
             }
         }
@@ -193,6 +503,15 @@ public static class NpcPathfinder
         }
 
         public bool IsAir(int wx, int wy) => !IsSolid(wx, wy);
+
+        /// <summary>Fix 4.5: 获取方块坐标处的液体类型 (0=无, 1=地下水, 2=发光藻, 3=油, 4=树液, 5=脏水, 6=水/岩浆)。</summary>
+        public byte GetLiquid(int wx, int wy)
+        {
+            var lx = wx - _minX;
+            var ly = wy - _minY;
+            if (lx < 0 || lx >= _width || ly < 0 || ly >= _height) return 0;
+            return _liquid[lx * _height + ly];
+        }
 
         /// <summary>
         /// 站立可通行：角色碰撞体高度约5格(origColSize.y≈5.0, 运行时日志确认)，
@@ -225,7 +544,7 @@ public static class NpcPathfinder
     /// <summary>
     /// 构建局部路点图：自适应扫描半径 + TerrainBitmap + 空间网格建边。
     /// </summary>
-    private static WaypointGraph BuildLocalGraph(Vector2Int startBlock, Vector2Int goalBlock)
+    private static WaypointGraph BuildLocalGraph(Vector2Int startBlock, Vector2Int goalBlock, Body? body = null)
     {
         // 自适应扫描半径：短距离不需要扫30格
         var dist = Vector2Int.Distance(startBlock, goalBlock);
@@ -272,8 +591,20 @@ public static class NpcPathfinder
         graph.StartIdx = graph.FindNearest(startBlock);
         graph.GoalIdx = graph.FindNearest(goalBlock);
 
+        // Fix 4.1: 扫描攀爬绳，添加底部/顶部路点节点
+        var climbableEndpoints = ScanClimbables(graph, bitmap, minX, minY, maxX, maxY);
+
+        // Fix 4.7: 扫描弹射地形（跳跃垫/弹弹菇）
+        var bouncePads = ScanBouncePads(graph, bitmap, minX, minY, maxX, maxY);
+
         // 空间网格建边
-        BuildEdges(graph, bitmap);
+        BuildEdges(graph, bitmap, body);
+
+        // Fix 4.1: 添加攀爬绳边（Climb上行/Drop下行）
+        BuildClimbableEdges(graph, climbableEndpoints);
+
+        // Fix 4.7: 添加弹射边（从弹射点向上找着陆平台）
+        BuildBounceEdges(graph, bitmap, bouncePads);
 
         return graph;
     }
@@ -318,7 +649,7 @@ public static class NpcPathfinder
     /// 空间网格建边：按x坐标分桶，每节点只查±MaxEdgeDistance格内邻居。
     /// O(n²)->O(n×k)，k为每列平均节点数×搜索宽度。
     /// </summary>
-    private static void BuildEdges(WaypointGraph graph, in TerrainBitmap bitmap)
+    private static void BuildEdges(WaypointGraph graph, in TerrainBitmap bitmap, Body? body = null)
     {
         // 按x坐标分桶
         var spatialGrid = new Dictionary<int, List<int>>();
@@ -351,14 +682,194 @@ public static class NpcPathfinder
                     if (checkedPairs.Contains(pairKey)) continue;
                     checkedPairs.Add(pairKey);
 
-                    TryAddEdge(graph, bitmap, i, j);
+                    TryAddEdge(graph, bitmap, i, j, body);
+                }
+            }
+        }
+    }
+
+    // ─── Fix 4.1: 攀爬绳系统 ───
+
+    /// <summary>
+    /// 扫描扫描区域内的攀爬绳，将底部/顶部可站立点加入图。
+    /// 返回(bottomIdx, topIdx, height)列表供BuildClimbableEdges使用。
+    /// </summary>
+    private static List<(int bottomIdx, int topIdx, float height)> ScanClimbables(
+        WaypointGraph graph, in TerrainBitmap bitmap, int minX, int minY, int maxX, int maxY)
+    {
+        var result = new List<(int, int, float)>();
+        if (Climbable.allClimbables == null) return result;
+
+        var world = WorldGeneration.world;
+        if (world == null) return result;
+
+        foreach (var climbable in Climbable.allClimbables)
+        {
+            if (climbable == null || climbable.points == null || climbable.points.Count < 2) continue;
+
+            // AABB预筛选：bounds与扫描区域相交
+            var b = climbable.bounds;
+            if (b.max.x < minX - 2 || b.min.x > maxX + 2) continue;
+            if (b.max.y < minY - 2 || b.min.y > maxY + 2) continue;
+
+            // points[0]=底部, points[last]=顶部
+            var bottomWorld = climbable.points[0];
+            var topWorld = climbable.points[climbable.points.Count - 1];
+
+            var bottomBlock = world.WorldToBlockPos(bottomWorld);
+            var topBlock = world.WorldToBlockPos(topWorld);
+
+            // 查找底部和顶部附近可站立点
+            var bottomStandable = FindNearestStandableInBitmap(bitmap, bottomBlock, 3);
+            var topStandable = FindNearestStandableInBitmap(bitmap, topBlock, 3);
+
+            if (bottomStandable == InvalidPos || topStandable == InvalidPos) continue;
+            if (bottomStandable == topStandable) continue;
+
+            var bottomIdx = graph.AddNode(bottomStandable);
+            var topIdx = graph.AddNode(topStandable);
+            var height = topStandable.y - bottomStandable.y;
+            if (height <= 0) continue;
+
+            result.Add((bottomIdx, topIdx, height));
+        }
+
+        return result;
+    }
+
+    /// <summary>使用TerrainBitmap的O(1)查询查找最近可站立点。</summary>
+    private static Vector2Int FindNearestStandableInBitmap(in TerrainBitmap bitmap, Vector2Int center, int radius)
+    {
+        if (bitmap.IsStandable(center.x, center.y)) return center;
+        for (var r = 1; r <= radius; r++)
+        {
+            for (var dx = -r; dx <= r; dx++)
+            {
+                for (var dy = -r; dy <= r; dy++)
+                {
+                    if (Mathf.Abs(dx) != r && Mathf.Abs(dy) != r) continue;
+                    var pos = new Vector2Int(center.x + dx, center.y + dy);
+                    if (bitmap.IsStandable(pos.x, pos.y)) return pos;
+                }
+            }
+        }
+        return InvalidPos;
+    }
+
+    /// <summary>
+    /// 为攀爬绳添加Climb上行边和Drop下行边。
+    /// </summary>
+    private static void BuildClimbableEdges(WaypointGraph graph, List<(int bottomIdx, int topIdx, float height)> climbableEndpoints)
+    {
+        foreach (var (bottomIdx, topIdx, height) in climbableEndpoints)
+        {
+            var cost = height * 0.3f;  // 攀爬速度约3格/s
+            graph.AddEdge(bottomIdx, topIdx, PathAction.Climb, cost);
+            graph.AddEdge(topIdx, bottomIdx, PathAction.Drop, cost * 0.5f);  // 下行更快
+        }
+    }
+
+    // ─── Fix 4.7: 弹射地形系统 ───
+
+    /// <summary>
+    /// 扫描扫描区域内的跳跃垫(JumpPadScript)和弹弹菇(BounceShroom)，
+    /// 将弹射点附近可站立位置加入图。
+    /// 返回(padIdx, padWorldPos)列表供BuildBounceEdges使用。
+    /// 注意：FindObjectsOfType有开销，但BuildLocalGraph已有repath节流（0.5-1.5s），非每帧调用。
+    /// </summary>
+    private static List<(int padIdx, Vector2 padWorldPos)> ScanBouncePads(
+        WaypointGraph graph, in TerrainBitmap bitmap, int minX, int minY, int maxX, int maxY)
+    {
+        var result = new List<(int, Vector2)>();
+        var world = WorldGeneration.world;
+        if (world == null) return result;
+
+        // 扫描跳跃垫（OnCollisionEnter2D，y速度=65）
+        var jumpPads = UnityEngine.Object.FindObjectsOfType<JumpPadScript>();
+        if (jumpPads != null)
+        {
+            foreach (var pad in jumpPads)
+            {
+                if (pad == null || pad.disabled) continue;
+                var padPos = (Vector2)pad.transform.position;
+                // AABB预筛选
+                if (padPos.x < minX - 2 || padPos.x > maxX + 2) continue;
+                if (padPos.y < minY - 2 || padPos.y > maxY + 2) continue;
+
+                var padBlock = world.WorldToBlockPos(padPos);
+                var standable = FindNearestStandableInBitmap(bitmap, padBlock, 2);
+                if (standable == InvalidPos) continue;
+
+                var idx = graph.AddNode(standable);
+                result.Add((idx, padPos));
+            }
+        }
+
+        // 扫描弹弹菇（OnTriggerEnter2D，y速度=50-70）
+        var shrooms = UnityEngine.Object.FindObjectsOfType<BounceShroom>();
+        if (shrooms != null)
+        {
+            foreach (var shroom in shrooms)
+            {
+                if (shroom == null) continue;
+                var shroomPos = (Vector2)shroom.transform.position;
+                if (shroomPos.x < minX - 2 || shroomPos.x > maxX + 2) continue;
+                if (shroomPos.y < minY - 2 || shroomPos.y > maxY + 2) continue;
+
+                var shroomBlock = world.WorldToBlockPos(shroomPos);
+                var standable = FindNearestStandableInBitmap(bitmap, shroomBlock, 2);
+                if (standable == InvalidPos) continue;
+
+                var idx = graph.AddNode(standable);
+                result.Add((idx, shroomPos));
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// 为弹射地形添加Bounce上行边：从弹射点向上扫描可站立平台。
+    /// 弹射力y=65（JumpPad）/50-70（BounceShroom），max height=65²/(2*9.81)≈215格，
+    /// 实用上限MaxBounceHeight=50格（受扫描范围限制）。
+    /// NPC走上垫子/菇即自动弹射，ExecuteBounce只需朝目标水平移动。
+    /// </summary>
+    private static void BuildBounceEdges(WaypointGraph graph, in TerrainBitmap bitmap,
+        List<(int padIdx, Vector2 padWorldPos)> bouncePads)
+    {
+        foreach (var (padIdx, _) in bouncePads)
+        {
+            var padBlock = graph.Nodes[padIdx].BlockPos;
+
+            // 向上扫描可站立平台（±3格水平范围，每平台只取最近的一个）
+            var foundPlatforms = 0;
+            for (var dy = 3; dy <= MaxBounceHeight && foundPlatforms < 5; dy++)
+            {
+                for (var dx = -3; dx <= 3; dx++)
+                {
+                    var targetX = padBlock.x + dx;
+                    var targetY = padBlock.y + dy;
+                    if (!bitmap.IsStandable(targetX, targetY)) continue;
+
+                    // 检查垂直路径是否无遮挡（弹射轨迹基本垂直）
+                    var clear = true;
+                    for (var cy = padBlock.y + 2; cy < targetY; cy++)
+                    {
+                        if (bitmap.IsSolid(targetX, cy)) { clear = false; break; }
+                    }
+                    if (!clear) continue;
+
+                    var targetIdx = graph.AddNode(new Vector2Int(targetX, targetY));
+                    var cost = dy * 0.1f;  // 弹射上升时间约dy/32（平均速度32格/s）
+                    graph.AddEdge(padIdx, targetIdx, PathAction.Bounce, cost);
+                    foundPlatforms++;
                 }
             }
         }
     }
 
     /// <summary>尝试在两个节点间添加边（WALK/JUMP/DROP/WALL_CLIMB）。</summary>
-    private static void TryAddEdge(WaypointGraph graph, in TerrainBitmap bitmap, int i, int j)
+    private static void TryAddEdge(WaypointGraph graph, in TerrainBitmap bitmap, int i, int j, Body? body = null)
     {
         var a = graph.Nodes[i].BlockPos;
         var b = graph.Nodes[j].BlockPos;
@@ -370,14 +881,14 @@ public static class NpcPathfinder
         {
             if (CanWalkBetween(bitmap, a, b))
             {
-                var cost = Mathf.Abs(dx) / GetWalkSpeedEstimate();
+                var cost = Mathf.Abs(dx) / GetWalkSpeedEstimate() + GetLiquidPenalty(bitmap, a, b);
                 graph.AddEdge(i, j, PathAction.Walk, cost);
                 graph.AddEdge(j, i, PathAction.Walk, cost);
             }
             else if (CanCrouchWalkBetween(bitmap, a, b))
             {
                 // 蹲下行走：速度减半 + 额外代价
-                var cost = CrouchWalkPenalty + Mathf.Abs(dx) / GetCrouchSpeedEstimate();
+                var cost = CrouchWalkPenalty + Mathf.Abs(dx) / GetCrouchSpeedEstimate() + GetLiquidPenalty(bitmap, a, b);
                 graph.AddEdge(i, j, PathAction.Crouch, cost);
                 graph.AddEdge(j, i, PathAction.Crouch, cost);
             }
@@ -387,7 +898,7 @@ public static class NpcPathfinder
         // JUMP：目标更高或同高跨越间隙
         if (dy >= 0 && dy <= MaxJumpHeight && Mathf.Abs(dx) <= 8)
         {
-            if (CanJumpBetween(bitmap, a, b))
+            if (CanJumpBetween(bitmap, a, b, body))
             {
                 var cost = JumpPenalty + Mathf.Abs(dx) / GetWalkSpeedEstimate() + dy * 0.3f;
                 graph.AddEdge(i, j, PathAction.Jump, cost);
@@ -451,7 +962,7 @@ public static class NpcPathfinder
         return true;
     }
 
-    private static bool CanJumpBetween(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b)
+    private static bool CanJumpBetween(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b, Body? body = null)
     {
         // 起跳点+着陆点上方空间
         if (!bitmap.IsAir(a.x, a.y + 1) || !bitmap.IsAir(a.x, a.y + 2)) return false;
@@ -461,10 +972,9 @@ public static class NpcPathfinder
         var dy = b.y - a.y;
         var dx = Mathf.Abs(b.x - a.x);
 
-        var jumpSpeed = 12f;
-        var maxSpeed = 8f;
+        var (jumpSpeed, maxSpeed) = GetActualJumpParams(body);
         var g = -9.81f;
-        var vy = jumpSpeed * 1.45f;
+        var vy = jumpSpeed;  // actualJumpSpeed已含1.45x倍率，不再额外乘
         var vx = Mathf.Sign(b.x - a.x) * maxSpeed;
 
         var multipliers = new[] { 1.0f, 0.75f, 0.5f };
@@ -645,22 +1155,51 @@ public static class NpcPathfinder
     private const float FallPenalty = 0.3f;
     private const float WallClimbPenalty = 0.8f;
     private const float CrouchWalkPenalty = 0.3f;  // 蹲下行走额外代价（速度减半+起身过渡）
+    private const float LiquidPenaltyBase = 2f;    // Fix 4.5: 液体代价惩罚基数
     private static float GetWalkSpeedEstimate() => 6f;
     private static float GetCrouchSpeedEstimate() => 3f;  // 蹲下速度约为行走的一半
 
-    // ─── 物理参数获取 ───
-    private static float GetJumpSpeed(Body? body)
+    /// <summary>Fix 4.5: 获取液体阻力系数 (0=无阻力, 0.7=水/岩浆最大阻力, 0.915=地下水最小阻力)。</summary>
+    private static float GetLiquidDrag(byte liquidType)
     {
-        if (body != null) return body.jumpSpeed;
-        var player = PlayerCamera.main?.body;
-        return player != null ? player.jumpSpeed : 12f;
+        return liquidType switch
+        {
+            1 => 0.915f,   // 地下水
+            2 => 0.8f,     // 发光藻
+            3 => 0.75f,    // 油
+            4 => 0.8f,     // 树液
+            5 => 0.915f,   // 脏水
+            6 => 0.7f,     // 水/岩浆
+            _ => 0f,       // 无液体
+        };
     }
 
-    private static float GetMaxSpeed(Body? body)
+    /// <summary>Fix 4.5: 沿Walk/Crouch路径采样液体，计算代价惩罚。drag越低惩罚越大。</summary>
+    private static float GetLiquidPenalty(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b)
     {
-        if (body != null) return body.maxSpeed;
+        var penalty = 0f;
+        var step = b.x > a.x ? 1 : -1;
+        for (var x = a.x; x != b.x + step; x += step)
+        {
+            var drag = GetLiquidDrag(bitmap.GetLiquid(x, a.y));
+            if (drag > 0f)
+                penalty += LiquidPenaltyBase * (1f / drag - 1f);
+        }
+        return penalty;
+    }
+
+    // ─── 物理参数获取 ───
+    /// <summary>
+    /// 获取NPC实际跳跃/移动参数（含legSpeedMult/liquidSlipTime等状态修正）。
+    /// actualJumpSpeed = legSpeedMult * jumpSpeed * Clamp01(1.45f - liquidSlipTime)
+    /// 已包含1.45x倍率，调用方不再额外乘。
+    /// </summary>
+    private static (float jumpSpeed, float maxSpeed) GetActualJumpParams(Body? body)
+    {
+        if (body != null) return (body.actualJumpSpeed, body.actualMaxSpeed);
         var player = PlayerCamera.main?.body;
-        return player != null ? player.maxSpeed : 8f;
+        if (player != null) return (player.actualJumpSpeed, player.actualMaxSpeed);
+        return (12f * 1.45f, 8f);  // 健康NPC fallback
     }
 
     // ─── 地形查询（非位图版，用于FindNearestStandable） ───
@@ -745,6 +1284,21 @@ public static class NpcPathfinder
         _lruOrder.Clear();
     }
 
+    /// <summary>Fix 5.1: 标记方块变化区域为dirty，清除路径缓存。由TerrainPatch调用。</summary>
+    public static void InvalidateRegion(int blockX, int blockY)
+    {
+        TileCache.Invalidate(blockX, blockY);
+        CoarseNavGrid.Invalidate(blockX, blockY);
+    }
+
+    /// <summary>Fix 5.1: 清除所有缓存（TileCache+CoarseNavGrid+路径缓存），场景卸载时调用。</summary>
+    public static void ClearAllCaches()
+    {
+        TileCache.ClearAll();
+        CoarseNavGrid.ClearAll();
+        ClearCache();
+    }
+
     // ─── 内部类型 ───
 
     private readonly struct PathNode
@@ -797,7 +1351,7 @@ public static class NpcPathfinder
 
 // ─── 路径步骤与动作枚举 ───
 
-public enum PathAction { Walk, Jump, Drop, WallClimb, Crouch }
+public enum PathAction { Walk, Jump, Drop, WallClimb, Crouch, Climb, Bounce }
 
 public readonly struct PathStep
 {
@@ -891,7 +1445,9 @@ public sealed class NpcPathFollower
     private const float RepathInterval = 2f;
     private const float StuckTimeout = 2.5f;
     private const float MaxActionTime = 4f;
-    private const int MaxPositionCorrections = 2;
+    private const int MaxPositionCorrections = 3;
+    private const float CrouchPreDist = 2f;   // Fix 6.4: 预蹲距离（crouchAmount lerp 6/s，达0.88需~0.35s，6格/s行走->2格）
+    private const float CrouchPostDist = 2f;  // Fix 6.4: 延迟起身距离（离开低矮区后保持蹲下直到安全距离）
 
     // ─── Physics2D节流 ───
     private int _frameCounter;
@@ -902,9 +1458,15 @@ public sealed class NpcPathFollower
     private bool _cachedLeftWall;
     private bool _wallCacheValid;
 
+    // ─── 蹬墙跳等待计时器（Fix 4.2: 先贴墙建立sliding状态再Jump） ───
+    private float _wallClimbPressTimer;
+    private const float WallClimbPressDelay = 0.2f;
+
     public bool IsFinished => _path.Count == 0 || _currentIndex >= _path.Count;
     public Vector2 CurrentTarget => IsFinished ? _body.transform.position : _path[_currentIndex].Position;
     public int RemainingWaypoints => Mathf.Max(0, _path.Count - _currentIndex);
+    public bool ForceRepath { get; private set; }  // Fix 6.2: 卡住且位置修正策略耗尽时请求强制重寻路
+    public void ClearForceRepath() => ForceRepath = false;
 
     public NpcPathFollower(Body body, float baseSpeed)
     {
@@ -917,12 +1479,14 @@ public sealed class NpcPathFollower
         _path = path ?? new List<PathStep>();
         _currentIndex = 0;
         _actionTimer = 0f;
+        ForceRepath = false;
     }
 
     public void Clear()
     {
         _path.Clear();
         _currentIndex = 0;
+        ForceRepath = false;
         NpcNativeSuppressor.SetCrouchRequested(_body, false);
     }
 
@@ -994,8 +1558,27 @@ public sealed class NpcPathFollower
         if (horizontalDir == 0f) horizontalDir = 1f;
         var heightDiff = target.y - pos.y;
 
-        // 蹲下状态管理：根据当前动作设置/清除蹲下请求
-        NpcNativeSuppressor.SetCrouchRequested(_body, step.Action == PathAction.Crouch);
+        // Fix 6.4: 智能蹲下管理 - 预蹲+延迟起身，确保crouchAmount有足够渐变时间
+        // 游戏原生crouchAmount lerp速率6/s，达0.88（通过3格通道）需~0.35s，NPC约6格/s行走 -> 需2格预蹲
+        var wantsCrouch = step.Action == PathAction.Crouch;
+        if (!wantsCrouch)
+        {
+            // 预蹲：当前Walk路点接近下一个Crouch路点时提前蹲下
+            if (_currentIndex + 1 < _path.Count && _path[_currentIndex + 1].Action == PathAction.Crouch)
+            {
+                var distToCrouch = Vector2.Distance(pos, _path[_currentIndex + 1].Position);
+                if (distToCrouch <= CrouchPreDist)
+                    wantsCrouch = true;
+            }
+            // 延迟起身：刚离开Crouch路点时保持蹲下，避免碰撞体未恢复时撞天花板
+            if (!wantsCrouch && _currentIndex > 0 && _path[_currentIndex - 1].Action == PathAction.Crouch)
+            {
+                var distFromCrouch = Vector2.Distance(pos, _path[_currentIndex - 1].Position);
+                if (distFromCrouch <= CrouchPostDist)
+                    wantsCrouch = true;
+            }
+        }
+        NpcNativeSuppressor.SetCrouchRequested(_body, wantsCrouch);
 
         switch (step.Action)
         {
@@ -1009,10 +1592,16 @@ public sealed class NpcPathFollower
                 ExecuteDrop(horizontalDir, pos);
                 break;
             case PathAction.WallClimb:
-                ExecuteWallClimb(horizontalDir, heightDiff, pos);
+                ExecuteWallClimb(horizontalDir, heightDiff, pos, dt);
                 break;
             case PathAction.Crouch:
                 ExecuteCrouch(horizontalDir, pos, dt);
+                break;
+            case PathAction.Climb:
+                ExecuteClimb(horizontalDir, pos, target);
+                break;
+            case PathAction.Bounce:
+                ExecuteBounce(horizontalDir, pos, target);
                 break;
         }
 
@@ -1050,7 +1639,7 @@ public sealed class NpcPathFollower
         _body.moveDir = new Vector2(horizontalDir, 0f);
         _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
 
-        var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.6f, NpcPathfinder.GroundMask);
+        var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.7f, NpcPathfinder.GroundMask);
 
         if (_body.grounded && hasHeadroom)
         {
@@ -1068,7 +1657,50 @@ public sealed class NpcPathFollower
         _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
     }
 
-    private void ExecuteWallClimb(float horizontalDir, float heightDiff, Vector2 pos)
+    /// <summary>
+    /// Fix 4.1: 攀爬绳执行。
+    /// currentClimbable==null时：设moveDir.y>0.5触发原生StartClimbing（Body.cs:3299）
+    /// currentClimbable!=null时：设moveDir.y=1，原生攀爬物理自动上升
+    /// </summary>
+    private void ExecuteClimb(float horizontalDir, Vector2 pos, Vector2 target)
+    {
+        if (_body.currentClimbable != null)
+        {
+            // 已抓绳：持续向上攀爬
+            _body.moveDir = new Vector2(0f, 1f);
+        }
+        else
+        {
+            // 未抓绳：朝最近绳索移动并向上，触发原生StartClimbing
+            var climbable = Climbable.GetClosestClimbable(pos);
+            if (climbable != null)
+            {
+                var climbablePos = climbable.bounds.ClosestPoint(pos);
+                var dirToClimbable = Mathf.Sign(climbablePos.x - pos.x);
+                if (dirToClimbable == 0f) dirToClimbable = horizontalDir;
+                _body.moveDir = new Vector2(dirToClimbable, 1f);
+            }
+            else
+            {
+                // 附近无绳索，朝目标方向移动并向上
+                _body.moveDir = new Vector2(horizontalDir, 1f);
+            }
+        }
+        _body.targetLookPos = new Vector3(target.x, target.y, 0f);
+    }
+
+    /// <summary>
+    /// Fix 4.7: 弹射地形执行。
+    /// NPC走上垫子/菇时原生OnCollisionEnter2D/OnTriggerEnter2D自动弹射（y=65或50-70）。
+    /// 地面时朝目标方向移动（走到垫子上触发弹射），空中时继续水平移动控制落点。
+    /// </summary>
+    private void ExecuteBounce(float horizontalDir, Vector2 pos, Vector2 target)
+    {
+        _body.moveDir = new Vector2(horizontalDir, 0f);
+        _body.targetLookPos = new Vector3(target.x, target.y, 0f);
+    }
+
+    private void ExecuteWallClimb(float horizontalDir, float heightDiff, Vector2 pos, float dt)
     {
         var (rightWall, leftWall) = GetWallChecks(pos);
 
@@ -1076,14 +1708,23 @@ public sealed class NpcPathFollower
         {
             var wallDir = rightWall ? 1f : -1f;
             _body.moveDir = new Vector2(wallDir, 0f);
-            try { _body.Jump(); } catch { }
+            // Fix 4.2: 先持续贴墙移动建立sliding状态，再触发Jump()
+            // HandleGroundedState需要moveDir.x朝墙+墙射线命中来设置slidingRight/Left
+            // canWalljump* = timeSinceSlid* < 0.21s，需至少1帧HandleGroundedState运行
+            _wallClimbPressTimer += dt;
+            if (_wallClimbPressTimer >= WallClimbPressDelay)
+            {
+                try { _body.Jump(); } catch { }
+                _wallClimbPressTimer = 0f;
+            }
         }
         else
         {
+            _wallClimbPressTimer = 0f;
             _body.moveDir = new Vector2(horizontalDir, 0f);
             if (_body.grounded)
             {
-                var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.6f, NpcPathfinder.GroundMask);
+                var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.7f, NpcPathfinder.GroundMask);
                 if (hasHeadroom) { try { _body.Jump(); } catch { } }
             }
         }
@@ -1129,10 +1770,11 @@ public sealed class NpcPathFollower
         var mask = NpcPathfinder.GroundMask;
         var dir = new Vector2(horizontalDir, 0f);
 
-        var frontHit = Physics2D.Raycast(pos, dir, 0.5f, mask);
+        // Fix 4.4: 0.3f（原0.5f），让原生TryStepUp（检测距离1.3格、自动踏≤1格台阶）优先处理
+        var frontHit = Physics2D.Raycast(pos, dir, 0.3f, mask);
         if (frontHit)
         {
-            var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.6f, mask);
+            var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.7f, mask);
             if (hasHeadroom) { try { _body.Jump(); } catch { } }
         }
     }
@@ -1140,37 +1782,104 @@ public sealed class NpcPathFollower
     private int _correctionCount;
     private void TryPositionCorrection()
     {
-        if (_correctionCount >= MaxPositionCorrections) return;
+        // Fix 6.2: 所有修正策略耗尽时请求强制重寻路
+        if (_correctionCount >= MaxPositionCorrections)
+        {
+            ForceRepath = true;
+            Plugin.Log.LogInfo($"[NpcPathFollower] All corrections exhausted, requesting repath at {_body.transform.position}");
+            return;
+        }
 
         var pos = _body.transform.position;
         var mask = NpcPathfinder.GroundMask;
 
+        // 策略1：嵌入地面 -> 上移0.5格
         var overlap = Physics2D.OverlapPoint(pos, mask);
         if (overlap != null)
         {
             _body.transform.position = new Vector3(pos.x, pos.y + 0.5f, pos.z);
             _correctionCount++;
             Plugin.Log.LogInfo($"[NpcPathFollower] Position correction #{_correctionCount}: moved up 0.5 at {pos}");
+            return;
+        }
+
+        // 策略2：双墙夹住 -> 上移1.0格
+        var right = Physics2D.Raycast(pos, Vector2.right, 0.4f, mask);
+        var left = Physics2D.Raycast(pos, Vector2.left, 0.4f, mask);
+        if (right && left)
+        {
+            _body.transform.position = new Vector3(pos.x, pos.y + 1f, pos.z);
+            _correctionCount++;
+            Plugin.Log.LogInfo($"[NpcPathFollower] Position correction #{_correctionCount}: squeezed out at {pos}");
+            return;
+        }
+
+        // Fix 6.2 策略3：后退脱困 - 单侧有墙或无墙但仍卡住时，反方向后退1.5格
+        var moveDirX = _body.moveDir.x;
+        var backDir = Mathf.Abs(moveDirX) > 0.01f ? -Mathf.Sign(moveDirX) : -1f;
+        var backPos = (Vector2)pos + new Vector2(backDir * 1.5f, 0f);
+        if (!Physics2D.OverlapPoint(backPos, mask))
+        {
+            _body.transform.position = new Vector3(backPos.x, backPos.y, pos.z);
+            _correctionCount++;
+            Plugin.Log.LogInfo($"[NpcPathFollower] Position correction #{_correctionCount}: backed up {backDir} at {pos}");
         }
         else
         {
-            var right = Physics2D.Raycast(pos, Vector2.right, 0.4f, mask);
-            var left = Physics2D.Raycast(pos, Vector2.left, 0.4f, mask);
-            if (right && left)
-            {
-                _body.transform.position = new Vector3(pos.x, pos.y + 1f, pos.z);
-                _correctionCount++;
-                Plugin.Log.LogInfo($"[NpcPathFollower] Position correction #{_correctionCount}: squeezed out at {pos}");
-            }
+            // 后退位置也不可行 -> 标记强制重寻路
+            ForceRepath = true;
+            Plugin.Log.LogInfo($"[NpcPathFollower] Backward blocked, requesting repath at {pos}");
         }
     }
 
     private void AdvanceWaypoint()
     {
+        // Fix 4.1: 离开Climb路点时释放攀爬绳
+        if (_currentIndex < _path.Count && _path[_currentIndex].Action == PathAction.Climb)
+        {
+            if (_body.currentClimbable != null)
+                _body.StopClimbing();
+        }
+
         _currentIndex++;
         _actionTimer = 0f;
         _correctionCount = 0;
         _wallCacheValid = false; // 新waypoint失效墙壁缓存
+        _wallClimbPressTimer = 0f; // Fix 4.2: 重置蹬墙跳计时器
+
+        // Fix 5.4: Walk段路径平滑 - 跳过LOS可达的中间路点
+        TryStringPull();
+    }
+
+    /// <summary>
+    /// Fix 5.4: Walk段路径平滑（String Pulling）。
+    /// 从当前Walk路点向前看最多6个连续Walk路点，跳过LOS可达的中间路点，
+    /// 消除直线平台上的Z字形移动。仅在AdvanceWaypoint时调用，非每帧。
+    /// 仅平滑Walk段，不平滑Crouch段（蹲下段需精确控制）。
+    /// </summary>
+    private void TryStringPull()
+    {
+        if (_currentIndex >= _path.Count) return;
+        if (_path[_currentIndex].Action != PathAction.Walk) return;
+
+        var pos = (Vector2)_body.transform.position;
+        var bestSkip = _currentIndex;
+        const int maxLookAhead = 6;
+
+        for (var i = _currentIndex + 1; i < _path.Count && i <= _currentIndex + maxLookAhead; i++)
+        {
+            if (_path[i].Action != PathAction.Walk) break;
+            if (Mathf.Abs(_path[i].Position.y - pos.y) > 1.5f) break;
+            if (!NpcPathfinder.HasLineOfSight(pos, _path[i].Position)) break;
+            bestSkip = i;
+        }
+
+        if (bestSkip > _currentIndex)
+        {
+            _currentIndex = bestSkip;
+            _actionTimer = 0f;
+            _correctionCount = 0;
+        }
     }
 
     public bool NeedsRepath(float dt)

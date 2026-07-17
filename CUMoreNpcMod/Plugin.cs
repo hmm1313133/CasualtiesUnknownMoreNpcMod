@@ -2,6 +2,7 @@
 using BepInEx;
 using BepInEx.Logging;
 using HarmonyLib;
+using CUMoreNpcMod.Behavior;
 using CUMoreNpcMod.Core;
 using CUMoreNpcMod.Controller;
 using CUMoreNpcMod.DebugTools;
@@ -64,6 +65,7 @@ public sealed class Plugin : BaseUnityPlugin
     {
         // 新场景加载时先清理旧世界状态（NPC、预制体、缓存）
         NpcSpawnManager.OnWorldUnloaded();
+        NpcPathfinder.ClearAllCaches();
         // 延迟检测是否为游戏场景（有玩家Body时触发OnWorldReady）
         _pendingWorldReady = true;
         _sceneLoadTimer = 0f;
@@ -74,6 +76,7 @@ public sealed class Plugin : BaseUnityPlugin
     {
         // 场景卸载时清理所有NPC和缓存
         NpcSpawnManager.OnWorldUnloaded();
+        NpcPathfinder.ClearAllCaches();
         _pendingWorldReady = false;
         Log.LogInfo($"[Plugin] Scene unloaded: {scene.name}, NPCs cleaned up.");
     }

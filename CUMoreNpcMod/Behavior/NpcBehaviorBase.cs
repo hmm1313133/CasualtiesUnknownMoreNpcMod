@@ -74,6 +74,10 @@ public abstract class NpcBehaviorBase
     // ─── 速度控制 ───
     private float _baseMaxSpeed;
 
+    // ─── 蹬墙跳等待计时器（Fix 4.2: MoveDirectly中先贴墙建立sliding状态再Jump） ───
+    private float _directWallClimbTimer;
+    private const float DirectWallClimbDelay = 0.2f;
+
     // ─── 视线滞后（Hysteresis） ───
     private float _lostSightTimer;
     private const float LostSightDelay = 0.3f;
@@ -414,9 +418,11 @@ public abstract class NpcBehaviorBase
 
         // 路径完成或需要重算
         var repathInterval = State is NpcState.Chase or NpcState.Investigate ? 0.5f : RepathInterval;
-        if (PathFollower.IsFinished || _repathTimer >= repathInterval)
+        // Fix 6.2: 路径跟随器卡住且位置修正策略耗尽时强制重寻路
+        if (PathFollower.IsFinished || _repathTimer >= repathInterval || PathFollower.ForceRepath)
         {
             _repathTimer = 0f;
+            PathFollower.ClearForceRepath();
             if (HasMoveTarget)
             {
                 var path = NpcPathfinder.FindPath(NpcBody.transform.position, CurrentMoveTarget, NpcBody);
@@ -434,8 +440,17 @@ public abstract class NpcBehaviorBase
         PathFollower.ResetRepathTimer();
         if (!PathFollower.Tick(dt, GetSpeedMultiplier()))
         {
-            // 路径完成
-            HasMoveTarget = false;
+            // Fix 5.3: 路径完成 - 检查是否到达最终目标（部分路径支持）
+            var distToTarget = Vector2.Distance(NpcBody.transform.position, CurrentMoveTarget);
+            if (distToTarget < 2f)
+            {
+                HasMoveTarget = false;
+            }
+            else
+            {
+                // 未到达最终目标（部分路径完成），强制下帧repath到原目标
+                _repathTimer = repathInterval;
+            }
         }
     }
 
@@ -466,12 +481,30 @@ public abstract class NpcBehaviorBase
         var wantJump = false;
 
         var mask = NpcPathfinder.GroundMask;
-        // 站立碰撞体高度≈5.0，中心在pos，上半身延伸约2.6格
-        var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.6f, mask);
+        // Fix 6.5: 三段式蹲下检测，统一与NpcPathfinder的5格/3格标准
+        // 站立碰撞体半高2.5+edgeRadius*2=2.7，蹲下碰撞体半高1.25+0.25=1.5
+        const float StandHeadroom = 2.7f;
+        const float CrouchHeadroom = 1.5f;
 
-        // 低矮天花板检测：站立碰撞体上半身(2.6格)被阻挡 -> 蹲下通过
-        // 蹲下碰撞体上半身仅约1.35格，能通过更矮的通道
-        var ceilingLow = !hasHeadroom;
+        // 1. 当前位置站立检测：上方2.7格内有遮挡 -> 天花板低
+        var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, StandHeadroom, mask);
+        // 2. 前方预蹲检测：前方2格处天花板低 -> 提前蹲下
+        //    crouchAmount lerp速率6/s，NPC约6格/s行走，2格≈0.33s lerp到0.83足够通过
+        var frontPos = pos + Vector2.right * horizontalDir * 2f;
+        var frontHeadroom = !Physics2D.Raycast(frontPos, Vector2.up, StandHeadroom, mask);
+
+        var ceilingLow = !hasHeadroom || !frontHeadroom;
+
+        // 3. 蹲下可行性验证：需蹲下时检查蹲下后能否通过（1.5格空间）
+        //    蹲下也过不去则不强制蹲下，让跳跃/fallback逻辑处理
+        if (ceilingLow)
+        {
+            var canCrouchHere = !Physics2D.Raycast(pos, Vector2.up, CrouchHeadroom, mask);
+            var canCrouchFront = !Physics2D.Raycast(frontPos, Vector2.up, CrouchHeadroom, mask);
+            if (!canCrouchHere && !canCrouchFront)
+                ceilingLow = false;
+        }
+
         NpcNativeSuppressor.SetCrouchRequested(NpcBody, ceilingLow);
 
         // 卡墙检测（蹲下时不跳，避免撞天花板）
@@ -495,8 +528,22 @@ public abstract class NpcBehaviorBase
             {
                 var wallDir = rightWall ? 1f : -1f;
                 NpcBody.moveDir = new Vector2(wallDir, 0f);
-                wantJump = true;
+                // Fix 4.2: 先持续贴墙建立sliding状态，再触发Jump()
+                _directWallClimbTimer += Time.deltaTime;
+                if (_directWallClimbTimer >= DirectWallClimbDelay)
+                {
+                    wantJump = true;
+                    _directWallClimbTimer = 0f;
+                }
             }
+            else
+            {
+                _directWallClimbTimer = 0f;
+            }
+        }
+        else
+        {
+            _directWallClimbTimer = 0f;
         }
 
         if (wantJump)

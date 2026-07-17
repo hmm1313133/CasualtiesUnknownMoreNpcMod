@@ -101,6 +101,50 @@ public static class NpcEntityFactory
     // ─── 状态剥离 ───
 
     /// <summary>
+    /// 清理Body上的所有玩家状态：销毁物品/穿戴、重置limb健康、重置生命体征。
+    /// 可在任何Body上调用（KrokMP克隆体或工厂克隆体）。
+    /// </summary>
+    public static void CleanBody(Body body)
+    {
+        if (body == null)
+        {
+            Plugin.Log.LogWarning("[NpcEntityFactory] CleanBody: body is null!");
+            return;
+        }
+
+        Plugin.Log.LogInfo($"[NpcEntityFactory] CleanBody: col.size={body.col.size}, col.offset={body.col.offset}, col.edgeRadius={body.col.edgeRadius}");
+
+        // 1. 销毁所有手持物品（直接Destroy而非DropItem，避免在世界中生成掉落物）
+        StripInventory(body);
+
+        // 2. 销毁所有穿戴装备（后续由NpcEquipment随机分配）
+        StripWearables(body);
+
+        // 3. 移除limb上的医疗组件（SplintLimb/ChilledLimb/TourniquetScript），
+        //    这些组件的Update()会持续重新应用受伤效果
+        StripLimbMedicalComponents(body);
+
+        // 4. 销毁limb上的视觉残留（BrokenBone子对象、OnLimbWound临时伤口精灵）
+        StripLimbVisualArtifacts(body);
+
+        // 5. 重置所有limb到健康状态（包括infected/shrapnel/blockedBleeding等）
+        HealAllLimbs(body);
+
+        // 6. 重置核心生命体征
+        ResetVitals(body);
+
+        // 7. 清除移动/状态标志
+        body.moveDir = Vector2.zero;
+        body.crouching = false;
+        body.crouchAmount = 0f;
+        body.sleeping = false;
+        body.forceWalk = false;
+        body.idleTime = 0f;
+
+        Plugin.Log.LogInfo("[NpcEntityFactory] Body cleaned: inventory destroyed, wearables destroyed, vitals reset.");
+    }
+
+    /// <summary>
     /// 从克隆体上剥离所有玩家特定状态，使其成为干净模板。
     /// </summary>
     private static void StripPlayerState(GameObject obj)
@@ -111,42 +155,22 @@ public static class NpcEntityFactory
             Plugin.Log.LogWarning("[NpcEntityFactory] StripPlayerState: no Body found!");
             return;
         }
-
-        // 记录碰撞体尺寸（用于验证蹲下通道高度计算）
-        Plugin.Log.LogInfo($"[NpcEntityFactory] Body col.size={body.col.size}, col.offset={body.col.offset}, col.edgeRadius={body.col.edgeRadius}");
-
-        // 1. 丢弃所有手持物品
-        StripInventory(body);
-
-        // 2. 丢弃所有穿戴装备（后续由NpcEquipment随机分配）
-        StripWearables(body);
-
-        // 3. 重置所有limb到健康状态
-        HealAllLimbs(body);
-
-        // 4. 重置核心生命体征
-        ResetVitals(body);
-
-        // 5. 清除移动/状态标志
-        body.moveDir = Vector2.zero;
-        body.crouching = false;
-        body.crouchAmount = 0f;
-        body.sleeping = false;
-        body.forceWalk = false;
-        body.idleTime = 0f;
-
-        Plugin.Log.LogInfo("[NpcEntityFactory] Player state stripped: inventory, wearables, vitals reset.");
+        CleanBody(body);
     }
 
     private static void StripInventory(Body body)
     {
-        // 丢弃所有slot中的物品
-        for (var i = 0; i < 3; i++)
+        // 销毁所有slot中的物品（直接Destroy而非DropItem，避免在世界中生成掉落物）
+        for (var i = 0; i < body.slots.Length; i++)
         {
             try
             {
                 if (body.HoldingItem(i))
-                    body.DropItem(i);
+                {
+                    var item = body.GetItem(i);
+                    if (item != null)
+                        UnityEngine.Object.Destroy(item.gameObject);
+                }
             }
             catch { /* 忽略 */ }
         }
@@ -157,10 +181,81 @@ public static class NpcEntityFactory
         try
         {
             var wearables = body.GetAllWearables();
-            for (var i = wearables.Count - 1; i >= 0; i--)
-                body.DropWearable(wearables[i]);
+            foreach (var w in wearables)
+            {
+                if (w != null)
+                    UnityEngine.Object.Destroy(w.gameObject);
+            }
         }
         catch { /* 忽略 */ }
+    }
+
+    /// <summary>
+    /// 移除limb上的医疗组件。这些组件的Start()/Update()会持续修改limb字段：
+    /// - SplintLimb: 设splinted=true，修改boneHealTimer/dislocationTimer
+    /// - ChilledLimb: 修改muscleHealth/pain
+    /// - TourniquetScript: 设blockedBleeding=true，修改pain/respiratoryRate/muscleHealth/infected
+    /// 不移除的话，HealAllLimbs重置的字段会被这些组件的Update()覆盖回来。
+    /// </summary>
+    private static void StripLimbMedicalComponents(Body body)
+    {
+        if (body.limbs == null) return;
+        foreach (var limb in body.limbs)
+        {
+            if (limb == null) continue;
+            try
+            {
+                // 销毁组件（不销毁GameObject，因为这些组件挂在limb GameObject上）
+                var splint = limb.GetComponent<SplintLimb>();
+                if (splint != null) UnityEngine.Object.Destroy(splint);
+
+                var chilled = limb.GetComponent<ChilledLimb>();
+                if (chilled != null) UnityEngine.Object.Destroy(chilled);
+
+                var tourniquet = limb.GetComponent<TourniquetScript>();
+                if (tourniquet != null) UnityEngine.Object.Destroy(tourniquet);
+            }
+            catch { /* 忽略 */ }
+        }
+    }
+
+    /// <summary>
+    /// 销毁limb上的视觉残留子对象：
+    /// - "BrokenBone"子对象：BreakBone()创建的骨折视觉精灵（private brokenBoneObj引用，无法直接访问）
+    /// - OnLimbWound子对象：CreateTemporarySprite()创建的临时伤口精灵
+    /// 注意：不销毁Limb.Awake()创建的粒子系统子对象（BleedParticle/UnderwaterBleedParticle/WaterDrip）
+    /// </summary>
+    private static void StripLimbVisualArtifacts(Body body)
+    {
+        if (body.limbs == null) return;
+        foreach (var limb in body.limbs)
+        {
+            if (limb == null) continue;
+            try
+            {
+                // 遍历所有子对象，销毁视觉残留
+                for (var i = limb.transform.childCount - 1; i >= 0; i--)
+                {
+                    var child = limb.transform.GetChild(i);
+                    if (child == null) continue;
+
+                    // 销毁BrokenBone精灵（MakeBoneSprite创建的名为"BrokenBone"的子对象）
+                    if (child.name == "BrokenBone")
+                    {
+                        UnityEngine.Object.Destroy(child.gameObject);
+                        continue;
+                    }
+
+                    // 销毁OnLimbWound临时伤口精灵
+                    if (child.GetComponent<OnLimbWound>() != null)
+                    {
+                        UnityEngine.Object.Destroy(child.gameObject);
+                        continue;
+                    }
+                }
+            }
+            catch { /* 忽略 */ }
+        }
     }
 
     private static void HealAllLimbs(Body body)
@@ -169,6 +264,8 @@ public static class NpcEntityFactory
         foreach (var limb in body.limbs)
         {
             if (limb == null) continue;
+
+            // ── 伤情状态 ──
             limb.muscleHealth = 100f;
             limb.skinHealth = 100f;
             limb.pain = 0f;
@@ -178,9 +275,25 @@ public static class NpcEntityFactory
             limb.splinted = false;
             limb.dismembered = false;
             limb.strokeAffected = false;
-            limb.infectionAmount = 0f;
+            limb.infected = false;              // 之前遗漏！Limb.Update()据此扩散感染
+            limb.shrapnel = 0;                  // 之前遗漏！hasShrapnel阻止凝血和肌肉恢复
+            limb.blockedBleeding = false;       // 之前遗漏！TourniquetScript设置，阻止totalBleedAmount
             limb.boneHealTimer = 0f;
             limb.dislocationTimer = 0f;
+            limb.infectionAmount = 0f;
+            limb.infectionCheckTime = 0f;       // 之前遗漏
+
+            // ── 医疗效果残留 ──
+            limb.bandageSlowAmount = 0f;        // 之前遗漏！绷带减速凝血效果
+            limb.skinHealAmount = 0f;           // 之前遗漏！皮肤治疗加速
+            limb.disinfectionTime = 0f;         // 之前遗漏！消毒效果
+            limb.furBloodAmount = 0f;           // 之前遗漏！皮毛血迹视觉
+
+            // ── 乘数/系数（重置为默认值） ──
+            limb.brokenPainMultiplier = 0f;     // 之前遗漏！Start()中 *= fracturepain
+            limb.infectionSpeedMult = 1f;       // 之前遗漏！默认1f
+            limb.bandageMinigameSpeedMult = 1f; // 之前遗漏！默认1f
+            limb.starvationHealthLossMult = 1f; // 之前遗漏！默认1f
         }
     }
 
@@ -229,6 +342,21 @@ public static class NpcEntityFactory
         body.caffeinated = 0f;
         body.brainGrowSickness = 0f;
         body.weightOffset = 0f;
+        body.snowAmount = 0f;            // 之前遗漏
+
+        // ── 药物/情绪效果（之前遗漏） ──
+        body.curAdrenaline = 0f;         // HandleBody中从adrenaline lerp，但spawn时可能残留
+        body.opiateHappiness = 0f;       // 阿片类药物效果
+        body.antidepressantHappiness = 0f; // 抗抑郁药效果
+
+        // ── 免疫/爪（之前遗漏） ──
+        body.curImmunityMult = 1f;       // HandlePeriodicChecks设置，NPC跳过该方法
+        body.clawHealth = 100f;
+        body.clawRegrowTime = 0f;
+
+        // ── 运动残留（之前遗漏） ──
+        body.liquidSlipTime = 0f;
+        body.timeSlidfor = 0f;
     }
 
     // ─── NPC实例化 ───
@@ -271,14 +399,7 @@ public static class NpcEntityFactory
         body.transform.position = pos;
 
         // 重置实例状态（Instantiate可能触发Awake/Start修改值）
-        ResetVitals(body);
-        HealAllLimbs(body);
-        body.moveDir = Vector2.zero;
-        body.crouching = false;
-        body.crouchAmount = 0f;
-        body.sleeping = false;
-        body.forceWalk = false;
-        body.idleTime = 0f;
+        CleanBody(body);
         body.targetLookPos = (Vector2)body.transform.position + Vector2.right * 5f;
 
         return body;

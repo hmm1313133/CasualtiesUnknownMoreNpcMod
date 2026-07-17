@@ -10,15 +10,25 @@ namespace CUMoreNpcMod.DebugTools;
 public sealed class NpcDebugHotkeys
 {
     private readonly ManualLogSource _log;
+    private float _heartbeatTimer;
 
     public NpcDebugHotkeys(ManualLogSource log) => _log = log;
 
     public void Tick()
     {
+        // 心跳日志：每5秒打印一次，确认Tick在运行
+        _heartbeatTimer += Time.deltaTime;
+        if (_heartbeatTimer >= 5f)
+        {
+            _heartbeatTimer = 0f;
+            _log.LogInfo($"[Debug] Heartbeat - Tick running. WorldReady={NpcSpawnManager.WorldReady}, NPCs={NpcController.Count}");
+        }
+
         if (Input.GetKeyDown(KeyCode.F7))
         {
-            _log.LogInfo("[Debug] F7 - force spawning NPCs...");
+            _log.LogInfo($"[Debug] F7 pressed! WorldReady={NpcSpawnManager.WorldReady}, NPCs={NpcController.Count}, FrameworkInit={Core.NpcFrameworkApi.IsInitialized}");
             NpcSpawnManager.ForceSpawn(3);
+            _log.LogInfo($"[Debug] F7 done. NPCs={NpcController.Count}");
         }
 
         if (Input.GetKeyDown(KeyCode.F8))

@@ -42,22 +42,29 @@ public static class NpcSpawnManager
     /// </summary>
     public static void ForceSpawn(int count = 3)
     {
-        _log?.LogInfo($"[NpcSpawnManager] ForceSpawn {count} NPCs requested.");
+        _log?.LogInfo($"[NpcSpawnManager] === ForceSpawn START: count={count}, FrameworkInit={NpcFrameworkApi.IsInitialized}, WorldReady={_worldReady}, CurrentNPCs={NpcController.Count} ===");
         _worldReady = true;
 
         if (!NpcFrameworkApi.IsInitialized)
         {
             _log?.LogWarning("[NpcSpawnManager] Framework not initialized! Attempting direct spawn...");
             DirectSpawn(count);
+            _log?.LogInfo($"[NpcSpawnManager] === ForceSpawn END (direct fallback). NPCs={NpcController.Count} ===");
             return;
         }
 
         // 尝试世界生成计划 + 事件生成计划
+        _log?.LogInfo("[NpcSpawnManager] Step 1: DoSpawn(useWorldPlan=true)...");
         DoSpawn(useWorldPlan: true);
+        _log?.LogInfo($"[NpcSpawnManager] After world plan: NPCs={NpcController.Count}");
 
         // 如果生成数量不够，补充事件生成
         if (NpcController.Count < count)
+        {
+            _log?.LogInfo($"[NpcSpawnManager] Step 2: DoSpawn(useWorldPlan=false), need more (have {NpcController.Count}, want {count})...");
             DoSpawn(useWorldPlan: false);
+            _log?.LogInfo($"[NpcSpawnManager] After event plan: NPCs={NpcController.Count}");
+        }
 
         // 如果还是0个，直接用默认定义强制生成
         if (NpcController.Count == 0)
@@ -66,28 +73,28 @@ public static class NpcSpawnManager
             DirectSpawn(count);
         }
 
-        _log?.LogInfo($"[NpcSpawnManager] ForceSpawn done. Active NPCs: {NpcController.Count}");
+        _log?.LogInfo($"[NpcSpawnManager] === ForceSpawn END. Active NPCs: {NpcController.Count} ===");
     }
 
     private static void DoSpawn(bool useWorldPlan)
     {
         if (!NpcFrameworkApi.IsInitialized)
         {
-            _log?.LogWarning("[NpcSpawnManager] Framework not initialized.");
+            _log?.LogWarning("[NpcSpawnManager] DoSpawn: Framework not initialized.");
             return;
         }
 
         var plan = useWorldPlan ? NpcFrameworkApi.BuildWorldSpawns() : NpcFrameworkApi.BuildEventSpawns();
-        _log?.LogInfo($"[NpcSpawnManager] {(useWorldPlan ? "World" : "Event")} spawn plan: {plan.Count} entries, EffectiveMode={NpcFrameworkApi.EffectiveMode}");
+        _log?.LogInfo($"[NpcSpawnManager] DoSpawn({(useWorldPlan ? "World" : "Event")}): plan={plan.Count} entries, Mode={NpcFrameworkApi.EffectiveMode}");
 
         if (plan.Count == 0)
         {
-            _log?.LogInfo("[NpcSpawnManager] Spawn plan is empty.");
+            _log?.LogInfo("[NpcSpawnManager] DoSpawn: plan is empty.");
             return;
         }
 
         var player = GetPlayerBody();
-        _log?.LogInfo($"[NpcSpawnManager] Player body: {(player != null ? player.transform.position.ToString() : "null")}");
+        _log?.LogInfo($"[NpcSpawnManager] DoSpawn: player={(player != null ? player.transform.position.ToString() : "null")}");
 
         foreach (var req in plan)
             SpawnNpcs(req, player);
@@ -161,16 +168,18 @@ public static class NpcSpawnManager
     private static void SpawnNpcs(NpcSpawnRequest req, Body? player)
     {
         var def = FindDefinition(req.NpcKey);
-        if (def == null) { _log?.LogWarning($"[NpcSpawnManager] Definition not found: {req.NpcKey}"); return; }
+        if (def == null) { _log?.LogWarning($"[NpcSpawnManager] SpawnNpcs: Definition not found: {req.NpcKey}"); return; }
 
+        _log?.LogInfo($"[NpcSpawnManager] SpawnNpcs: key={req.NpcKey}, count={req.Count}, def={def.Key}");
         for (var i = 0; i < req.Count; i++)
         {
             var pos = GetSpawnPosition(player);
+            _log?.LogInfo($"[NpcSpawnManager] SpawnNpcs: creating #{i} at {pos}");
             var ctrl = NpcController.Create(def, pos);
             if (ctrl != null)
-                _log?.LogInfo($"[NpcSpawnManager] Spawned {def.Key} at {pos}");
+                _log?.LogInfo($"[NpcSpawnManager] SpawnNpcs: OK {def.Key} at {pos}");
             else
-                _log?.LogWarning($"[NpcSpawnManager] Failed to spawn {def.Key}");
+                _log?.LogWarning($"[NpcSpawnManager] SpawnNpcs: FAILED {def.Key} at {pos}");
         }
     }
 
