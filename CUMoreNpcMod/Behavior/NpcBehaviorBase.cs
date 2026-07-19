@@ -68,23 +68,25 @@ public abstract class NpcBehaviorBase
 
     // ─── CanReachDirectly节流（避免每帧调用Physics2D） ───
     private float _directReachTimer;
-    private bool _cachedDirectReach;
     private const float DirectReachCheckInterval = 0.3f;
 
     // ─── 速度控制 ───
     private float _baseMaxSpeed;
 
-    // ─── 蹬墙跳等待计时器（Fix 4.2: MoveDirectly中先贴墙建立sliding状态再Jump） ───
-    private float _directWallClimbTimer;
-    private const float DirectWallClimbDelay = 0.28f;  // Fix 10.1: 对齐原生jumpCooldown=0.25s节奏
-    private const float DirectWallPushOff = 2.5f;      // Fix 10.1: 蹬墙弹离水平速度（格/s），配合moveDir回贴锯齿爬升
+    // ─── v2架构: 直扑/路径模式与不可达协议状态（移动执行已统一收敛到NpcMotor） ───
+    private bool _directMode;                 // 当前是否直扑模式
+    private int _modeDesireCount;             // 模式切换驻留计数（切直扑2次/切路径3次0.3s评估）
+    private bool _targetUnreachable;          // 目标不可达驻守状态
+    private float _unreachableApproachTimer;  // 不可达接近期剩余（期满后锚定驻守不走位）
+    private float _unreachableRecheckTimer;   // 不可达复查计时
+    private int _pathFailCount;               // 连续寻路失败次数
+    private int _execFailCount;               // 连续执行失败轮数（ForceRepath触发）
+    private const float UnreachableRecheckInterval = 2f;
+    private const float UnreachableApproachTime = 1.5f;
 
-    // ─── Fix 10.3/10.4: MoveDirectly无进展跳跃抑制 + 方向死区 ───
-    private float _lastDirectDir = 1f;       // 上次水平移动方向（|dir.x|<0.3死区内保持，防正上方目标Sign抖动左右来回跳）
-    private Vector2 _lastDirectJumpPos;      // 上次起跳位置
-    private bool _directJumpAirborne;        // 上次跳跃后尚未落地评估
-    private int _directJumpFailCount;        // 连续跳跃无进展次数（≥3抑制3s）
-    private float _directJumpSuppressTimer;  // 跳跃抑制剩余时间
+    // ─── v2架构: Flee目标离散化缓存（B7: 不再每帧重算15格外点导致repath抖动） ───
+    private Vector2 _fleeTarget;
+    private float _fleeTargetExpire = -1f;
 
     // ─── 视线滞后（Hysteresis） ───
     private float _lostSightTimer;
@@ -306,10 +308,75 @@ public abstract class NpcBehaviorBase
     /// </summary>
     protected abstract void ReturnToDefaultBehavior();
 
+    // ─── v2重构: 共享状态逻辑（模板方法，消除6子类TickChase/TickAttack/TickInvestigate复制粘贴） ───
+
+    /// <summary>调查参数：到达最后已知位置后的搜索停留时长。</summary>
+    protected virtual float InvestigateSearchTime => 5f;
+    /// <summary>调查参数：最大调查时长（超时放弃返回默认行为）。</summary>
+    protected virtual float InvestigateMaxTime => 8f;
+    /// <summary>逃跑参数：最大逃跑时长。</summary>
+    protected virtual float FleeMaxTime => 8f;
+
+    /// <summary>子类实现的默认行为（Idle/Patrol/Wander/Follow/ReturnToAnchor等无威胁状态）。</summary>
+    protected abstract void TickDefaultState(float dt);
+
     /// <summary>
-    /// 子类实现的状态特定逻辑。
+    /// v2重构: 状态分发默认实现。Chase/Attack/Investigate/Flee为共享逻辑，
+    /// 其余状态委托子类TickDefaultState。子类一般不重写本方法（Defensive因激怒计时重写）。
     /// </summary>
-    protected abstract void TickState(float dt);
+    protected virtual void TickState(float dt)
+    {
+        switch (State)
+        {
+            case NpcState.Chase: TickChaseShared(dt); break;
+            case NpcState.Attack: TickAttackShared(dt); break;
+            case NpcState.Investigate: TickInvestigateShared(dt); break;
+            case NpcState.Flee: TickFleeShared(dt); break;
+            default: TickDefaultState(dt); break;
+        }
+    }
+
+    /// <summary>共享追击：可见玩家时更新目标（直扑/路径/不可达协议由FollowPath统一处理）。</summary>
+    protected virtual void TickChaseShared(float dt)
+    {
+        if (Senses.CanSeePlayer)
+            SetMoveTarget(Senses.LastKnownPlayerPos);
+    }
+
+    /// <summary>共享攻击：面向+尝试攻击（FaceTarget带±1格死区不甩头）。</summary>
+    protected virtual void TickAttackShared(float dt)
+    {
+        var player = PlayerCamera.main?.body;
+        if (player != null && player.alive)
+        {
+            FaceTarget(player.transform.position);
+            Combat.TryAttack(player);
+        }
+        else
+        {
+            NpcBody.moveDir = Vector2.zero;
+        }
+    }
+
+    /// <summary>共享调查：前往最后已知位置，到达后搜索片刻或超时返回默认行为。</summary>
+    protected virtual void TickInvestigateShared(float dt)
+    {
+        SetMoveTarget(Senses.LastKnownPlayerPos);
+        var arrived = Vector2.Distance(NpcBody.transform.position, Senses.LastKnownPlayerPos) < 3f;
+        if ((arrived && StateTimer > InvestigateSearchTime) || StateTimer > InvestigateMaxTime)
+            ReturnToDefaultBehavior();
+    }
+
+    /// <summary>共享逃跑：朝离散撤离点逃跑，超时或不再该逃时返回默认行为。</summary>
+    protected virtual void TickFleeShared(float dt)
+    {
+        SetMoveTarget(GetFleePosition());
+        if (StateTimer > FleeMaxTime || !ShouldKeepFleeing())
+            ReturnToDefaultBehavior();
+    }
+
+    /// <summary>是否应继续逃跑。默认跟随低血量逻辑；Wander等"见玩家就逃"类型重写为距离判定。</summary>
+    protected virtual bool ShouldKeepFleeing() => ShouldFlee();
 
     /// <summary>
     /// 是否应该逃跑（低血量）。
@@ -341,6 +408,12 @@ public abstract class NpcBehaviorBase
         StateTimer = 0f;
         HasMoveTarget = false;
         PathFollower.Clear();
+        // v2架构: 状态切换时重置寻路/直扑/不可达状态
+        _targetUnreachable = false;
+        _pathFailCount = 0;
+        _execFailCount = 0;
+        _directMode = false;
+        _modeDesireCount = 0;
 
         switch (newState)
         {
@@ -366,12 +439,17 @@ public abstract class NpcBehaviorBase
     protected void FaceTarget(Vector2 target)
     {
         var pos = (Vector2)NpcBody.transform.position;
-        var dir = Mathf.Sign(target.x - pos.x);
-        if (dir == 0f) dir = 1f;
+        var dx = target.x - pos.x;
 
-        // 直接翻转朝向：dir>0需要isRight=true，dir<0需要isRight=false
-        if ((dir > 0 && !NpcBody.isRight) || (dir < 0 && NpcBody.isRight))
-            NpcBody.SwitchDir();
+        // v2: 朝向死区——目标近正上方(±1格)时不翻转朝向，
+        // 防驻守守望/攻击时玩家水平微移导致NPC左右甩头（横跳观感来源之一）
+        if (Mathf.Abs(dx) >= 1f)
+        {
+            var dir = Mathf.Sign(dx);
+            // 直接翻转朝向：dir>0需要isRight=true，dir<0需要isRight=false
+            if ((dir > 0 && !NpcBody.isRight) || (dir < 0 && NpcBody.isRight))
+                NpcBody.SwitchDir();
+        }
 
         SetLookAt(target);
     }
@@ -398,60 +476,144 @@ public abstract class NpcBehaviorBase
     }
 
     /// <summary>
-    /// 沿路径跟随移动。优先LOS直扑，其次A*路点寻路，最后fallback直接移动。
+    /// v2架构: 沿路径跟随移动。所有移动状态统一策略：
+    /// LOS可直扑（双向0.9s驻留防振荡）→ Motor直扑；否则 L2/L1寻路 → PathFollower；
+    /// 寻路连续失败 → 目标不可达协议（Motor自然停在最近点+面向目标+2s复查，根除横跳）。
+    /// 移动执行（跳跃/蹬墙/翻越/坠落保护）全部经由NpcMotor反应式处理。
     /// </summary>
     protected void FollowPath(float dt)
     {
         _repathTimer += dt;
+        _directReachTimer += dt;
 
-        // Chase/Investigate状态：优先LOS直扑（节流到每0.3s检查1次）
-        if (State is NpcState.Chase or NpcState.Investigate && HasMoveTarget)
+        var npcPos = (Vector2)NpcBody.transform.position;
+        var target = CurrentMoveTarget;
+
+        // ── 目标不可达协议：先短暂尽力接近（≤1.5s或受阻即停），之后完全锚定驻守 ──
+        // 修横跳根因A：不可达状态下持续DriveDirect会让NPC追踪玩家水平位置左右走；
+        // 锚定后玩家在对岸/高台上左右移动时NPC原地守望（仅面向，不走位）。
+        if (_targetUnreachable)
         {
-            _directReachTimer += dt;
-            if (_directReachTimer >= DirectReachCheckInterval)
+            _unreachableRecheckTimer -= dt;
+            if (_unreachableApproachTimer > 0f)
             {
-                _directReachTimer = 0f;
-                var npcPos = (Vector2)NpcBody.transform.position;
-                _cachedDirectReach = NpcPathfinder.CanReachDirectly(npcPos, CurrentMoveTarget, NpcBody);
+                _unreachableApproachTimer -= dt;
+                if (PathFollower.DriveDirect(target, dt) == MotorStatus.Blocked)
+                    _unreachableApproachTimer = 0f; // 已到最近点（崖边/墙根），立即锚定
             }
-
-            if (_cachedDirectReach)
+            else
             {
-                // LOS无遮挡且可达 -> 直接冲
-                PathFollower.Clear();
-                MoveDirectly(CurrentMoveTarget, GetSpeedMultiplier());
-                return;
+                NpcBody.moveDir = Vector2.zero;
             }
+            FaceTarget(target); // 带±1格朝向死区，玩家水平微移不再甩头
+            if (_unreachableRecheckTimer <= 0f)
+            {
+                _unreachableRecheckTimer = UnreachableRecheckInterval;
+                if (NpcPathfinder.CanReachDirectly(npcPos, target, NpcBody))
+                {
+                    _targetUnreachable = false;
+                    _pathFailCount = 0;
+                }
+                else
+                {
+                    var path = NpcPathfinder.FindPath(npcPos, target, NpcBody);
+                    if (path.Count > 0)
+                    {
+                        _targetUnreachable = false;
+                        _pathFailCount = 0;
+                        PathFollower.SetPath(path);
+                        _repathTimer = 0f;
+                    }
+                }
+            }
+            return;
         }
 
-        // 路径完成或需要重算
+        // ── 直扑/路径模式裁决（0.3s评估 + 双向驻留） ──
+        // 修横跳根因D：玩家反复跳沟/上下高台时，"切直扑立即"会诱导NPC反复掉头；
+        // 切直扑需连续2次确认（0.6s），切路径需连续3次（0.9s），双方向防抖。
+        if (_directReachTimer >= DirectReachCheckInterval)
+        {
+            _directReachTimer = 0f;
+            var canDirect = NpcPathfinder.CanReachDirectly(npcPos, target, NpcBody);
+            if (canDirect != _directMode)
+            {
+                var needConfirm = canDirect ? 2 : 3;
+                if (++_modeDesireCount >= needConfirm)
+                {
+                    _directMode = canDirect;
+                    _modeDesireCount = 0;
+                    if (_directMode) PathFollower.Clear();
+                    else _repathTimer = RepathInterval; // 切路径模式立即寻路
+                }
+            }
+            else _modeDesireCount = 0;
+        }
+
+        if (_directMode)
+        {
+            PathFollower.DriveDirect(target, dt);
+            return;
+        }
+
+        // ── 路径模式（L2 RegionGraph全局 + L1局部A*） ──
         var repathInterval = State is NpcState.Chase or NpcState.Investigate ? 0.5f : RepathInterval;
-        // Fix 6.2: 路径跟随器卡住且位置修正策略耗尽时强制重寻路
         if (PathFollower.IsFinished || _repathTimer >= repathInterval || PathFollower.ForceRepath)
         {
             _repathTimer = 0f;
-            PathFollower.ClearForceRepath();
-            if (HasMoveTarget)
+            // 修横跳根因C：执行层失败（卡住修正耗尽ForceRepath）也要计数——
+            // 乐观边（LEDGE_JUMP）规划成功但Motor实际跳不上时，同一条LRU缓存路径会让
+            // NPC无限"跳-掉-走回-跳"鬼畜循环；连续3轮执行失败进不可达协议
+            if (PathFollower.ForceRepath && ++_execFailCount >= 3)
             {
-                var path = NpcPathfinder.FindPath(NpcBody.transform.position, CurrentMoveTarget, NpcBody);
-                if (path.Count > 0)
-                    PathFollower.SetPath(path);
-                else
+                _execFailCount = 0;
+                PathFollower.ClearForceRepath();
+                if (OnTargetUnreachable())
                 {
-                    // 寻路失败，直接朝目标移动（fallback）
-                    MoveDirectly(CurrentMoveTarget, GetSpeedMultiplier());
-                    return;
+                    _targetUnreachable = true;
+                    _unreachableApproachTimer = UnreachableApproachTime;
+                    _unreachableRecheckTimer = UnreachableRecheckInterval;
                 }
+                return;
+            }
+            PathFollower.ClearForceRepath();
+            var path = NpcPathfinder.FindPath(npcPos, target, NpcBody);
+            if (NpcPathfinder.LastFindPathBudgetLimited)
+            {
+                // 帧预算不足：下帧重试，不计入失败次数
+            }
+            else if (path.Count > 0)
+            {
+                PathFollower.SetPath(path);
+                _pathFailCount = 0;
+            }
+            else
+            {
+                // 寻路失败：Motor直扑兜底（自然停在障碍前）；连续3次进入不可达协议
+                _pathFailCount++;
+                if (_pathFailCount >= 3)
+                {
+                    _pathFailCount = 0;
+                    if (OnTargetUnreachable())
+                    {
+                        _targetUnreachable = true;
+                        _unreachableApproachTimer = UnreachableApproachTime;
+                        _unreachableRecheckTimer = UnreachableRecheckInterval;
+                    }
+                }
+                PathFollower.DriveDirect(target, dt);
+                return;
             }
         }
 
         if (!PathFollower.Tick(dt))
         {
             // Fix 5.3: 路径完成 - 检查是否到达最终目标（部分路径支持）
-            var distToTarget = Vector2.Distance(NpcBody.transform.position, CurrentMoveTarget);
+            var distToTarget = Vector2.Distance(NpcBody.transform.position, target);
             if (distToTarget < 2f)
             {
                 HasMoveTarget = false;
+                _execFailCount = 0; // 路径成功执行到底，清零执行失败计数
             }
             else
             {
@@ -462,175 +624,10 @@ public abstract class NpcBehaviorBase
     }
 
     /// <summary>
-    /// 直接朝目标移动（无寻路，用于短距离或fallback）。
-    /// 包含卡墙跳跃和蹬墙攀爬检测。
+    /// v2架构: 目标不可达钩子。返回true=进入默认驻守协议（Motor停在最近点+面向目标+2s复查）；
+    /// 子类重写返回false自行处理（如PatrolBehavior跳过不可达巡逻点）。
     /// </summary>
-    protected void MoveDirectly(Vector2 target, float speedMult = 1f)
-    {
-        var pos = (Vector2)NpcBody.transform.position;
-        var dir = target - pos;
-        var dist = dir.magnitude;
-        if (dist < 0.5f)
-        {
-            NpcBody.moveDir = Vector2.zero;
-            return;
-        }
-        dir.Normalize();
-        // Fix 10.4: 方向死区 - 目标接近正上方/正下方时保持上次方向，
-        // 避免Sign(dir.x)在±1间抖动导致左右来回跳（不可达高台目标的典型表现）
-        float horizontalDir;
-        if (Mathf.Abs(dir.x) < 0.3f)
-            horizontalDir = _lastDirectDir;
-        else
-            horizontalDir = Mathf.Sign(dir.x);
-        _lastDirectDir = horizontalDir;
-        var currentX = NpcBody.moveDir.x;
-        var newX = Mathf.Lerp(currentX, horizontalDir, Time.deltaTime * 10f);
-        if (Mathf.Abs(newX) < 0.05f) newX = horizontalDir;
-        NpcBody.moveDir = new Vector2(newX, 0f);
-        SetLookDirection(horizontalDir);
-
-        // Fix 8.4: 冰面防冲崖 - 冰面推力x0.2且摩擦失效（无法刹车），
-        // 站在冰面上且前缘外无地面时停止推挤，避免滑行冲下悬崖
-        if (NpcBody.grounded && NpcPathfinder.IsSlipperyGround(pos))
-        {
-            var frontFoot = pos + new Vector2(horizontalDir * 1.2f, -2f);
-            if (!Physics2D.Raycast(frontFoot, Vector2.down, 3.5f, NpcPathfinder.GroundMask))
-                NpcBody.moveDir = new Vector2(0f, NpcBody.moveDir.y);
-        }
-
-        var heightDiff = target.y - pos.y;
-        var wantJump = false;
-
-        var mask = NpcPathfinder.GroundMask;
-        // Fix 6.5: 三段式蹲下检测，统一与NpcPathfinder的5格/3格标准
-        // 站立碰撞体半高2.5+edgeRadius*2=2.7，蹲下碰撞体半高1.25+0.25=1.5
-        const float StandHeadroom = 2.7f;
-        const float CrouchHeadroom = 1.5f;
-
-        // 1. 当前位置站立检测：上方2.7格内有遮挡 -> 天花板低
-        var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, StandHeadroom, mask);
-        // 2. 前方预蹲检测：前方2格处天花板低 -> 提前蹲下
-        //    crouchAmount lerp速率6/s，NPC约6格/s行走，2格≈0.33s lerp到0.83足够通过
-        var frontPos = pos + Vector2.right * horizontalDir * 2f;
-        var frontHeadroom = !Physics2D.Raycast(frontPos, Vector2.up, StandHeadroom, mask);
-
-        var ceilingLow = !hasHeadroom || !frontHeadroom;
-
-        // 3. 蹲下可行性验证：需蹲下时检查蹲下后能否通过（1.5格空间）
-        //    蹲下也过不去则不强制蹲下，让跳跃/fallback逻辑处理
-        if (ceilingLow)
-        {
-            var canCrouchHere = !Physics2D.Raycast(pos, Vector2.up, CrouchHeadroom, mask);
-            var canCrouchFront = !Physics2D.Raycast(frontPos, Vector2.up, CrouchHeadroom, mask);
-            if (!canCrouchHere && !canCrouchFront)
-                ceilingLow = false;
-        }
-
-        NpcNativeSuppressor.SetCrouchRequested(NpcBody, ceilingLow);
-
-        // Fix 10.3: 跳跃无进展抑制 - 上次跳跃落地后评估净位移，连续3次<0.8格则抑制跳跃3s。
-        // 目标不可达（高台/深坑/封顶竖井）时NPC不再无限原地/来回跳；抑制期后重试（环境可能已变化）。
-        // 有效爬墙每次净上升>0.8格会重置计数，不会误抑制。
-        if (_directJumpSuppressTimer > 0f)
-            _directJumpSuppressTimer -= Time.deltaTime;
-        if (_directJumpAirborne && NpcBody.grounded)
-        {
-            _directJumpAirborne = false;
-            if (Vector2.Distance(pos, _lastDirectJumpPos) < 0.8f)
-            {
-                _directJumpFailCount++;
-                if (_directJumpFailCount >= 3)
-                {
-                    _directJumpFailCount = 0;
-                    _directJumpSuppressTimer = 3f;
-                }
-            }
-            else _directJumpFailCount = 0;
-        }
-        var jumpSuppressed = _directJumpSuppressTimer > 0f;
-
-        // 卡墙检测（蹲下时不跳，避免撞天花板）
-        // Fix 9.4: 旧版0.7格中心射线 < 碰撞体半宽0.9，射线在体内结束打不到墙，
-        // 凹陷凸沿/高墙根前不触发跳跃 → NPC原地顶墙卡死。
-        // 改为前缘外探测（半宽0.9+0.05起、探0.4格），高度对齐ProbeRayMicroJump（脚下1.5格处，
-        // 高于1格台阶顶、低于2格墙顶 - ≤1格台阶信任原生TryStepUp，只响应≥2格墙）
-        if (!jumpSuppressed && NpcBody.grounded && Mathf.Abs(NpcBody.rb.velocity.x) < 0.3f && hasHeadroom && !ceilingLow)
-        {
-            var probeOrigin = pos + new Vector2(horizontalDir * 0.95f, -1.0f);
-            var wallCheck = Physics2D.Raycast(probeOrigin, Vector2.right * horizontalDir, 0.4f, mask);
-            if (wallCheck)
-                wantJump = true;
-        }
-
-        // 目标更高（蹲下时不跳，避免撞天花板）
-        if (!jumpSuppressed && heightDiff > 0.5f && NpcBody.grounded && hasHeadroom && !ceilingLow)
-            wantJump = true;
-
-        // 蹬墙攀爬（Fix 10.1: 旧版0.8格中心射线 < 碰撞体半宽0.9，贴墙时射线在体内结束恒false，
-        // fallback下蹬墙跳从不触发 → 高台/墙顶目标前只能地面普通跳原地循环 = 贴墙原地跳跃。
-        // 改前缘外双高度探测；蹬墙速度手动合成vy=jumpSpeed+vx弹离2.5，不依赖原生蹬墙分支）
-        if (!jumpSuppressed && !NpcBody.grounded && heightDiff > 0.5f)
-        {
-            var rightWall = DirectWallProbe(pos, 1f, mask);
-            var leftWall = DirectWallProbe(pos, -1f, mask);
-            if (rightWall || leftWall)
-            {
-                var wallDir = rightWall ? 1f : -1f;
-                NpcBody.moveDir = new Vector2(wallDir, 0f);
-                _directWallClimbTimer += Time.deltaTime;
-                if (_directWallClimbTimer >= DirectWallClimbDelay && NpcBody.standing)
-                {
-                    // 连续蹬墙无净上升检测（封顶竖井场景：蹬到顶撞回，位置不再上升）
-                    if (_directJumpAirborne && pos.y - _lastDirectJumpPos.y < 0.5f)
-                    {
-                        _directJumpFailCount++;
-                        if (_directJumpFailCount >= 3)
-                        {
-                            _directJumpFailCount = 0;
-                            _directJumpSuppressTimer = 3f;
-                            _directWallClimbTimer = 0f;
-                            return;
-                        }
-                    }
-                    else if (!_directJumpAirborne) { _directJumpFailCount = 0; }
-                    try { NpcBody.Jump(); } catch { }
-                    NpcBody.rb.velocity = new Vector2(-wallDir * DirectWallPushOff, NpcBody.jumpSpeed);
-                    _directWallClimbTimer = 0f;
-                    _directJumpAirborne = true;
-                    _lastDirectJumpPos = pos;
-                }
-            }
-            else
-            {
-                _directWallClimbTimer = 0f;
-            }
-        }
-        else
-        {
-            _directWallClimbTimer = 0f;
-        }
-
-        if (wantJump)
-        {
-            try { NpcBody.Jump(); }
-            catch { }
-            _directJumpAirborne = true;
-            _lastDirectJumpPos = pos;
-        }
-    }
-
-    /// <summary>
-    /// Fix 10.1: MoveDirectly蹬墙贴墙探测。前缘外0.05起探0.5格，
-    /// 中心/腰下1.2格双高度任一命中即true（与NpcPathFollower.GetWallChecks同款，覆盖墙面小凹陷）。
-    /// </summary>
-    private static bool DirectWallProbe(Vector2 pos, float dirX, int mask)
-    {
-        var dir = new Vector2(dirX, 0f);
-        var origin = pos + new Vector2(dirX * 0.95f, 0f);
-        return Physics2D.Raycast(origin, dir, 0.5f, mask)
-            || Physics2D.Raycast(origin + new Vector2(0f, -1.2f), dir, 0.5f, mask);
-    }
+    protected virtual bool OnTargetUnreachable() => true;
 
     /// <summary>
     /// 获取当前速度倍率（由子类重写以实现不同速度）。
@@ -646,7 +643,8 @@ public abstract class NpcBehaviorBase
         CurrentMoveTarget = target;
         HasMoveTarget = true;
         // 仅在目标显著移动或路径已完成时触发重算，避免每帧寻路
-        if (movedDist > 2f || PathFollower.IsFinished)
+        // v2: 阈值2→3.5格，Chase中玩家左右小步移动不再频繁触发repath首节点反转
+        if (movedDist > 3.5f || PathFollower.IsFinished)
             _repathTimer = RepathInterval;
     }
 
@@ -662,31 +660,41 @@ public abstract class NpcBehaviorBase
 
         Vector2 firstStandable = default;
         var hasStandable = false;
-        for (var i = 0; i < 6; i++)
+        // v2架构: 两轮搜索（B5修复）——正常半径6次失败后半径×2再来6次，
+        // 蜂窝层可站立点稀疏时NPC不再轻易原地站桩
+        for (var round = 0; round < 2; round++)
         {
-            var a = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
-            var r = UnityEngine.Random.Range(2f, WanderRadius);
-            var candidate = AnchorPoint + new Vector2(Mathf.Cos(a) * r, Mathf.Sin(a) * r);
+            var radius = WanderRadius * (round == 0 ? 1f : 2f);
+            for (var i = 0; i < 6; i++)
+            {
+                var a = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
+                var r = UnityEngine.Random.Range(2f, radius);
+                var candidate = AnchorPoint + new Vector2(Mathf.Cos(a) * r, Mathf.Sin(a) * r);
 
-            if (!NpcPathfinder.IsStandable(world.WorldToBlockPos(candidate))) continue;
-            if (!hasStandable) { firstStandable = candidate; hasStandable = true; }
+                if (!NpcPathfinder.IsStandable(world.WorldToBlockPos(candidate))) continue;
+                if (!hasStandable) { firstStandable = candidate; hasStandable = true; }
 
-            // 连通性验证：从当前位置能寻路到才采用（WanderRadius内局部图开销小）
-            if (NpcPathfinder.FindPath(NpcBody.transform.position, candidate, NpcBody).Count > 0)
-                return candidate;
+                // 连通性验证：从当前位置能寻路到才采用（WanderRadius内局部图开销小）
+                if (NpcPathfinder.FindPath(NpcBody.transform.position, candidate, NpcBody).Count > 0)
+                    return candidate;
+            }
         }
         return hasStandable ? firstStandable : AnchorPoint;
     }
 
     /// <summary>
     /// 朝远离玩家的方向逃跑。
+    /// v2架构: 逃跑目标3s内固定（B7修复：每帧重算导致目标点抖动+repath抽搐）。
     /// </summary>
     protected Vector2 GetFleePosition()
     {
+        if (Time.time < _fleeTargetExpire) return _fleeTarget;
         var pos = (Vector2)NpcBody.transform.position;
         var playerPos = Senses.LastKnownPlayerPos;
         var fleeDir = (pos - playerPos).normalized;
         if (fleeDir == Vector2.zero) fleeDir = UnityEngine.Random.insideUnitCircle.normalized;
-        return pos + fleeDir * 15f;
+        _fleeTarget = pos + fleeDir * 15f;
+        _fleeTargetExpire = Time.time + 3f;
+        return _fleeTarget;
     }
 }

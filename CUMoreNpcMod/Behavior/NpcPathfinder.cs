@@ -182,159 +182,380 @@ public static class NpcPathfinder
     // 长距离寻路时先在粗网格上BFS规划全局路由，再分段局部A*细化。
     // 突破MaxScanRadius=30的距离限制，避免远距离追击退化为无绕障的MoveDirectly。
 
-    private static class CoarseNavGrid
+    /// <summary>
+    /// v2架构: RegionGraph全局导航层（HPA*分层寻路的粗层，替换CoarseNavGrid）。
+    /// CoarseNavGrid的病根：只检查cell内"存在"可站立点，不验证cell间真实连通性，
+    /// 蜂窝世界中粗路径会穿过5-10格厚实心岩层给出不可达的中间目标。
+    ///
+    /// 本实现：32×32格region为单位，提取region间真实可通行开口（portal），
+    /// region内部对空气格做flood fill分组（空气不连通=物理隔绝=必然不可达），
+    /// portal仅在同组（真实互通）间连接。全局图=portal节点图，BFS判定连通/求途径点。
+    ///
+    /// 坐标约定：block &gt;&gt; 5 = region坐标（算术右移天然处理负坐标），block &amp; 31 = 本地坐标。
+    /// </summary>
+    private static class RegionGraph
     {
-        private const int CellSize = 16;
-        private static readonly Dictionary<(int cx, int cy), bool> _navigable = new();
-        private const int MaxBfsIterations = 5000;
+        private const int RSize = 32;
+        private const int PortalMinVerticalRun = 3;   // 竖直边界开口最小净空（蹲行3格可过）
+        private const int PortalMinHorizontalRun = 2; // 水平边界开口最小宽度（碰撞体1.8需2格）
+        private const int MaxBfsIterations = 2000;
+        private const float ReachCacheTtl = 2f;
 
-        /// <summary>检查cell是否包含可站立点（利用TileCache的O(1)查询，每2格采样）。</summary>
-        private static bool IsNavigable(int cx, int cy)
+        private sealed class RegionData
         {
-            if (_navigable.TryGetValue((cx, cy), out var nav))
-                return nav;
-
-            var baseX = cx * CellSize;
-            var baseY = cy * CellSize;
-            var found = false;
-
-            for (var x = 0; x < CellSize && !found; x += 2)
-            {
-                for (var y = 0; y < CellSize && !found; y += 2)
-                {
-                    var wx = baseX + x;
-                    var wy = baseY + y;
-                    // 可站立：下方实心 + 上方5格空气（StandingClearance=5）
-                    if (TileCache.GetSolid(wx, wy - 1) &&
-                        !TileCache.GetSolid(wx, wy) &&
-                        !TileCache.GetSolid(wx, wy + 1) &&
-                        !TileCache.GetSolid(wx, wy + 2) &&
-                        !TileCache.GetSolid(wx, wy + 3) &&
-                        !TileCache.GetSolid(wx, wy + 4))
-                    {
-                        found = true;
-                    }
-                }
-            }
-
-            _navigable[(cx, cy)] = found;
-            return found;
+            // -1=实心；-2=未访问空气；≥0=flood组号（同组空气连通）
+            public readonly int[] CellGroup = new int[RSize * RSize];
+            public readonly List<Vector2Int> Portals = new();  // portal中点（世界block坐标，位于本region内）
+            public readonly List<int> PortalGroup = new();     // 与Portals一一对应的flood组号
         }
 
-        /// <summary>BFS从起点cell到终点cell，返回途径cell中心的block坐标列表。</summary>
-        public static List<Vector2Int>? FindCoarsePath(Vector2Int startBlock, Vector2Int goalBlock)
+        private static readonly Dictionary<(int rx, int ry), RegionData> _regions = new();
+        // 全局portal索引：世界block坐标 → 所属(region, flood组)。portal配对时查4邻格。
+        private static readonly Dictionary<Vector2Int, (int rx, int ry, int group)> _portalIndex = new();
+        private static readonly Dictionary<(int, int), (Vector2Int a, Vector2Int b, bool ok, float time)> _reachCache = new();
+
+        // ─── region计算 ───
+
+        private static RegionData GetOrCompute(int rx, int ry)
         {
-            (int x, int y) startCell = (startBlock.x >> 4, startBlock.y >> 4);
-            (int x, int y) goalCell = (goalBlock.x >> 4, goalBlock.y >> 4);
+            if (_regions.TryGetValue((rx, ry), out var data)) return data;
+            data = Compute(rx, ry);
+            _regions[(rx, ry)] = data;
+            return data;
+        }
 
-            if (startCell == goalCell) return null;
+        private static RegionData Compute(int rx, int ry)
+        {
+            var data = new RegionData();
+            var baseX = rx * RSize;
+            var baseY = ry * RSize;
 
-            var queue = new Queue<(int x, int y)>();
-            var cameFrom = new Dictionary<(int x, int y), (int x, int y)>();
-            var visited = new HashSet<(int x, int y)> { startCell };
+            // 1. 实心/空气标记
+            for (var ly = 0; ly < RSize; ly++)
+            for (var lx = 0; lx < RSize; lx++)
+                data.CellGroup[ly * RSize + lx] = TileCache.GetSolid(baseX + lx, baseY + ly) ? -1 : -2;
 
-            queue.Enqueue(startCell);
-            cameFrom[startCell] = startCell;
+            // 2. flood fill分组（4邻域空气连通）
+            var group = 0;
+            var queue = new Queue<int>();
+            for (var i = 0; i < data.CellGroup.Length; i++)
+            {
+                if (data.CellGroup[i] != -2) continue;
+                data.CellGroup[i] = group;
+                queue.Enqueue(i);
+                while (queue.Count > 0)
+                {
+                    var cur = queue.Dequeue();
+                    var cx = cur % RSize;
+                    var cy = cur / RSize;
+                    // 4邻域
+                    if (cx > 0 && data.CellGroup[cur - 1] == -2) { data.CellGroup[cur - 1] = group; queue.Enqueue(cur - 1); }
+                    if (cx < RSize - 1 && data.CellGroup[cur + 1] == -2) { data.CellGroup[cur + 1] = group; queue.Enqueue(cur + 1); }
+                    if (cy > 0 && data.CellGroup[cur - RSize] == -2) { data.CellGroup[cur - RSize] = group; queue.Enqueue(cur - RSize); }
+                    if (cy < RSize - 1 && data.CellGroup[cur + RSize] == -2) { data.CellGroup[cur + RSize] = group; queue.Enqueue(cur + RSize); }
+                }
+                group++;
+            }
+
+            // 3. portal提取（4条边界；对侧空气直查TileCache，不依赖邻region是否已计算）
+            // 右边界(本region lx=31列 与 baseX+32列)、左边界(lx=0列 与 baseX-1列)：竖直连续空气段≥3
+            ExtractVerticalPortals(data, ry, baseX + RSize - 1, baseX + RSize);
+            ExtractVerticalPortals(data, ry, baseX, baseX - 1);
+            // 上边界(ly=31行 与 baseY+32行)、下边界(ly=0行 与 baseY-1行)：水平连续空气段≥2
+            ExtractHorizontalPortals(data, rx, baseY + RSize - 1, baseY + RSize);
+            ExtractHorizontalPortals(data, rx, baseY, baseY - 1);
+
+            // 4. 注册全局portal索引
+            foreach (var p in data.Portals)
+                _portalIndex[p] = (rx, ry, data.CellGroup[(p.y - baseY) * RSize + (p.x - baseX)]);
+
+            return data;
+        }
+
+        /// <summary>竖直边界portal提取：扫描(colA, colB)两列均空气的连续段，段高≥PortalMinVerticalRun。</summary>
+        private static void ExtractVerticalPortals(RegionData data, int ry, int colA, int colB)
+        {
+            var baseY = ry * RSize;
+            var runStart = -1;
+            for (var y = 0; y <= RSize; y++)
+            {
+                var open = y < RSize
+                    && !TileCache.GetSolid(colA, baseY + y)
+                    && !TileCache.GetSolid(colB, baseY + y);
+                if (open)
+                {
+                    if (runStart < 0) runStart = y;
+                }
+                else
+                {
+                    if (runStart >= 0 && y - runStart >= PortalMinVerticalRun)
+                        AddPortal(data, colA, baseY + (runStart + y - 1) / 2);
+                    runStart = -1;
+                }
+            }
+        }
+
+        /// <summary>水平边界portal提取：扫描(rowA, rowB)两行均空气的连续段，段宽≥PortalMinHorizontalRun。</summary>
+        private static void ExtractHorizontalPortals(RegionData data, int rx, int rowA, int rowB)
+        {
+            var baseX = rx * RSize;
+            var runStart = -1;
+            for (var x = 0; x <= RSize; x++)
+            {
+                var open = x < RSize
+                    && !TileCache.GetSolid(baseX + x, rowA)
+                    && !TileCache.GetSolid(baseX + x, rowB);
+                if (open)
+                {
+                    if (runStart < 0) runStart = x;
+                }
+                else
+                {
+                    if (runStart >= 0 && x - runStart >= PortalMinHorizontalRun)
+                        AddPortal(data, baseX + (runStart + x - 1) / 2, rowA);
+                    runStart = -1;
+                }
+            }
+        }
+
+        private static void AddPortal(RegionData data, int wx, int wy)
+        {
+            var pos = new Vector2Int(wx, wy);
+            if (data.Portals.Contains(pos)) return;
+            data.Portals.Add(pos);
+            data.PortalGroup.Add(0); // 占位，组号在注册索引时直接从CellGroup取
+        }
+
+        // ─── 连通性查询 ───
+
+        /// <summary>查询世界block格所属region的flood组号（-1=实心/越界）。</summary>
+        private static int GetGroup(Vector2Int pos)
+        {
+            var rx = pos.x >> 5;
+            var ry = pos.y >> 5;
+            var data = GetOrCompute(rx, ry);
+            return data.CellGroup[(pos.y & (RSize - 1)) * RSize + (pos.x & (RSize - 1))];
+        }
+
+        /// <summary>
+        /// 全局连通性判定：两block格在物理上是否空气连通（不挖掘可达的必要条件）。
+        /// 空气不连通=物理隔绝 → 必然不可达（蜂窝世界孤立洞穴口袋被正确识别）。
+        /// 结果缓存2s（region首次计算后BFS开销小）。
+        /// </summary>
+        public static bool IsReachable(Vector2Int a, Vector2Int b)
+        {
+            var key = (HashPos(a), HashPos(b));
+            if (_reachCache.TryGetValue(key, out var cached) && cached.a == a && cached.b == b
+                && Time.time - cached.time < ReachCacheTtl)
+                return cached.ok;
+
+            var ok = ComputeReachable(a, b);
+            _reachCache[key] = (a, b, ok, Time.time);
+            return ok;
+        }
+
+        private static bool ComputeReachable(Vector2Int a, Vector2Int b)
+        {
+            var ga = GetGroup(a);
+            var gb = GetGroup(b);
+            if (ga < 0 || gb < 0) return false;
+
+            var ra = (a.x >> 5, a.y >> 5);
+            var rb = (b.x >> 5, b.y >> 5);
+            if (ra == rb) return ga == gb;
+
+            // BFS over (region, group)：经portal跨region扩展
+            var visited = new HashSet<(int rx, int ry, int group)> { (ra.Item1, ra.Item2, ga) };
+            var queue = new Queue<(int rx, int ry, int group)>();
+            queue.Enqueue((ra.Item1, ra.Item2, ga));
 
             var iter = 0;
-            while (queue.Count > 0 && iter < MaxBfsIterations)
+            while (queue.Count > 0 && iter++ < MaxBfsIterations)
             {
-                iter++;
-                var current = queue.Dequeue();
+                var cur = queue.Dequeue();
+                if (cur.rx == rb.Item1 && cur.ry == rb.Item2 && cur.group == gb) return true;
 
-                if (current == goalCell)
+                var data = GetOrCompute(cur.rx, cur.ry);
+                for (var i = 0; i < data.Portals.Count; i++)
                 {
-                    // 重建路径
-                    var path = new List<Vector2Int>();
-                    (int x, int y) cell = current;
-                    while (true)
-                    {
-                        path.Add(new Vector2Int(
-                            cell.x * CellSize + CellSize / 2,
-                            cell.y * CellSize + CellSize / 2));
-                        if (cell == startCell) break;
-                        cell = cameFrom[cell];
-                    }
-                    path.Reverse();
-                    return path;
+                    var pg = data.CellGroup[(data.Portals[i].y & (RSize - 1)) * RSize + (data.Portals[i].x & (RSize - 1))];
+                    if (pg != cur.group) continue;
+
+                    // portal的4邻格若是其他region的portal → 扩展到对侧组
+                    var p = data.Portals[i];
+                    TryExpand(p + new Vector2Int(1, 0), cur.rx, cur.ry);
+                    TryExpand(p + new Vector2Int(-1, 0), cur.rx, cur.ry);
+                    TryExpand(p + new Vector2Int(0, 1), cur.rx, cur.ry);
+                    TryExpand(p + new Vector2Int(0, -1), cur.rx, cur.ry);
                 }
+            }
+            return false;
 
-                // 8方向邻居
-                for (var dx = -1; dx <= 1; dx++)
+            void TryExpand(Vector2Int neighborPos, int curRx, int curRy)
+            {
+                if (!_portalIndex.TryGetValue(neighborPos, out var np)) return;
+                if (np.rx == curRx && np.ry == curRy) return;
+                var next = (np.rx, np.ry, np.group);
+                if (visited.Add(next)) queue.Enqueue(next);
+            }
+        }
+
+        /// <summary>
+        /// 求从a到b的区域途径点列表（途经portal中点序列 + 终点b），供L1分段寻路。
+        /// 不可达返回null。列表首元素为a所在的可达起点格（便于统一处理）。
+        /// </summary>
+        public static List<Vector2Int>? FindRegionPath(Vector2Int a, Vector2Int b)
+        {
+            var ga = GetGroup(a);
+            var gb = GetGroup(b);
+            if (ga < 0 || gb < 0) return null;
+
+            var ra = (a.x >> 5, a.y >> 5);
+            var rb = (b.x >> 5, b.y >> 5);
+            if (ra == rb) return ga == gb ? new List<Vector2Int> { a, b } : null;
+
+            // BFS记录路径：state → (prevState, viaPortal)
+            var visited = new HashSet<(int rx, int ry, int group)> { (ra.Item1, ra.Item2, ga) };
+            var cameFrom = new Dictionary<(int rx, int ry, int group), ((int, int, int) prev, Vector2Int via)>();
+            var queue = QueuePool<(int rx, int ry, int group)>.Get();
+            queue.Enqueue((ra.Item1, ra.Item2, ga));
+
+            (int rx, int ry, int group) goalState = default;
+            var found = false;
+            var iter = 0;
+            while (queue.Count > 0 && iter++ < MaxBfsIterations && !found)
+            {
+                var cur = queue.Dequeue();
+                var data = GetOrCompute(cur.rx, cur.ry);
+                for (var i = 0; i < data.Portals.Count && !found; i++)
                 {
-                    for (var dy = -1; dy <= 1; dy++)
-                    {
-                        if (dx == 0 && dy == 0) continue;
-                        (int x, int y) next = (current.x + dx, current.y + dy);
-                        if (visited.Contains(next)) continue;
-                        visited.Add(next);
+                    var p = data.Portals[i];
+                    var pg = data.CellGroup[(p.y & (RSize - 1)) * RSize + (p.x & (RSize - 1))];
+                    if (pg != cur.group) continue;
 
-                        // 只通过navigable的cell（或goal cell，goal可能不在navigable上但需到达）
-                        if (next == goalCell || IsNavigable(next.x, next.y))
+                    for (var d = 0; d < 4 && !found; d++)
+                    {
+                        var np = p + (d == 0 ? new Vector2Int(1, 0) : d == 1 ? new Vector2Int(-1, 0) : d == 2 ? new Vector2Int(0, 1) : new Vector2Int(0, -1));
+                        if (!_portalIndex.TryGetValue(np, out var dst)) continue;
+                        if (dst.rx == cur.rx && dst.ry == cur.ry) continue;
+                        var next = (dst.rx, dst.ry, dst.group);
+                        if (!visited.Add(next)) continue;
+                        cameFrom[next] = ((cur.rx, cur.ry, cur.group), p);
+                        if (next.rx == rb.Item1 && next.ry == rb.Item2 && next.group == gb)
                         {
-                            cameFrom[next] = current;
-                            queue.Enqueue(next);
+                            goalState = next;
+                            found = true;
                         }
+                        else queue.Enqueue(next);
                     }
                 }
             }
 
-            return null;
+            if (!found) return null;
+
+            // 重建portal途径点序列
+            var path = new List<Vector2Int> { b };
+            var state = goalState;
+            while (cameFrom.TryGetValue(state, out var entry))
+            {
+                path.Add(entry.via);
+                state = entry.prev;
+            }
+            path.Reverse();
+            return path;
         }
 
-        /// <summary>地形变化时失效受影响的cell。</summary>
+        /// <summary>地形变化时失效所在region及4邻居（portal跨边界，两侧都需重算）。</summary>
         public static void Invalidate(int blockX, int blockY)
         {
-            var cx = blockX >> 4;
-            var cy = blockY >> 4;
-            _navigable.Remove((cx, cy));
+            var rx = blockX >> 5;
+            var ry = blockY >> 5;
+            for (var dx = -1; dx <= 1; dx++)
+            for (var dy = -1; dy <= 1; dy++)
+            {
+                if (dx != 0 && dy != 0) continue; // 仅4邻居
+                var key = (rx + dx, ry + dy);
+                if (_regions.TryGetValue(key, out var data))
+                {
+                    _regions.Remove(key);
+                    foreach (var p in data.Portals)
+                        _portalIndex.Remove(p);
+                }
+            }
+            _reachCache.Clear();
         }
 
         public static void ClearAll()
         {
-            _navigable.Clear();
+            _regions.Clear();
+            _portalIndex.Clear();
+            _reachCache.Clear();
         }
+    }
+
+    /// <summary>简单队列池（避免FindRegionPath频繁分配）。</summary>
+    private static class QueuePool<T>
+    {
+        private static readonly Queue<T> _instance = new();
+        public static Queue<T> Get() { _instance.Clear(); return _instance; }
     }
 
     // ─── 公共接口 ───
 
     public static List<PathStep> FindPath(Vector2 from, Vector2 to, Body? body = null)
     {
+        LastFindPathBudgetLimited = false;
         var world = WorldGeneration.world;
         if (world == null) return new List<PathStep>();
 
-        var startBlock = world.WorldToBlockPos(from);
-        var goalBlock = world.WorldToBlockPos(to);
+        // v2架构: 负缓存检查（原始起终点，可站立修正前）——近期已知失败直接返回空
+        var rawStart = world.WorldToBlockPos(from);
+        var rawGoal = world.WorldToBlockPos(to);
+        var negKey = (HashPos(rawStart), HashPos(rawGoal));
+        if (_negCache.TryGetValue(negKey, out var neg) && neg.From == rawStart && neg.To == rawGoal
+            && Time.time - neg.Time < NegativeCacheTtl)
+            return new List<PathStep>();
 
-        startBlock = FindNearestStandable(startBlock, 5);
-        if (startBlock == InvalidPos) return new List<PathStep>();
-        goalBlock = FindNearestStandable(goalBlock, 5);
-        if (goalBlock == InvalidPos) return new List<PathStep>();
+        // 所有失败出口统一写负缓存（预算不足除外——那是"没执行"而非"无解"）
+        List<PathStep> Fail()
+        {
+            _negCache[negKey] = new NegativeEntry(rawStart, rawGoal, Time.time);
+            return new List<PathStep>();
+        }
+
+        var startBlock = FindNearestStandable(rawStart, 5);
+        if (startBlock == InvalidPos) return Fail();
+        var goalBlock = FindNearestStandable(rawGoal, 5);
+        if (goalBlock == InvalidPos) return Fail();
 
         var dist = Vector2Int.Distance(startBlock, goalBlock);
 
-        // Fix 5.3: 长距离寻路使用粗粒度网格找中间目标，返回部分路径
+        // v2架构: 长距离寻路走RegionGraph（portal+floodfill真实连通性，替换假连通的CoarseNavGrid）
         var actualGoalBlock = goalBlock;
         var actualGoalWorld = to;
         var isPartialPath = false;
 
         if (dist > MaxScanRadius)
         {
-            var coarsePath = CoarseNavGrid.FindCoarsePath(startBlock, goalBlock);
-            if (coarsePath != null && coarsePath.Count > 1)
+            // 全局不可达即时判定：空气都不连通=物理隔绝，无需浪费局部建图
+            if (!RegionGraph.IsReachable(startBlock, goalBlock))
+                return Fail();
+
+            var regionPath = RegionGraph.FindRegionPath(startBlock, goalBlock);
+            if (regionPath != null && regionPath.Count > 1)
             {
-                // 取粗路径上距起点MaxScanRadius范围内的最远cell中心
+                // 取区域路径上距起点MaxScanRadius范围内的最远途径点作为本次局部寻路目标
                 var bestIdx = -1;
-                for (var i = 1; i < coarsePath.Count; i++)
+                for (var i = 1; i < regionPath.Count; i++)
                 {
-                    if (Vector2Int.Distance(startBlock, coarsePath[i]) <= MaxScanRadius - 5)
+                    if (Vector2Int.Distance(startBlock, regionPath[i]) <= MaxScanRadius - 5)
                         bestIdx = i;
                     else
                         break;
                 }
                 if (bestIdx > 0)
                 {
-                    var intermediateBlock = FindNearestStandable(coarsePath[bestIdx], 5);
+                    var intermediateBlock = FindNearestStandable(regionPath[bestIdx], 5);
                     if (intermediateBlock != InvalidPos)
                     {
                         actualGoalBlock = intermediateBlock;
@@ -350,12 +571,19 @@ public static class NpcPathfinder
         if (!isPartialPath && TryGetCached(cacheKey, startBlock, actualGoalBlock, out var cached))
             return new List<PathStep>(cached);
 
+        // v2架构: 帧预算——每帧至多1个NPC执行完整建图+A*，其余下帧重试
+        if (!TryAcquireBudget())
+        {
+            LastFindPathBudgetLimited = true;
+            return new List<PathStep>();
+        }
+
         // 构建局部路点图
         var graph = BuildLocalGraph(startBlock, actualGoalBlock, body);
 
         // A*搜索
         var nodePath = AStarSearch(graph, graph.StartIdx, graph.GoalIdx);
-        if (nodePath == null) return new List<PathStep>();
+        if (nodePath == null) return Fail();
 
         // 转换为PathStep
         var result = new List<PathStep>(nodePath.Count);
@@ -775,6 +1003,11 @@ public static class NpcPathfinder
         // 平台边缘
         if (leftStandable != rightStandable) return true;
 
+        // v2架构: 墙根节点（可站立且左/右列上方2格内实心）——蹬墙跳/翻越起点的可靠锚点，
+        // 不再依赖x%3采样碰运气（修复R7：墙根经常没有节点导致WallClimb边无从建起）
+        if (bitmap.IsSolid(x - 1, y + 1) || bitmap.IsSolid(x + 1, y + 1) ||
+            bitmap.IsSolid(x - 1, y + 2) || bitmap.IsSolid(x + 1, y + 2)) return true;
+
         // 蹲下通道入口/出口：相邻位置是蹲下专用（有低矮天花板）
         var leftCrouchOnly = bitmap.IsCrouchStandableWide(x - 1, y) && !bitmap.IsStandableWide(x - 1, y);
         var rightCrouchOnly = bitmap.IsCrouchStandableWide(x + 1, y) && !bitmap.IsStandableWide(x + 1, y);
@@ -1068,13 +1301,22 @@ public static class NpcPathfinder
                 graph.AddEdge(j, i, PathAction.Drop, Mathf.Abs(dx) / GetWalkSpeedEstimate() + FallPenalty);
                 return;
             }
-            // Fix 9.1: 跳跃不可行（轨迹被挡/头顶遮挡）但满足蹬墙几何时不返回，
-            // 继续落到WALL_CLIMB分支补救（2-6格高墙根/凹槽内跳不起来也能蹬墙上去）
-            if (dy <= 0 || Mathf.Abs(dx) > 1) return;
+            // v2架构: LEDGE_JUMP——物理可达但轨迹贴墙/被挡的侧上方高台（dx2-8,dy1-6）。
+            // 修复R6：此前此类高台在图中不存在任何上行边，蹬墙/翻越永远规划不出来。
+            // 动作类型仍为Jump，由Motor障碍跳起跳+空中前压翻越（原生TryStepUp收尾）执行。
+            if (dy >= 1 && Mathf.Abs(dx) >= 2 && CanLedgeJumpBetween(bitmap, a, b, body))
+            {
+                var cost = JumpPenalty + 0.4f + Mathf.Abs(dx) / GetWalkSpeedEstimate() + dy * 0.4f + GetColumnHazardPenalty(bitmap, b.x, b.y);
+                graph.AddEdge(i, j, PathAction.Jump, cost);
+                graph.AddEdge(j, i, PathAction.Drop, Mathf.Abs(dx) / GetWalkSpeedEstimate() + FallPenalty);
+                return;
+            }
+            // v2: 继续落到WALL_CLIMB分支补救的门槛放宽到dx≤3（锯齿蹬墙终点横向偏移2-3格）
+            if (dy <= 0 || Mathf.Abs(dx) > 3) return;
         }
 
-        // DROP：目标更低
-        if (dy < 0 && dy >= -MaxFallDepth && Mathf.Abs(dx) <= 4)
+        // DROP：目标更低（v2: 水平距放宽到8，斜下落柱线检查本身支持任意dx）
+        if (dy < 0 && dy >= -MaxFallDepth && Mathf.Abs(dx) <= 8)
         {
             if (CanDropBetween(bitmap, a, b))
             {
@@ -1085,7 +1327,8 @@ public static class NpcPathfinder
         }
 
         // WALL_CLIMB：侧面有墙且目标更高
-        if (dy > 0 && dy <= MaxWallClimbHeight && Mathf.Abs(dx) <= 1)
+        // v2: |dx|≤1放宽到≤3——真实蹬墙轨迹是锯齿形，封顶落点相对墙根横向偏移2-3格（修复R8边模型与执行不匹配）
+        if (dy > 0 && dy <= MaxWallClimbHeight && Mathf.Abs(dx) <= 3)
         {
             if (CanWallClimbBetween(bitmap, a, b))
             {
@@ -1191,6 +1434,39 @@ public static class NpcPathfinder
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// v2架构: LEDGE_JUMP验证（侧上方高台翻越，玩家经典"跳+空中前压上沿"操作）。
+    /// 与CanJumpBetween的区别：不查中段轨迹盒体扫掠（允许顶点贴墙），只验证：
+    /// 起跳点headroom + 落点平台可站立且上方净空 + 抛物线物理高度可达。
+    /// 执行由Motor障碍跳+空中前压+反应式蹬墙兜底完成；误判由Motor跳跃抑制与
+    /// PathFollower的MaxActionTime超时跳过路点兜底，不会无限尬跳。
+    /// </summary>
+    private static bool CanLedgeJumpBetween(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b, Body? body)
+    {
+        var jumpDirX = b.x >= a.x ? 1 : -1;
+        // 起跳点headroom（本列+跳跃方向邻列 4格空气）
+        for (var i = 1; i <= 4; i++)
+        {
+            if (!bitmap.IsAir(a.x, a.y + i)) return false;
+            if (!bitmap.IsAir(a.x + jumpDirX, a.y + i)) return false;
+        }
+        // 落点平台 + 上方净空（翻越后站立空间）
+        if (!HasLandingZone(bitmap, b)) return false;
+        for (var i = 1; i <= 2; i++)
+        {
+            if (!bitmap.IsAir(b.x, b.y + i)) return false;
+            if (!bitmap.IsAir(b.x + jumpDirX, b.y + i)) return false;
+        }
+        // 抛物线物理高度校验（与CanJumpBetween同一公式：到达目标x时高度≥dy-0.5）
+        var (jumpSpeed, maxSpeed) = GetActualJumpParams(body);
+        var g = GetGravity();
+        var dy = b.y - a.y;
+        var dx = Mathf.Abs(b.x - a.x);
+        var tx = dx / maxSpeed;
+        var yAtTx = jumpSpeed * tx + 0.5f * g * tx * tx;
+        return yAtTx >= dy - 0.5f;
     }
 
     private static bool CanDropBetween(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b)
@@ -1597,7 +1873,50 @@ public static class NpcPathfinder
         return InvalidPos;
     }
 
+    /// <summary>v2架构: 公开的世界坐标可站立点修正（巡逻点/随机目标生成验证用）。</summary>
+    public static bool TryFindStandableNear(Vector2 worldPos, int radius, out Vector2 result)
+    {
+        result = default;
+        var world = WorldGeneration.world;
+        if (world == null) return false;
+        var block = FindNearestStandable(world.WorldToBlockPos(worldPos), radius);
+        if (block == InvalidPos) return false;
+        result = world.BlockToWorldPos(block);
+        return true;
+    }
+
     private static int HashPos(Vector2Int pos) => pos.x * 73856093 ^ pos.y * 19349663;
+
+    // ─── v2架构: 寻路失败负缓存（修每帧全量寻路的性能炸弹） ───
+    // FindPath失败后IsFinished恒true会导致上层每帧重试，蜂窝世界中失败是常态 →
+    // 失败结果缓存3s，期间直接返回空；地形变化时InvalidateRegion连带清除。
+    private static readonly Dictionary<(int, int), NegativeEntry> _negCache = new();
+    private const float NegativeCacheTtl = 3f;
+
+    private readonly struct NegativeEntry
+    {
+        public readonly Vector2Int From;
+        public readonly Vector2Int To;
+        public readonly float Time;
+        public NegativeEntry(Vector2Int from, Vector2Int to, float time) { From = from; To = to; Time = time; }
+    }
+
+    // ─── v2架构: 全图构建帧预算（多NPC同帧repath不再叠加卡顿） ───
+    // 每帧至多1个NPC执行完整建图+A*，其余下帧重试（缓存/负缓存命中不消耗预算）。
+    private static int _budgetFrame = -1;
+    private static int _budgetUsed;
+    private const int MaxGraphBuildsPerFrame = 1;
+
+    /// <summary>上次FindPath是否因帧预算不足而未执行（上层据此下帧重试，不计入失败次数）。</summary>
+    public static bool LastFindPathBudgetLimited { get; private set; }
+
+    private static bool TryAcquireBudget()
+    {
+        if (Time.frameCount != _budgetFrame) { _budgetFrame = Time.frameCount; _budgetUsed = 0; }
+        if (_budgetUsed >= MaxGraphBuildsPerFrame) return false;
+        _budgetUsed++;
+        return true;
+    }
 
     // ─── LRU缓存管理 ───
 
@@ -1646,20 +1965,23 @@ public static class NpcPathfinder
         _pathCache.Clear();
         _lruNodes.Clear();
         _lruOrder.Clear();
+        _negCache.Clear();
     }
 
-    /// <summary>Fix 5.1: 标记方块变化区域为dirty，清除路径缓存。由TerrainPatch调用。</summary>
+    /// <summary>Fix 5.1: 标记方块变化区域为dirty，清除路径缓存。由TerrainPatch调用。
+    /// v2架构: 连带清除负缓存（地形变化可能使原不可达目标变为可达）。</summary>
     public static void InvalidateRegion(int blockX, int blockY)
     {
         TileCache.Invalidate(blockX, blockY);
-        CoarseNavGrid.Invalidate(blockX, blockY);
+        RegionGraph.Invalidate(blockX, blockY);
+        _negCache.Clear();
     }
 
-    /// <summary>Fix 5.1: 清除所有缓存（TileCache+CoarseNavGrid+路径缓存），场景卸载时调用。</summary>
+    /// <summary>Fix 5.1: 清除所有缓存（TileCache+RegionGraph+路径缓存+负缓存），场景卸载时调用。</summary>
     public static void ClearAllCaches()
     {
         TileCache.ClearAll();
-        CoarseNavGrid.ClearAll();
+        RegionGraph.ClearAll();
         ClearCache();
     }
 
@@ -1798,6 +2120,7 @@ internal readonly struct WaypointEdge
 public sealed class NpcPathFollower
 {
     private readonly Body _body;
+    private readonly NpcMotor _motor;   // v2架构: L0运动层，所有移动/跳跃/蹬墙统一由其反应式执行
     private List<PathStep> _path = new();
     private int _currentIndex;
     private float _stuckTimer;
@@ -1819,32 +2142,6 @@ public sealed class NpcPathFollower
     private const float AvoidDistX = 1.6f;  // 碰撞体宽1.8，间距<1.6视为互相堵路
     private const float AvoidDistY = 3f;
 
-    // ─── Fix 8.9: 土狼时间跟踪（Body.timeSinceGrounded为private，自行跟踪；原生Jump内部同样校验0.11s窗口） ───
-    private float _timeSinceGrounded;
-    private const float CoyoteWindow = 0.11f;
-
-    // ─── Physics2D节流 ───
-    private int _frameCounter;
-    private const int ProbeRayInterval = 3;      // 探路射线每3帧1次
-    private float _wallCheckTimer;
-    private const float WallCheckCacheTime = 0.2f;
-    private bool _cachedRightWall;
-    private bool _cachedLeftWall;
-    private bool _wallCacheValid;
-
-    // ─── 蹬墙跳状态（Fix 9.3: 连续蹬墙循环） ───
-    private float _wallContactTimer;          // 当前连续贴墙时长（建立sliding状态用）
-    private float _timeSinceLastWallJump;     // 距上次蹬墙起跳（近似原生jumpCooldown=0.25s节流）
-    private float _lastWallSide = 1f;         // 上次贴墙侧（弹离空中回贴方向）
-    private const float WallClimbContactDelay = 0.1f;   // 贴墙多久后允许起跳（≥1帧HandleGroundedState）
-    private const float WallClimbJumpInterval = 0.28f;  // 蹬墙节奏（略保守于jumpCooldown=0.25s）
-    private const float WallClimbPushOff = 2.5f;        // Fix 10.2: 蹬墙弹离水平速度（格/s），配合moveDir回贴形成锯齿爬升
-
-    // ─── Fix 10.3: WallClimb收尾普通跳无进展抑制（连续3次净位移<0.8格则停止跳跃等MaxActionTime跳过路点） ───
-    private Vector2 _lastWallClimbJumpPos;
-    private bool _wallClimbJumpAirborne;
-    private int _wallClimbJumpFailCount;
-
     public bool IsFinished => _path.Count == 0 || _currentIndex >= _path.Count;
     public Vector2 CurrentTarget => IsFinished ? _body.transform.position : _path[_currentIndex].Position;
     public int RemainingWaypoints => Mathf.Max(0, _path.Count - _currentIndex);
@@ -1858,6 +2155,7 @@ public sealed class NpcPathFollower
     public NpcPathFollower(Body body)
     {
         _body = body;
+        _motor = new NpcMotor(body);
         _colSize = new Vector2(1.6f, 5.0f);  // 运行时日志确认值
         _colOffset = Vector2.zero;
         var col = body.GetComponent<Collider2D>();
@@ -1874,6 +2172,7 @@ public sealed class NpcPathFollower
         _currentIndex = 0;
         _actionTimer = 0f;
         ForceRepath = false;
+        _motor.Reset();
     }
 
     public void Clear()
@@ -1881,7 +2180,19 @@ public sealed class NpcPathFollower
         _path.Clear();
         _currentIndex = 0;
         ForceRepath = false;
+        _motor.Reset();
         NpcNativeSuppressor.SetCrouchRequested(_body, false);
+    }
+
+    /// <summary>
+    /// v2架构: 直扑模式驱动。绕过waypoint逻辑，直接由Motor朝世界坐标目标反应式移动
+    /// （障碍跳/蹬墙/坠落保护全部生效）。供Behavior的LOS直扑与不可达协议使用。
+    /// </summary>
+    public MotorStatus DriveDirect(Vector2 target, float dt)
+    {
+        _motor.AutoCrouch = true;   // 直扑无路径语义，蹲下由Motor三段式自理
+        _motor.SetDestination(target);
+        return _motor.Tick(dt);
     }
 
     public bool Tick(float dt)
@@ -1893,12 +2204,7 @@ public sealed class NpcPathFollower
             return false;
         }
 
-        _frameCounter++;
         var pos = (Vector2)_body.transform.position;
-
-        // Fix 8.9: 土狼时间跟踪
-        if (_body.grounded) _timeSinceGrounded = 0f;
-        else _timeSinceGrounded += dt;
 
         // Fix 8.6: NPC间避让（0.2s节流检测）。让行期间停下并豁免卡住检测
         _avoidCheckTimer += dt;
@@ -1970,9 +2276,6 @@ public sealed class NpcPathFollower
 
         ExecuteAction(step, dt);
 
-        // Fix 8.9: 短跳控制 - 上升段头顶余量不足时截断跳跃避免撞头
-        CutJumpIfLowCeiling(pos);
-
         return true;
     }
 
@@ -2017,22 +2320,6 @@ public sealed class NpcPathFollower
         }
     }
 
-    /// <summary>
-    /// Fix 8.9: 短跳控制。上升段头顶余量 < 剩余上升高度+0.6 时置endedJump
-    /// （原生gravityScale=2.5，Body.cs:2556），提前结束上升避免撞天花板。
-    /// A*验证过的跳跃轨迹保证≥5格空气（顶点头部余量≥2.5），数学上不会触发本逻辑；
-    /// 仅截断未验证的跳跃（MoveDirectly卡墙跳/微跳，headroom仅查2.7）。
-    /// </summary>
-    private void CutJumpIfLowCeiling(Vector2 pos)
-    {
-        var rb = _body.rb;
-        if (_body.grounded || rb == null || rb.velocity.y <= 0.5f) return;
-        var remainingRise = rb.velocity.y * rb.velocity.y / (2f * 9.81f);
-        // 头部在碰撞体中心上方2.5格；截断后实际上升仅为原1/2.5，0.6余量足够
-        if (Physics2D.Raycast(pos, Vector2.up, 2.5f + remainingRise + 0.6f, NpcPathfinder.GroundMask))
-            _body.endedJump = true;
-    }
-
     private void ExecuteAction(PathStep step, float dt)
     {
         var pos = (Vector2)_body.transform.position;
@@ -2040,7 +2327,6 @@ public sealed class NpcPathFollower
         var dir = target - pos;
         var horizontalDir = Mathf.Sign(dir.x);
         if (horizontalDir == 0f) horizontalDir = 1f;
-        var heightDiff = target.y - pos.y;
 
         // Fix 6.4: 智能蹲下管理 - 预蹲+延迟起身，确保crouchAmount有足够渐变时间
         // 游戏原生crouchAmount lerp速率6/s，达0.88（通过3格通道）需~0.35s，NPC约6格/s行走 -> 需2格预蹲
@@ -2064,34 +2350,23 @@ public sealed class NpcPathFollower
         }
         NpcNativeSuppressor.SetCrouchRequested(_body, wantsCrouch);
 
+        // v2架构: Walk/Jump/Drop/WallClimb/Crouch 统一由Motor反应式执行。
+        // Motor根据目标相对方位自动选择：平走/障碍跳/跨隙跳/上跳/空中蹬墙/翻越前压/坠落保护。
+        // 仅Climb（原生攀爬状态机）与Bounce（弹射只需水平走位）保留专用执行。
         switch (step.Action)
         {
-            case PathAction.Walk:
-                ExecuteWalk(horizontalDir, pos, dt);
-                break;
-            case PathAction.Jump:
-                ExecuteJump(horizontalDir, heightDiff, pos, target);
-                break;
-            case PathAction.Drop:
-                ExecuteDrop(horizontalDir, pos);
-                break;
-            case PathAction.WallClimb:
-                ExecuteWallClimb(horizontalDir, heightDiff, pos, dt);
-                break;
-            case PathAction.Crouch:
-                ExecuteCrouch(horizontalDir, pos, dt);
-                break;
             case PathAction.Climb:
                 ExecuteClimb(horizontalDir, pos, target);
                 break;
             case PathAction.Bounce:
                 ExecuteBounce(horizontalDir, pos, target);
                 break;
+            default:
+                _motor.AutoCrouch = false;  // 路径跟随：蹲下由Crouch路点语义+预蹲逻辑管理
+                _motor.SetDestination(target);
+                _motor.Tick(dt);
+                break;
         }
-
-        // 探路射线节流：每3帧1次
-        if ((_frameCounter % ProbeRayInterval) == 0)
-            ProbeRayMicroJump(pos, horizontalDir);
     }
 
     /// <summary>
@@ -2122,79 +2397,6 @@ public sealed class NpcPathFollower
         if (world == null || fm == null) return false;
         var bp = world.WorldToBlockPos(pos);
         return fm.GetLiquid(bp.x, bp.y) != 0;
-    }
-
-    private void ExecuteWalk(float horizontalDir, Vector2 pos, float dt)
-    {
-        var currentX = _body.moveDir.x;
-        var newX = Mathf.Lerp(currentX, horizontalDir, dt * 10f);
-        if (Mathf.Abs(newX) < 0.05f) newX = horizontalDir;
-        _body.moveDir = new Vector2(newX, 0f);
-        _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
-    }
-
-    /// <summary>
-    /// 蹲下行走：与ExecuteWalk相同的移动逻辑，但通过NpcNativeSuppressor
-    /// 设置crouching=true，游戏原生HandlePhysics会自动缩小碰撞体高度至一半
-    /// （col.size.y = origColSize.y * 0.5），使NPC能通过1格高通道。
-    /// 速度由游戏自动降低（actualMaxSpeed = maxSpeed * 0.5 when crouchAmount=1）。
-    /// </summary>
-    private void ExecuteCrouch(float horizontalDir, Vector2 pos, float dt)
-    {
-        var currentX = _body.moveDir.x;
-        var newX = Mathf.Lerp(currentX, horizontalDir, dt * 10f);
-        if (Mathf.Abs(newX) < 0.05f) newX = horizontalDir;
-        _body.moveDir = new Vector2(newX, 0f);
-        _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
-    }
-
-    /// <summary>
-    /// Fix 8.9: 跳跃执行。起跳点定位（跨隙走到平台边缘才跳，上跳接近落点正下方才跳）+
-    /// 土狼时间利用（离地0.11s内仍可跳，与原生Jump内部校验窗口一致）。
-    /// 避免到达路点半径内立即起跳 - 距边沿过早起跳会坠入缝隙。
-    /// </summary>
-    private void ExecuteJump(float horizontalDir, float heightDiff, Vector2 pos, Vector2 target)
-    {
-        _body.moveDir = new Vector2(horizontalDir, 0f);
-        _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
-
-        var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.7f, NpcPathfinder.GroundMask);
-        var canCoyote = _body.grounded || _timeSinceGrounded <= CoyoteWindow;
-
-        if (canCoyote && hasHeadroom)
-        {
-            if (IsAtTakeoffPoint(horizontalDir, heightDiff, pos, target))
-            {
-                try { _body.Jump(); } catch { }
-            }
-        }
-        else if (!_body.grounded && heightDiff > 0.5f)
-        {
-            TryWallJump(pos, horizontalDir);
-        }
-    }
-
-    /// <summary>
-    /// Fix 8.9: 起跳点判定。
-    /// 上跳(dy>1)：接近落点正下方起跳（水平距≤max(2.5, dy)）；
-    /// 跨隙：前方脚下无地面（已到平台边缘，利用满平台助跑）或距目标足够近才起跳。
-    /// </summary>
-    private bool IsAtTakeoffPoint(float horizontalDir, float heightDiff, Vector2 pos, Vector2 target)
-    {
-        var dxToTarget = Mathf.Abs(target.x - pos.x);
-        if (heightDiff > 1f)
-            return dxToTarget <= Mathf.Max(2.5f, heightDiff);
-
-        // 前缘脚下1.0格处（碰撞体前缘0.9+0.1）向下2.5格无地面 -> 已到平台边缘
-        var probe = new Vector2(pos.x + horizontalDir * 1.0f, pos.y - 2f);
-        var groundAhead = Physics2D.Raycast(probe, Vector2.down, 2.5f, NpcPathfinder.GroundMask);
-        return !groundAhead || dxToTarget <= 3f;
-    }
-
-    private void ExecuteDrop(float horizontalDir, Vector2 pos)
-    {
-        _body.moveDir = new Vector2(horizontalDir, 0f);
-        _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
     }
 
     /// <summary>
@@ -2238,167 +2440,6 @@ public sealed class NpcPathFollower
     {
         _body.moveDir = new Vector2(horizontalDir, 0f);
         _body.targetLookPos = new Vector3(target.x, target.y, 0f);
-    }
-
-    /// <summary>
-    /// Fix 9.3: 连续蹬墙爬升循环（重写）。旧版依赖GetWallChecks的失效射线，永远走fallback分支
-    /// 只在地面普通跳，蹬墙跳从不触发；且蹬一次被弹离后无回贴逻辑，无法连蹬。
-    /// 循环：贴墙≥0.1s建立滑墙状态（原生HandleGroundedState将timeSinceSlid归零）
-    /// + 距上次起跳≥0.28s（近似原生jumpCooldown=0.25s）→ 调原生Jump()进入蹬墙跳分支；
-    /// 弹离空中moveDir持续朝墙侧回贴，由原生HandlePhysics空中加速度拉回墙面（玩家同款操作）。
-    /// 攀爬爪保证firstWallJump=true允许同侧连蹬；凹槽内弹离撞对壁后自然形成左右交替。
-    /// </summary>
-    private void ExecuteWallClimb(float horizontalDir, float heightDiff, Vector2 pos, float dt)
-    {
-        var (rightWall, leftWall) = GetWallChecks(pos);
-        _timeSinceLastWallJump += dt;
-
-        if (rightWall || leftWall)
-        {
-            // 贴墙：双侧墙（凹槽）时朝目标方向侧建立sliding，单侧墙朝墙侧
-            float wallDir;
-            if (rightWall && leftWall)
-                wallDir = Mathf.Abs(horizontalDir) > 0.1f ? horizontalDir : _lastWallSide;
-            else
-                wallDir = rightWall ? 1f : -1f;
-            _lastWallSide = wallDir;
-            _body.moveDir = new Vector2(wallDir, 0f);
-
-            _wallContactTimer += dt;
-            if (_wallContactTimer >= WallClimbContactDelay && _timeSinceLastWallJump >= WallClimbJumpInterval && _body.standing)
-            {
-                try { _body.Jump(); } catch { }
-                // Fix 10.2: 手动合成蹬墙速度，不再依赖原生蹬墙分支。
-                // 原生分支任一条件不满足（canWalljump 0.21s窗口错过/jumpCooldown时序/
-                // firstWallJump状态）都会silent return，只剩地面普通跳 → NPC贴墙原地跳跃。
-                // vy=jumpSpeed保证每次净上升；vx=离墙2.5格/s弹离，配合moveDir回贴形成锯齿爬升，
-                // 凹槽内则弹向对壁自然交替。原生Jump()仍调用以获得动画/音效/冷却副作用。
-                _body.rb.velocity = new Vector2(-wallDir * WallClimbPushOff, _body.jumpSpeed);
-                _timeSinceLastWallJump = 0f;
-                _wallContactTimer = 0f;
-            }
-        }
-        else if (!_body.grounded)
-        {
-            // 空中弹离：朝墙侧回贴（蹬墙跳vx反向弹离，靠空中加速度拉回）
-            _wallContactTimer = 0f;
-            _body.moveDir = new Vector2(_lastWallSide, 0f);
-        }
-        else
-        {
-            // 地面且无墙：已登顶或落出凹槽，朝目标推进收尾；目标仍更高则普通跳
-            _wallContactTimer = 0f;
-            _body.moveDir = new Vector2(horizontalDir, 0f);
-            // Fix 10.3: 收尾跳无进展评估 - 建边误判导致墙顶实际不可达时，
-            // 连续3次原地跳则停止（等MaxActionTime超时跳过路点），不再无限蹦跳
-            if (_wallClimbJumpAirborne)
-            {
-                _wallClimbJumpAirborne = false;
-                if (Vector2.Distance(pos, _lastWallClimbJumpPos) < 0.8f) _wallClimbJumpFailCount++;
-                else _wallClimbJumpFailCount = 0;
-            }
-            if (heightDiff > 0.5f && _wallClimbJumpFailCount < 3 && _timeSinceLastWallJump >= WallClimbJumpInterval)
-            {
-                var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.7f, NpcPathfinder.GroundMask);
-                if (hasHeadroom)
-                {
-                    try { _body.Jump(); } catch { }
-                    _timeSinceLastWallJump = 0f;
-                    _wallClimbJumpAirborne = true;
-                    _lastWallClimbJumpPos = pos;
-                }
-            }
-        }
-        // 看向墙侧上方：配合原生HandleVisuals维持爬墙姿态与朝向
-        _body.targetLookPos = new Vector3(pos.x + _lastWallSide * 3f, pos.y + 3f, 0f);
-    }
-
-    /// <summary>蹬墙跳辅助。Fix 10.2: 加0.28s节流+手动合成蹬墙速度（同ExecuteWallClimb）。</summary>
-    private void TryWallJump(Vector2 pos, float horizontalDir)
-    {
-        var (rightWall, leftWall) = GetWallChecks(pos);
-        if (rightWall || leftWall)
-        {
-            var wallDir = rightWall ? 1f : -1f;
-            var moveDirX = Mathf.Abs(horizontalDir) > 0.1f ? horizontalDir : wallDir;
-            _body.moveDir = new Vector2(moveDirX, 0f);
-            _timeSinceLastWallJump += Time.deltaTime;
-            if (_timeSinceLastWallJump >= WallClimbJumpInterval && _body.standing)
-            {
-                try { _body.Jump(); } catch { }
-                _body.rb.velocity = new Vector2(-wallDir * WallClimbPushOff, _body.jumpSpeed);
-                _timeSinceLastWallJump = 0f;
-            }
-        }
-    }
-
-    /// <summary>
-    /// 缓存的墙壁检查：0.2s内复用结果，减少Physics2D.Raycast调用。
-    /// Fix 9.2: 旧版从transform.position发射0.8格射线 < 碰撞体半宽(0.9)，贴墙时射线在体内结束，
-    /// 左右墙检测几乎恒false（Fix 8.3修过ProbeRayMicroJump同类问题但漏了这里）。
-    /// 改为碰撞体前缘外探测（半宽0.9+0.05余量起、再探0.5格），中心/腰部双高度任一命中即算贴墙，
-    /// 覆盖墙面小凹陷导致的单高度漏检，等效原生HandleGroundedState的BoxCast贴墙检测。
-    /// </summary>
-    private (bool right, bool left) GetWallChecks(Vector2 pos)
-    {
-        if (_wallCacheValid && _wallCheckTimer < WallCheckCacheTime)
-            return (_cachedRightWall, _cachedLeftWall);
-
-        var mask = NpcPathfinder.GroundMask;
-        var center = pos + _colOffset;
-        _cachedRightWall = WallProbeAt(center, 1f, mask);
-        _cachedLeftWall = WallProbeAt(center, -1f, mask);
-        _wallCacheValid = true;
-        _wallCheckTimer = 0f;
-        return (_cachedRightWall, _cachedLeftWall);
-    }
-
-    private const float WallProbeOffset = 0.95f;  // 碰撞体半宽0.9 + 0.05余量
-    private const float WallProbeDist = 0.5f;
-
-    /// <summary>Fix 9.2: 单方向贴墙探测。前缘外0.05起探0.5格，中心/腰下1.2格双高度任一命中即true。</summary>
-    private static bool WallProbeAt(Vector2 center, float dirX, int mask)
-    {
-        var dir = new Vector2(dirX, 0f);
-        var origin = center + new Vector2(dirX * WallProbeOffset, 0f);
-        return Physics2D.Raycast(origin, dir, WallProbeDist, mask)
-            || Physics2D.Raycast(origin + new Vector2(0f, -1.2f), dir, WallProbeDist, mask);
-    }
-
-    /// <summary>
-    /// 探路射线：检测前方墙体，自动小跳（每3帧1次）。蹲下时不跳（避免撞天花板）。
-    /// Fix 8.3: 旧版射线从中心发出仅0.3格 < 碰撞体半宽0.9，永远在身体内部基本失效。
-    /// 现改为从碰撞体前缘外（0.9+0.15）探测，且探测高度取脚下1.5格处（高于1格台阶顶、
-    /// 低于2格墙顶）- ≤1格台阶信任原生TryStepUp自动踏上，只有≥2格墙才触发跳跃。
-    /// </summary>
-    private const float FrontProbeOffset = 1.05f;  // 碰撞体半宽0.9 + 0.15余量
-    private const float FrontProbeHeight = -1.0f;  // 相对中心：脚在-2.5，1格台阶顶-1.5，2格墙顶-0.5
-    private const float HeadProbeHeight = 0.5f;    // Fix 9.4: 头部高度探测点（脚上方3格），覆盖凹陷上沿/悬空凸出
-    private const float FrontProbeDist = 0.5f;
-
-    private void ProbeRayMicroJump(Vector2 pos, float horizontalDir)
-    {
-        if (!_body.grounded || horizontalDir == 0f) return;
-        // 蹲下中不跳跃（低矮通道内跳跃会撞天花板）
-        if (_body.crouchAmount > 0.3f) return;
-
-        var mask = NpcPathfinder.GroundMask;
-        var dir = new Vector2(horizontalDir, 0f);
-
-        var origin = pos + new Vector2(horizontalDir * FrontProbeOffset, FrontProbeHeight);
-        var frontHit = Physics2D.Raycast(origin, dir, FrontProbeDist, mask);
-        // Fix 9.4: 第二探测高度（头部）- 凹陷上沿/悬空凸出底部在脚下探测线之上时会漏检，
-        // 导致NPC走进凹陷后顶着上沿卡住；误触发的跳跃由CutJumpIfLowCeiling截断兜底
-        if (!frontHit)
-        {
-            var headOrigin = pos + new Vector2(horizontalDir * FrontProbeOffset, HeadProbeHeight);
-            frontHit = Physics2D.Raycast(headOrigin, dir, FrontProbeDist, mask);
-        }
-        if (frontHit)
-        {
-            var hasHeadroom = !Physics2D.Raycast(pos, Vector2.up, 2.7f, mask);
-            if (hasHeadroom) { try { _body.Jump(); } catch { } }
-        }
     }
 
     /// <summary>
@@ -2484,11 +2525,7 @@ public sealed class NpcPathFollower
         _currentIndex++;
         _actionTimer = 0f;
         _correctionCount = 0;
-        _wallCacheValid = false; // 新waypoint失效墙壁缓存
-        _wallContactTimer = 0f; // Fix 9.3: 重置蹬墙跳状态
-        _timeSinceLastWallJump = WallClimbJumpInterval; // 允许立即起跳
-        _wallClimbJumpFailCount = 0; // Fix 10.3: 重置收尾跳抑制
-        _wallClimbJumpAirborne = false;
+        _motor.Reset(); // 新waypoint重置Motor反应状态（蹬墙/跳跃抑制/墙壁缓存）
 
         // Fix 5.4: Walk段路径平滑 - 跳过LOS可达的中间路点
         TryStringPull();

@@ -5,6 +5,7 @@ namespace CUMoreNpcMod.Behavior;
 
 /// <summary>
 /// 巡逻行为：沿预设路径巡逻，检测到敌人后追击攻击，失去目标后搜索最后位置再返回巡逻。
+/// v2重构: Chase/Attack/Investigate使用基类共享实现，本类仅保留巡逻点逻辑与差异化参数。
 /// </summary>
 public sealed class PatrolBehavior : NpcBehaviorBase
 {
@@ -20,35 +21,27 @@ public sealed class PatrolBehavior : NpcBehaviorBase
         ChangeState(NpcState.Patrol);
     }
 
-    protected override void TickState(float dt)
+    /// <summary>v2架构: 巡逻点不可达时跳过该点（而非驻守发呆），防止单个坏点卡死整个巡逻循环。</summary>
+    protected override bool OnTargetUnreachable()
     {
-        switch (State)
+        if (State == NpcState.Patrol && PatrolPoints.Count > 0)
         {
-            case NpcState.Idle:
-                if (PatrolPoints.Count > 0)
-                    ChangeState(NpcState.Patrol);
-                break;
-
-            case NpcState.Patrol:
-                TickPatrol(dt);
-                break;
-
-            case NpcState.Chase:
-                TickChase(dt);
-                break;
-
-            case NpcState.Attack:
-                TickAttack(dt);
-                break;
-
-            case NpcState.Investigate:
-                TickInvestigate(dt);
-                break;
+            PatrolIndex = (PatrolIndex + 1) % PatrolPoints.Count;
+            SetMoveTarget(PatrolPoints[PatrolIndex]);
+            return false;
         }
+        return true;
     }
 
-    private void TickPatrol(float dt)
+    protected override void TickDefaultState(float dt)
     {
+        if (State == NpcState.Idle)
+        {
+            if (PatrolPoints.Count > 0)
+                ChangeState(NpcState.Patrol);
+            return;
+        }
+
         if (PatrolPoints.Count == 0)
         {
             NpcBody.moveDir = Vector2.zero;
@@ -65,41 +58,6 @@ public sealed class PatrolBehavior : NpcBehaviorBase
         }
 
         SetMoveTarget(target);
-    }
-
-    private void TickChase(float dt)
-    {
-        if (Senses.CanSeePlayer)
-        {
-            SetMoveTarget(Senses.LastKnownPlayerPos);
-            SetLookAt(Senses.LastKnownPlayerPos);
-        }
-    }
-
-    private void TickAttack(float dt)
-    {
-        var player = PlayerCamera.main?.body;
-        if (player != null && player.alive)
-        {
-            FaceTarget(player.transform.position);
-            Combat.TryAttack(player);
-        }
-        else
-        {
-            NpcBody.moveDir = Vector2.zero;
-        }
-    }
-
-    private void TickInvestigate(float dt)
-    {
-        SetMoveTarget(Senses.LastKnownPlayerPos);
-
-        // 到达最后已知位置后搜索一会
-        if (Vector2.Distance(NpcBody.transform.position, Senses.LastKnownPlayerPos) < 3f)
-        {
-            if (StateTimer > 5f)
-                ChangeState(NpcState.Patrol);
-        }
     }
 
     protected override float GetSpeedMultiplier() => State switch

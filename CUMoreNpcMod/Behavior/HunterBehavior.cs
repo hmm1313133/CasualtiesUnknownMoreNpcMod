@@ -4,7 +4,8 @@ using UnityEngine;
 namespace CUMoreNpcMod.Behavior;
 
 /// <summary>
-/// 猎手行为：主动搜索并追击玩家，检测范围大，低血量时逃跑。
+/// 猎手行为：主动搜索并追击玩家，检测范围大，低血量时逃跑，调查更执着（差异化参数）。
+/// v2重构: Chase/Attack/Investigate/Flee使用基类共享实现。
 /// </summary>
 public sealed class HunterBehavior : NpcBehaviorBase
 {
@@ -16,39 +17,15 @@ public sealed class HunterBehavior : NpcBehaviorBase
         InvestigateLastPos = true;
     }
 
+    // 猎手调查更执着：最大调查10s（默认8s）
+    protected override float InvestigateMaxTime => 10f;
+
     protected override void ReturnToDefaultBehavior()
     {
         ChangeState(NpcState.Wander);
     }
 
-    protected override void TickState(float dt)
-    {
-        switch (State)
-        {
-            case NpcState.Idle:
-            case NpcState.Wander:
-                TickWander(dt);
-                break;
-
-            case NpcState.Chase:
-                TickChase(dt);
-                break;
-
-            case NpcState.Attack:
-                TickAttack(dt);
-                break;
-
-            case NpcState.Flee:
-                TickFlee(dt);
-                break;
-
-            case NpcState.Investigate:
-                TickInvestigate(dt);
-                break;
-        }
-    }
-
-    private void TickWander(float dt)
+    protected override void TickDefaultState(float dt)
     {
         // 猎手主动朝玩家方向游荡（比普通游荡更积极）
         if (!HasMoveTarget || Vector2.Distance(NpcBody.transform.position, CurrentMoveTarget) < 2f)
@@ -65,40 +42,6 @@ public sealed class HunterBehavior : NpcBehaviorBase
                 SetMoveTarget(RandomPointAroundAnchor());
             }
         }
-    }
-
-    private void TickChase(float dt)
-    {
-        if (Senses.CanSeePlayer)
-            SetMoveTarget(Senses.LastKnownPlayerPos);
-    }
-
-    private void TickAttack(float dt)
-    {
-        var player = PlayerCamera.main?.body;
-        if (player != null && player.alive)
-        {
-            FaceTarget(player.transform.position);
-            Combat.TryAttack(player);
-        }
-        else
-        {
-            NpcBody.moveDir = Vector2.zero;
-        }
-    }
-
-    private void TickFlee(float dt)
-    {
-        SetMoveTarget(GetFleePosition());
-        if (StateTimer > 8f || !ShouldFlee())
-            ChangeState(NpcState.Wander);
-    }
-
-    private void TickInvestigate(float dt)
-    {
-        SetMoveTarget(Senses.LastKnownPlayerPos);
-        if (StateTimer > 8f)
-            ChangeState(NpcState.Wander);
     }
 
     protected override float GetSpeedMultiplier() => State switch

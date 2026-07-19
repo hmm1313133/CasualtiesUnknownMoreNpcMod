@@ -292,6 +292,11 @@ public sealed class NpcController : MonoBehaviour
 
     private void OnDestroy() { _instances.Remove(this); }
 
+    /// <summary>
+    /// v2架构: B4修复——巡逻点生成后验证可站立性（原圆周随机点可能直接落在实心岩层里，
+    /// FindNearestStandable修正半径只有5格 → 寻路失败巡逻NPC卡死）。
+    /// 不可站立点经6格半径修正，修正失败丢弃；全部失败退回锚点单点巡逻。
+    /// </summary>
     private static List<Vector2> GeneratePatrolPath(Vector2 center, int count)
     {
         var pts = new List<Vector2>(count);
@@ -299,8 +304,11 @@ public sealed class NpcController : MonoBehaviour
         {
             var a = (float)i / count * Mathf.PI * 2f;
             var r = UnityEngine.Random.Range(8f, 15f);
-            pts.Add(center + new Vector2(Mathf.Cos(a) * r, Mathf.Sin(a) * r));
+            var candidate = center + new Vector2(Mathf.Cos(a) * r, Mathf.Sin(a) * r);
+            if (CUMoreNpcMod.Behavior.NpcPathfinder.TryFindStandableNear(candidate, 6, out var standable))
+                pts.Add(standable);
         }
+        if (pts.Count == 0) pts.Add(center);
         return pts;
     }
 }

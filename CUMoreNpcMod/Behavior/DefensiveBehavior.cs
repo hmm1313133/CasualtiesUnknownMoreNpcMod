@@ -5,6 +5,7 @@ namespace CUMoreNpcMod.Behavior;
 
 /// <summary>
 /// 防御行为：不主动攻击，被攻击后激怒并反击，激怒持续一段时间后恢复。
+/// v2重构: Chase/Attack/Investigate/Flee使用基类共享实现，激怒机制经重写保留。
 /// </summary>
 public sealed class DefensiveBehavior : NpcBehaviorBase
 {
@@ -41,9 +42,9 @@ public sealed class DefensiveBehavior : NpcBehaviorBase
         ChangeState(NpcState.ReturnToAnchor);
     }
 
+    /// <summary>激怒计时每Tick执行（故重写TickState），其余状态走基类共享分发。</summary>
     protected override void TickState(float dt)
     {
-        // 激怒计时
         if (_provoked)
         {
             _provTimer += dt;
@@ -54,34 +55,7 @@ public sealed class DefensiveBehavior : NpcBehaviorBase
                 return;
             }
         }
-
-        switch (State)
-        {
-            case NpcState.Idle:
-            case NpcState.Wander:
-                TickWander(dt);
-                break;
-
-            case NpcState.ReturnToAnchor:
-                TickReturnToAnchor(dt);
-                break;
-
-            case NpcState.Chase:
-                TickChase(dt);
-                break;
-
-            case NpcState.Attack:
-                TickAttack(dt);
-                break;
-
-            case NpcState.Flee:
-                TickFlee(dt);
-                break;
-
-            case NpcState.Investigate:
-                TickInvestigate(dt);
-                break;
-        }
+        base.TickState(dt);
     }
 
     protected override void UpdateStateTransitions(float dt)
@@ -116,57 +90,27 @@ public sealed class DefensiveBehavior : NpcBehaviorBase
             ReturnToDefaultBehavior();
     }
 
-    private void TickWander(float dt)
+    protected override void TickDefaultState(float dt)
     {
-        if (!HasMoveTarget || Vector2.Distance(NpcBody.transform.position, CurrentMoveTarget) < 2f)
+        switch (State)
         {
-            StateTimer = 0f;
-            SetMoveTarget(RandomPointAroundAnchor());
+            case NpcState.ReturnToAnchor:
+                if (Vector2.Distance(NpcBody.transform.position, AnchorPoint) < 2f)
+                {
+                    ChangeState(NpcState.Idle);
+                    return;
+                }
+                SetMoveTarget(AnchorPoint);
+                break;
+
+            default: // Idle/Wander
+                if (!HasMoveTarget || Vector2.Distance(NpcBody.transform.position, CurrentMoveTarget) < 2f)
+                {
+                    StateTimer = 0f;
+                    SetMoveTarget(RandomPointAroundAnchor());
+                }
+                break;
         }
-    }
-
-    private void TickReturnToAnchor(float dt)
-    {
-        if (Vector2.Distance(NpcBody.transform.position, AnchorPoint) < 2f)
-        {
-            ChangeState(NpcState.Idle);
-            return;
-        }
-        SetMoveTarget(AnchorPoint);
-    }
-
-    private void TickChase(float dt)
-    {
-        if (Senses.CanSeePlayer)
-            SetMoveTarget(Senses.LastKnownPlayerPos);
-    }
-
-    private void TickAttack(float dt)
-    {
-        var player = PlayerCamera.main?.body;
-        if (player != null && player.alive)
-        {
-            FaceTarget(player.transform.position);
-            Combat.TryAttack(player);
-        }
-        else
-        {
-            NpcBody.moveDir = Vector2.zero;
-        }
-    }
-
-    private void TickFlee(float dt)
-    {
-        SetMoveTarget(GetFleePosition());
-        if (StateTimer > 8f || !ShouldFlee())
-            ChangeState(NpcState.Wander);
-    }
-
-    private void TickInvestigate(float dt)
-    {
-        SetMoveTarget(Senses.LastKnownPlayerPos);
-        if (StateTimer > 5f)
-            ChangeState(NpcState.ReturnToAnchor);
     }
 
     protected override float GetSpeedMultiplier() => State switch
