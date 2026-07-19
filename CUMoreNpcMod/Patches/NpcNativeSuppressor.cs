@@ -20,7 +20,7 @@ namespace CUMoreNpcMod.Patches;
 ///   HandlePeriodicChecks    - 跳过但设置关键移动参数（否则legSpeedMult=0）
 ///   HandleGroundedState     - 保留（地面检测，NPC移动依赖）
 ///   HandlePhysics           - 保留（物理/crouch检测，NPC移动依赖）
-///   HandleVisuals           - 跳过（镜头特效/动画，引用PlayerCamera）
+///   HandleVisuals           - 保留（动画驱动/朝向翻转，对NPC原生运行，无对应补丁）
 ///   HandleSounds            - 跳过（玩家音效）
 ///   HandleCirculation       - 保留（bloodOxygen/bloodPressure/brainHealth原生管理），Postfix抑制心跳声
 ///
@@ -128,8 +128,8 @@ public static class NpcNativeSuppressor
     /// 当standLerpTime=0时，actualMaxSpeed=0，FixedUpdate中rb.velocity.x < 0永远为false，
     /// NPC从静止状态无法获得水平推力。
     ///
-    /// 原生Start()在Stand()后设置standLerpTime=1f，HandleVisuals逐帧lerp到1。
-    /// 我们跳过了Start和HandleVisuals，所以必须在Postfix中直接设置。
+    /// 原生Start()在Stand()后设置standLerpTime=1f。
+    /// 我们跳过了Start，所以必须在Postfix中直接设置。
     /// NpcController.Update也会定期调用ForceStand()，所以每次Stand都需要修复。
     /// </summary>
     [HarmonyPatch(typeof(Body), nameof(Body.Stand))]

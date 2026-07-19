@@ -104,6 +104,9 @@ public sealed class NpcController : MonoBehaviour
                 body.gameObject.AddComponent<NpcEntityFactory.NpcMarker>();
             // 清理克隆的玩家状态（物品/穿戴/流血/生命体征）
             NpcEntityFactory.CleanBody(body);
+            // KrokMP的CHARACTER_PREFAB同样可能继承克隆时玩家面向左的localScale.x=-1，
+            // 与Awake重置的isRight=true矛盾 → 归一化朝向（否则NPC永久镜像朝向、背对玩家攻击）
+            NpcEntityFactory.NormalizeFacing(body);
         }
 
         Plugin.Log.LogInfo($"[NpcController] Adding NpcController to Body '{body.name}', limbs={body.limbs.Length}");

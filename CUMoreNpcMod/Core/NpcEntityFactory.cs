@@ -52,6 +52,11 @@ public static class NpcEntityFactory
 
         StripPlayerState(_cleanPrefab);
 
+        // 归一化预制体朝向：克隆时Awake已重置isRight=true，但localScale可能继承了
+        // 玩家面向左的-1，必须在此修正（否则所有NPC永久镜像朝向）
+        var prefabBody = _cleanPrefab.GetComponentInChildren<Body>();
+        if (prefabBody != null) NormalizeFacing(prefabBody);
+
         var body = _cleanPrefab.GetComponentInChildren<Body>();
         _prefabWasCreated = true;
         Plugin.Log.LogInfo(
@@ -362,6 +367,21 @@ public static class NpcEntityFactory
     // ─── NPC实例化 ───
 
     /// <summary>
+    /// 归一化朝向状态（修复背对玩家攻击/倒走问题）。
+    /// Body.Awake()无条件重置isRight=true，但不重置localScale；
+    /// 若克隆源（玩家/预制体）当时面向左（localScale.x=-1），
+    /// 会得到isRight=true+localScale.x=-1的矛盾状态，且SwitchDir维护的不变量
+    /// 从这个错误起点永远无法自愈（FaceTarget/原生Attack/HandleVisuals的翻转全部反向）。
+    /// 统一为isRight=true + localScale.x=+1（朝右），后续由SwitchDir正常维护。
+    /// </summary>
+    public static void NormalizeFacing(Body body)
+    {
+        if (body == null) return;
+        body.transform.localScale = new Vector3(Mathf.Abs(body.transform.localScale.x), 1f, 1f);
+        body.isRight = true;
+    }
+
+    /// <summary>
     /// 标记组件：在Body激活前添加，使NpcNativeSuppressor的IsNpc检查
     /// 能在Body.Start()阶段就正确识别NPC（此时NpcController尚未添加）。
     /// </summary>
@@ -400,6 +420,9 @@ public static class NpcEntityFactory
 
         // 重置实例状态（Instantiate可能触发Awake/Start修改值）
         CleanBody(body);
+        // SetActive(true)触发的Awake会重置isRight=true，但localScale继承预制体值，
+        // 防御性归一化确保isRight与localScale一致（防御预制体来源异常的情况）
+        NormalizeFacing(body);
         body.targetLookPos = (Vector2)body.transform.position + Vector2.right * 5f;
 
         return body;
