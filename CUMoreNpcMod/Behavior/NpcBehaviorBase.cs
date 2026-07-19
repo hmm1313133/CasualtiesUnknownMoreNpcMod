@@ -76,7 +76,15 @@ public abstract class NpcBehaviorBase
 
     // ─── 蹬墙跳等待计时器（Fix 4.2: MoveDirectly中先贴墙建立sliding状态再Jump） ───
     private float _directWallClimbTimer;
-    private const float DirectWallClimbDelay = 0.2f;
+    private const float DirectWallClimbDelay = 0.28f;  // Fix 10.1: 对齐原生jumpCooldown=0.25s节奏
+    private const float DirectWallPushOff = 2.5f;      // Fix 10.1: 蹬墙弹离水平速度（格/s），配合moveDir回贴锯齿爬升
+
+    // ─── Fix 10.3/10.4: MoveDirectly无进展跳跃抑制 + 方向死区 ───
+    private float _lastDirectDir = 1f;       // 上次水平移动方向（|dir.x|<0.3死区内保持，防正上方目标Sign抖动左右来回跳）
+    private Vector2 _lastDirectJumpPos;      // 上次起跳位置
+    private bool _directJumpAirborne;        // 上次跳跃后尚未落地评估
+    private int _directJumpFailCount;        // 连续跳跃无进展次数（≥3抑制3s）
+    private float _directJumpSuppressTimer;  // 跳跃抑制剩余时间
 
     // ─── 视线滞后（Hysteresis） ───
     private float _lostSightTimer;
@@ -89,7 +97,7 @@ public abstract class NpcBehaviorBase
         Senses = new NpcSenses(npcBody, def.DetectionRange);
         Combat = new NpcCombatHandler(npcBody, def.AttackRange, def.AttackDamage);
         Dialogue = new NpcDialogueHandler(npcBody, def.Key);
-        PathFollower = new NpcPathFollower(npcBody, def.MoveSpeed);
+        PathFollower = new NpcPathFollower(npcBody);
         _baseMaxSpeed = npcBody.maxSpeed;
         AnchorPoint = npcBody.transform.position;
         CurrentMoveTarget = AnchorPoint;
@@ -437,8 +445,7 @@ public abstract class NpcBehaviorBase
             }
         }
 
-        PathFollower.ResetRepathTimer();
-        if (!PathFollower.Tick(dt, GetSpeedMultiplier()))
+        if (!PathFollower.Tick(dt))
         {
             // Fix 5.3: 路径完成 - 检查是否到达最终目标（部分路径支持）
             var distToTarget = Vector2.Distance(NpcBody.transform.position, CurrentMoveTarget);
@@ -469,13 +476,28 @@ public abstract class NpcBehaviorBase
             return;
         }
         dir.Normalize();
-        var horizontalDir = Mathf.Sign(dir.x);
-        if (horizontalDir == 0f) horizontalDir = 1f;
+        // Fix 10.4: 方向死区 - 目标接近正上方/正下方时保持上次方向，
+        // 避免Sign(dir.x)在±1间抖动导致左右来回跳（不可达高台目标的典型表现）
+        float horizontalDir;
+        if (Mathf.Abs(dir.x) < 0.3f)
+            horizontalDir = _lastDirectDir;
+        else
+            horizontalDir = Mathf.Sign(dir.x);
+        _lastDirectDir = horizontalDir;
         var currentX = NpcBody.moveDir.x;
         var newX = Mathf.Lerp(currentX, horizontalDir, Time.deltaTime * 10f);
         if (Mathf.Abs(newX) < 0.05f) newX = horizontalDir;
         NpcBody.moveDir = new Vector2(newX, 0f);
         SetLookDirection(horizontalDir);
+
+        // Fix 8.4: 冰面防冲崖 - 冰面推力x0.2且摩擦失效（无法刹车），
+        // 站在冰面上且前缘外无地面时停止推挤，避免滑行冲下悬崖
+        if (NpcBody.grounded && NpcPathfinder.IsSlipperyGround(pos))
+        {
+            var frontFoot = pos + new Vector2(horizontalDir * 1.2f, -2f);
+            if (!Physics2D.Raycast(frontFoot, Vector2.down, 3.5f, NpcPathfinder.GroundMask))
+                NpcBody.moveDir = new Vector2(0f, NpcBody.moveDir.y);
+        }
 
         var heightDiff = target.y - pos.y;
         var wantJump = false;
@@ -507,33 +529,76 @@ public abstract class NpcBehaviorBase
 
         NpcNativeSuppressor.SetCrouchRequested(NpcBody, ceilingLow);
 
-        // 卡墙检测（蹲下时不跳，避免撞天花板）
-        if (NpcBody.grounded && Mathf.Abs(NpcBody.rb.velocity.x) < 0.3f && hasHeadroom && !ceilingLow)
+        // Fix 10.3: 跳跃无进展抑制 - 上次跳跃落地后评估净位移，连续3次<0.8格则抑制跳跃3s。
+        // 目标不可达（高台/深坑/封顶竖井）时NPC不再无限原地/来回跳；抑制期后重试（环境可能已变化）。
+        // 有效爬墙每次净上升>0.8格会重置计数，不会误抑制。
+        if (_directJumpSuppressTimer > 0f)
+            _directJumpSuppressTimer -= Time.deltaTime;
+        if (_directJumpAirborne && NpcBody.grounded)
         {
-            var wallCheck = Physics2D.Raycast(pos, Vector2.right * horizontalDir, 0.7f, mask);
+            _directJumpAirborne = false;
+            if (Vector2.Distance(pos, _lastDirectJumpPos) < 0.8f)
+            {
+                _directJumpFailCount++;
+                if (_directJumpFailCount >= 3)
+                {
+                    _directJumpFailCount = 0;
+                    _directJumpSuppressTimer = 3f;
+                }
+            }
+            else _directJumpFailCount = 0;
+        }
+        var jumpSuppressed = _directJumpSuppressTimer > 0f;
+
+        // 卡墙检测（蹲下时不跳，避免撞天花板）
+        // Fix 9.4: 旧版0.7格中心射线 < 碰撞体半宽0.9，射线在体内结束打不到墙，
+        // 凹陷凸沿/高墙根前不触发跳跃 → NPC原地顶墙卡死。
+        // 改为前缘外探测（半宽0.9+0.05起、探0.4格），高度对齐ProbeRayMicroJump（脚下1.5格处，
+        // 高于1格台阶顶、低于2格墙顶 - ≤1格台阶信任原生TryStepUp，只响应≥2格墙）
+        if (!jumpSuppressed && NpcBody.grounded && Mathf.Abs(NpcBody.rb.velocity.x) < 0.3f && hasHeadroom && !ceilingLow)
+        {
+            var probeOrigin = pos + new Vector2(horizontalDir * 0.95f, -1.0f);
+            var wallCheck = Physics2D.Raycast(probeOrigin, Vector2.right * horizontalDir, 0.4f, mask);
             if (wallCheck)
                 wantJump = true;
         }
 
         // 目标更高（蹲下时不跳，避免撞天花板）
-        if (heightDiff > 0.5f && NpcBody.grounded && hasHeadroom && !ceilingLow)
+        if (!jumpSuppressed && heightDiff > 0.5f && NpcBody.grounded && hasHeadroom && !ceilingLow)
             wantJump = true;
 
-        // 蹬墙攀爬
-        if (!NpcBody.grounded && heightDiff > 0.5f)
+        // 蹬墙攀爬（Fix 10.1: 旧版0.8格中心射线 < 碰撞体半宽0.9，贴墙时射线在体内结束恒false，
+        // fallback下蹬墙跳从不触发 → 高台/墙顶目标前只能地面普通跳原地循环 = 贴墙原地跳跃。
+        // 改前缘外双高度探测；蹬墙速度手动合成vy=jumpSpeed+vx弹离2.5，不依赖原生蹬墙分支）
+        if (!jumpSuppressed && !NpcBody.grounded && heightDiff > 0.5f)
         {
-            var rightWall = Physics2D.Raycast(pos, Vector2.right, 0.8f, mask);
-            var leftWall = Physics2D.Raycast(pos, Vector2.left, 0.8f, mask);
+            var rightWall = DirectWallProbe(pos, 1f, mask);
+            var leftWall = DirectWallProbe(pos, -1f, mask);
             if (rightWall || leftWall)
             {
                 var wallDir = rightWall ? 1f : -1f;
                 NpcBody.moveDir = new Vector2(wallDir, 0f);
-                // Fix 4.2: 先持续贴墙建立sliding状态，再触发Jump()
                 _directWallClimbTimer += Time.deltaTime;
-                if (_directWallClimbTimer >= DirectWallClimbDelay)
+                if (_directWallClimbTimer >= DirectWallClimbDelay && NpcBody.standing)
                 {
-                    wantJump = true;
+                    // 连续蹬墙无净上升检测（封顶竖井场景：蹬到顶撞回，位置不再上升）
+                    if (_directJumpAirborne && pos.y - _lastDirectJumpPos.y < 0.5f)
+                    {
+                        _directJumpFailCount++;
+                        if (_directJumpFailCount >= 3)
+                        {
+                            _directJumpFailCount = 0;
+                            _directJumpSuppressTimer = 3f;
+                            _directWallClimbTimer = 0f;
+                            return;
+                        }
+                    }
+                    else if (!_directJumpAirborne) { _directJumpFailCount = 0; }
+                    try { NpcBody.Jump(); } catch { }
+                    NpcBody.rb.velocity = new Vector2(-wallDir * DirectWallPushOff, NpcBody.jumpSpeed);
                     _directWallClimbTimer = 0f;
+                    _directJumpAirborne = true;
+                    _lastDirectJumpPos = pos;
                 }
             }
             else
@@ -550,7 +615,21 @@ public abstract class NpcBehaviorBase
         {
             try { NpcBody.Jump(); }
             catch { }
+            _directJumpAirborne = true;
+            _lastDirectJumpPos = pos;
         }
+    }
+
+    /// <summary>
+    /// Fix 10.1: MoveDirectly蹬墙贴墙探测。前缘外0.05起探0.5格，
+    /// 中心/腰下1.2格双高度任一命中即true（与NpcPathFollower.GetWallChecks同款，覆盖墙面小凹陷）。
+    /// </summary>
+    private static bool DirectWallProbe(Vector2 pos, float dirX, int mask)
+    {
+        var dir = new Vector2(dirX, 0f);
+        var origin = pos + new Vector2(dirX * 0.95f, 0f);
+        return Physics2D.Raycast(origin, dir, 0.5f, mask)
+            || Physics2D.Raycast(origin + new Vector2(0f, -1.2f), dir, 0.5f, mask);
     }
 
     /// <summary>
@@ -573,12 +652,30 @@ public abstract class NpcBehaviorBase
 
     /// <summary>
     /// 在锚点附近生成随机点。
+    /// Fix 8.5: 候选点验证 - 先IsStandable排除墙内点（O(1)查询），再FindPath验证连通性，
+    /// 避免目标不可达导致寻路失败、NPC对墙跑2.5s。全部失败时退回首个可站立点或锚点。
     /// </summary>
     protected Vector2 RandomPointAroundAnchor()
     {
-        var a = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
-        var r = UnityEngine.Random.Range(2f, WanderRadius);
-        return AnchorPoint + new Vector2(Mathf.Cos(a) * r, Mathf.Sin(a) * r);
+        var world = WorldGeneration.world;
+        if (world == null) return AnchorPoint;
+
+        Vector2 firstStandable = default;
+        var hasStandable = false;
+        for (var i = 0; i < 6; i++)
+        {
+            var a = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
+            var r = UnityEngine.Random.Range(2f, WanderRadius);
+            var candidate = AnchorPoint + new Vector2(Mathf.Cos(a) * r, Mathf.Sin(a) * r);
+
+            if (!NpcPathfinder.IsStandable(world.WorldToBlockPos(candidate))) continue;
+            if (!hasStandable) { firstStandable = candidate; hasStandable = true; }
+
+            // 连通性验证：从当前位置能寻路到才采用（WanderRadius内局部图开销小）
+            if (NpcPathfinder.FindPath(NpcBody.transform.position, candidate, NpcBody).Count > 0)
+                return candidate;
+        }
+        return hasStandable ? firstStandable : AnchorPoint;
     }
 
     /// <summary>
