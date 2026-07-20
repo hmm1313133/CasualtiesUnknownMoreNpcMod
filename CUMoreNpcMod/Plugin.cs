@@ -17,7 +17,7 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string ModGuid = "com.cu.morenpcmod";
     public const string ModName = "Casualties: Unknown - More NPCs Mod";
-    public const string ModVersion = "0.3.0.0";
+    public const string ModVersion = "0.4.0.0";
 
     internal static ManualLogSource Log = null!;
 
@@ -35,8 +35,11 @@ public sealed class Plugin : BaseUnityPlugin
         _framework = new NpcFramework(Config, Logger);
         _framework.Initialize();
 
-        // 初始化KrokMP兼容层
-        NpcController.InitializeKrokMpCompat();
+        // 初始化KrokMP兼容层（反射收口，KrokMP缺失时单机行为不变）
+        NpcKrokMpCompat.Initialize();
+
+        // 扫描 NPC 皮肤包（自有 skinpacks/ + ChangeSkinMP/resources/ 生态兼容）
+        NpcSkinCatalog.Initialize();
 
         _debugHotkeys = new NpcDebugHotkeys(Logger);
 
@@ -45,6 +48,9 @@ public sealed class Plugin : BaseUnityPlugin
             var harmony = new Harmony(ModGuid);
             NpcSpawnManager.SetLog(Logger);
             harmony.PatchAll();
+
+            // KrokMP 客户端补丁（仅KrokMP可用时手动打，接收编码名字同步的皮肤元数据）
+            Patches.NpcKrokMpClientPatches.Apply(harmony);
         }
         catch (Exception ex)
         {
@@ -102,13 +108,20 @@ public sealed class Plugin : BaseUnityPlugin
                 try { playerBody = PlayerCamera.main?.body; }
                 catch { /* PlayerCamera may not be ready yet */ }
 
-                if (playerBody != null)
+                // 专用服务器无本地玩家Body：回落到KrokMP世界生成判定
+                var dedicatedWorldReady = playerBody == null
+                    && NpcKrokMpCompat.IsDedicatedServer
+                    && NpcKrokMpCompat.IsWorldGenerated();
+
+                if (playerBody != null || dedicatedWorldReady)
                 {
                     _pendingWorldReady = false;
-                    Log.LogInfo("[Plugin] Player body detected, world ready.");
+                    Log.LogInfo(playerBody != null
+                        ? "[Plugin] Player body detected, world ready."
+                        : "[Plugin] Dedicated server: world generated, world ready.");
                     NpcSpawnManager.OnWorldReady();
                 }
-                else if (_sceneLoadTimer > 30f)
+                else if (_sceneLoadTimer > 30f && !NpcKrokMpCompat.IsDedicatedServer)
                 {
                     _pendingWorldReady = false;
                     Log.LogInfo("[Plugin] No player body detected after 30s, likely main menu. Skipping world ready.");

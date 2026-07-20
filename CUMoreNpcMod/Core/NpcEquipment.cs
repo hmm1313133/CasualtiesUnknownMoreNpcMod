@@ -5,8 +5,20 @@ using UnityEngine;
 namespace CUMoreNpcMod.Core;
 
 /// <summary>
-/// NPC装备系统：根据NpcDefinition为NPC随机分配装备。
-/// 装备通过Resources.Load加载游戏原生prefab，然后WearWearable/PickUpItem装备到Body上。
+/// NPC装备系统（v0.4 重构）：按阵营 + 层深（biomeDepth）规则随机分配装备。
+///
+/// - 数据源：游戏原生 ItemLootPool.AllItemsFromPool（medical/drug/utility 等分类，
+///   安全 API，分类缺失返回 null；禁用 RandomFromPool——缺分类会抛 KeyNotFoundException）
+/// - Hostile（Raider 类）：武器按层深阶梯（0-1层无枪 / 2层40% makeshiftrifle·pistol /
+///   3层70% pistol·shotgun / 4+层100% rifle·shotgun），耐久度浅层0.3-0.7深层0.6-1.0，
+///   深层 25% 概率携带 drug 池物品
+/// - Friendly（Companion 类）：medical 池 2-3 件保底≥1 bandage，50% 一件 utility
+/// - Neutral：30% 一件 utility + 30% 一件 medical
+/// - 所有 NPC 保底攀爬爪（移动系统依赖）
+/// - 实例化前先 Resources.Load 试存在（Utils.Create 内部 Load 失败会抛异常），失败静默跳过
+///
+/// 扩展接口（RegisterEquipPool/AddToEquipPool，按 BehaviorType）保留：
+/// 自定义条目在阵营规则之后按权重追加掷骰。
 /// </summary>
 public static class NpcEquipment
 {
@@ -44,50 +56,12 @@ public static class NpcEquipment
         }
     }
 
-    /// <summary>
-    /// 职业装备池：按行为类型定义可选装备
-    /// </summary>
-    private static readonly Dictionary<NpcBehaviorType, List<EquipEntry>> _equipPools = new()
-    {
-        [NpcBehaviorType.Patrol] = new()
-        {
-            new("climbingclaws", Slot.Passive, 1f),    // 巡逻者必带攀爬爪
-            new("flashlight",     Slot.Utility, 0.5f),
-            new("bandage",        Slot.Utility, 0.3f),
-        },
-        [NpcBehaviorType.Guard] = new()
-        {
-            new("climbingclaws",  Slot.Passive, 0.5f),
-            new("flashlight",     Slot.Utility, 0.8f),
-            new("bandage",        Slot.Utility, 0.4f),
-        },
-        [NpcBehaviorType.Wander] = new()
-        {
-            new("climbingclaws",  Slot.Passive, 0.3f),
-            new("flashlight",     Slot.Utility, 0.2f),
-        },
-        [NpcBehaviorType.Hunter] = new()
-        {
-            new("climbingclaws",  Slot.Passive, 1f),    // 猎手必带攀爬爪（追击需要）
-            new("flashlight",     Slot.Utility, 0.6f),
-            new("bandage",        Slot.Utility, 0.3f),
-        },
-        [NpcBehaviorType.Defensive] = new()
-        {
-            new("climbingclaws",  Slot.Passive, 0.3f),
-            new("bandage",        Slot.Utility, 0.5f),
-        },
-        [NpcBehaviorType.Follower] = new()
-        {
-            new("climbingclaws",  Slot.Passive, 1f),    // 跟随者必带攀爬爪
-            new("flashlight",     Slot.Utility, 0.7f),
-            new("bandage",        Slot.Utility, 0.4f),
-        },
-    };
-
-    // ─── 装备分配 ───
+    // 扩展装备池（默认空，供其他Mod/配置注册；按 BehaviorType 追加掷骰）
+    private static readonly Dictionary<NpcBehaviorType, List<EquipEntry>> _equipPools = new();
 
     private static readonly System.Random _rng = new();
+
+    // ─── 装备分配 ───
 
     /// <summary>
     /// 为NPC随机分配装备。
@@ -97,20 +71,28 @@ public static class NpcEquipment
     {
         if (body == null) return;
 
-        if (!_equipPools.TryGetValue(def.Behavior, out var pool))
+        var depth = GetBiomeDepth();
+
+        switch (def.Faction)
         {
-            // 无装备池则只装攀爬爪（保证基础移动能力）
-            TryEquip(body, "climbingclaws", Slot.Passive);
-            return;
+            case NpcFaction.Hostile:
+                EquipHostile(body, depth);
+                break;
+            case NpcFaction.Friendly:
+                EquipFriendly(body);
+                break;
+            default:
+                EquipNeutral(body);
+                break;
         }
 
-        foreach (var entry in pool)
+        // 扩展池追加（保持旧 API 兼容）
+        if (_equipPools.TryGetValue(def.Behavior, out var pool))
         {
-            // Passive槽位（攀爬爪）按权重决定
-            // 其他槽位也按权重随机
-            if ((float)_rng.NextDouble() < entry.Weight)
+            foreach (var entry in pool)
             {
-                TryEquip(body, entry.ItemId, entry.Slot);
+                if ((float)_rng.NextDouble() < entry.Weight)
+                    TryEquip(body, entry.ItemId, entry.Slot);
             }
         }
 
@@ -119,10 +101,111 @@ public static class NpcEquipment
             TryEquip(body, "climbingclaws", Slot.Passive);
     }
 
+    // ─── 阵营规则 ───
+
     /// <summary>
-    /// 尝试装备一个物品到指定槽位。
+    /// Hostile（Raider 类）：武器按层深阶梯 + 深层 drug 池。
     /// </summary>
-    private static void TryEquip(Body body, string itemId, Slot slot)
+    private static void EquipHostile(Body body, int depth)
+    {
+        // 武器阶梯（设计文档 §2.3）
+        string[]? weaponPool = null;
+        var weaponChance = 0f;
+        switch (depth)
+        {
+            case <= 1:
+                break; // 无枪，留空
+            case 2:
+                weaponPool = new[] { "makeshiftrifle", "pistol" };
+                weaponChance = 0.4f;
+                break;
+            case 3:
+                weaponPool = new[] { "pistol", "shotgun" };
+                weaponChance = 0.7f;
+                break;
+            default: // 4+
+                weaponPool = new[] { "rifle", "shotgun" };
+                weaponChance = 1f;
+                break;
+        }
+
+        // 耐久度随层浮动：浅层 0.3-0.7，深层 0.6-1.0
+        var condition = depth <= 2
+            ? 100f * (0.3f + (float)_rng.NextDouble() * 0.4f)
+            : 100f * (0.6f + (float)_rng.NextDouble() * 0.4f);
+
+        if (weaponPool != null && (float)_rng.NextDouble() < weaponChance)
+            TryEquip(body, weaponPool[_rng.Next(weaponPool.Length)], Slot.Weapon, condition);
+
+        // 深层 25% 携带 drug 池物品
+        if (depth >= 3 && (float)_rng.NextDouble() < 0.25f)
+            TryEquipFromPool(body, "drug", Slot.Utility);
+    }
+
+    /// <summary>
+    /// Friendly（Companion 类）：medical 2-3 件保底≥1 bandage，50% 一件 utility。
+    /// </summary>
+    private static void EquipFriendly(Body body)
+    {
+        // 保底 1 绷带
+        TryEquip(body, "bandage", Slot.Utility);
+
+        // medical 池再补 1-2 件
+        var extra = _rng.Next(1, 3); // 1~2
+        for (var i = 0; i < extra; i++)
+            TryEquipFromPool(body, "medical", Slot.Utility);
+
+        // 50% 一件 utility
+        if ((float)_rng.NextDouble() < 0.5f)
+            TryEquipFromPool(body, "utility", Slot.Utility);
+    }
+
+    /// <summary>
+    /// Neutral：轻装。30% 一件 utility + 30% 一件 medical。
+    /// </summary>
+    private static void EquipNeutral(Body body)
+    {
+        if ((float)_rng.NextDouble() < 0.3f)
+            TryEquipFromPool(body, "utility", Slot.Utility);
+        if ((float)_rng.NextDouble() < 0.3f)
+            TryEquipFromPool(body, "medical", Slot.Utility);
+    }
+
+    // ─── 工具方法 ───
+
+    private static int GetBiomeDepth()
+    {
+        try { return WorldGeneration.world != null ? WorldGeneration.world.biomeDepth : 0; }
+        catch { return 0; }
+    }
+
+    /// <summary>
+    /// 从 ItemLootPool 分类随机取一件装备。pool 未初始化/分类缺失/抽取失败均静默跳过。
+    /// </summary>
+    private static void TryEquipFromPool(Body body, string category, Slot slot)
+    {
+        try
+        {
+            if (ItemLootPool.pool == null)
+                return;
+
+            var items = ItemLootPool.AllItemsFromPool(category);
+            if (items == null || items.Count == 0)
+                return;
+
+            var (id, _) = items[_rng.Next(items.Count)];
+            TryEquip(body, id, slot);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcEquipment] TryEquipFromPool(\"{category}\") failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 尝试装备一个物品到指定槽位。先 Resources.Load 试存在再实例化，失败静默跳过。
+    /// </summary>
+    private static void TryEquip(Body body, string itemId, Slot slot, float condition = 100f)
     {
         try
         {
@@ -137,7 +220,7 @@ public static class NpcEquipment
             if (item == null) return;
             var itemComp = item.GetComponent<Item>();
             if (itemComp == null) return;
-            itemComp.condition = 100f;
+            itemComp.condition = condition;
 
             switch (slot)
             {
@@ -177,6 +260,7 @@ public static class NpcEquipment
 
     /// <summary>
     /// 注册自定义装备池（供其他Mod或配置扩展）。
+    /// 条目在阵营规则之后按权重追加掷骰。
     /// </summary>
     public static void RegisterEquipPool(NpcBehaviorType behavior, List<EquipEntry> entries)
     {

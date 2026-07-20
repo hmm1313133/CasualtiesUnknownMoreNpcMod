@@ -31,6 +31,14 @@ public static class NpcSpawnManager
             _log?.LogInfo("[NpcSpawnManager] OnWorldReady already called. Use ForceSpawn for manual spawn.");
             return;
         }
+
+        // 生成权威门控：联机客户端不生成（NPC由服务器统一生成并同步）
+        if (!NpcKrokMpCompat.IsSpawnAuthority())
+        {
+            _log?.LogInfo("[NpcSpawnManager] Not spawn authority (network client), skipping world spawns.");
+            return;
+        }
+
         _worldReady = true;
         _log?.LogInfo("[NpcSpawnManager] World ready, performing initial NPC spawn...");
 
@@ -42,6 +50,12 @@ public static class NpcSpawnManager
     /// </summary>
     public static void ForceSpawn(int count = 3)
     {
+        if (!NpcKrokMpCompat.IsSpawnAuthority())
+        {
+            _log?.LogWarning("[NpcSpawnManager] ForceSpawn rejected: not spawn authority (network client).");
+            return;
+        }
+
         _log?.LogInfo($"[NpcSpawnManager] === ForceSpawn START: count={count}, FrameworkInit={NpcFrameworkApi.IsInitialized}, WorldReady={_worldReady}, CurrentNPCs={NpcController.Count} ===");
         _worldReady = true;
 
@@ -145,6 +159,7 @@ public static class NpcSpawnManager
     public static void TickSpawnCheck()
     {
         if (!_worldReady) return;
+        if (!NpcKrokMpCompat.IsSpawnAuthority()) return;
 
         var config = NpcFrameworkApi.GetConfigInternal();
         if (config == null) return;
@@ -192,28 +207,39 @@ public static class NpcSpawnManager
 
     private static Vector2 GetSpawnPosition(Body? player)
     {
+        // 锚点：本地玩家优先；专用服务器（无本地玩家）取随机在线玩家
+        Vector2 anchor;
         if (player != null)
         {
-            // 尝试多次找到一个有地面的生成位置
-            for (var attempt = 0; attempt < 8; attempt++)
-            {
-                var angle = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
-                var dist = UnityEngine.Random.Range(15f, 40f);
-                var candidate = (Vector2)player.transform.position + new Vector2(Mathf.Cos(angle) * dist, Mathf.Sin(angle) * dist);
-
-                var groundPos = FindGroundPosition(candidate);
-                if (groundPos.HasValue)
-                    return groundPos.Value;
-            }
-
-            // 所有尝试失败，返回最后一次随机位置
-            _log?.LogWarning("[NpcSpawnManager] Failed to find ground position after 8 attempts, using raw position.");
-            var angle2 = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
-            var dist2 = UnityEngine.Random.Range(15f, 40f);
-            return (Vector2)player.transform.position + new Vector2(Mathf.Cos(angle2) * dist2, Mathf.Sin(angle2) * dist2);
+            anchor = player.transform.position;
         }
-        _log?.LogWarning("[NpcSpawnManager] Player body is null, spawning at origin area.");
-        return UnityEngine.Random.insideUnitCircle * 20f;
+        else if (NpcKrokMpCompat.TryGetAnchorPlayerPos(out var onlineAnchor))
+        {
+            anchor = onlineAnchor;
+        }
+        else
+        {
+            _log?.LogWarning("[NpcSpawnManager] No anchor player available, spawning at origin area.");
+            return UnityEngine.Random.insideUnitCircle * 20f;
+        }
+
+        // 尝试多次找到一个有地面的生成位置
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            var angle = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
+            var dist = UnityEngine.Random.Range(15f, 40f);
+            var candidate = anchor + new Vector2(Mathf.Cos(angle) * dist, Mathf.Sin(angle) * dist);
+
+            var groundPos = FindGroundPosition(candidate);
+            if (groundPos.HasValue)
+                return groundPos.Value;
+        }
+
+        // 所有尝试失败，返回最后一次随机位置
+        _log?.LogWarning("[NpcSpawnManager] Failed to find ground position after 8 attempts, using raw position.");
+        var angle2 = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
+        var dist2 = UnityEngine.Random.Range(15f, 40f);
+        return anchor + new Vector2(Mathf.Cos(angle2) * dist2, Mathf.Sin(angle2) * dist2);
     }
 
     /// <summary>

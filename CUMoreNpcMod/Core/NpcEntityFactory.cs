@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using UnityEngine;
 
 namespace CUMoreNpcMod.Core;
@@ -145,6 +146,11 @@ public static class NpcEntityFactory
         body.sleeping = false;
         body.forceWalk = false;
         body.idleTime = 0f;
+
+        // 8. 清除材质/面部视觉残留（克隆源若正在流血/毁容会被一并复制，
+        //    且 FurBloodUpdate 驱动循环被 NpcNativeSuppressor 跳过，NPC 上会永久卡住）
+        RefreshLimbMaterials(body);
+        ResetFacialExpression(body);
 
         Plugin.Log.LogInfo("[NpcEntityFactory] Body cleaned: inventory destroyed, wearables destroyed, vitals reset.");
     }
@@ -362,6 +368,97 @@ public static class NpcEntityFactory
         // ── 运动残留（之前遗漏） ──
         body.liquidSlipTime = 0f;
         body.timeSlidfor = 0f;
+    }
+
+    // ─── 视觉残留清理 ───
+
+    private static readonly string[] LimbMaterialFloats =
+    {
+        "_BloodOverlay", "_Wetness", "_SkinDamage", "_MuscleDamage",
+        "_Pain", "_Dirtyness", "_InfectionPercent", "_SnowAmount"
+    };
+
+    private static FieldInfo? _limbMatField;
+    private static bool _limbMatSearched;
+
+    /// <summary>
+    /// 清零各肢体材质上的 shader float 残留（血迹/湿润/皮肤肌肉损伤/疼痛/脏污/感染/积雪）。
+    /// 根因：克隆时材质随 prefab 一并复制；_BloodOverlay/_Wetness 由 Limb.FurBloodUpdate
+    /// 驱动（经 Body.FurBloodUpdate 调用，被 NpcNativeSuppressor 跳过）→ NPC 上永久卡住；
+    /// 其余 6 个由 Limb.Update 每帧驱动，会在 limb/vitals 重置后自愈，此处一次性清零
+    /// 既修复卡死项也让其余项立即干净。furBloodAmount（_BloodOverlay 数据源）在
+    /// HealAllLimbs 中已归零，此处防御性再清。mat 为私有字段，反射失败仅警告一次。
+    /// </summary>
+    public static void RefreshLimbMaterials(Body body)
+    {
+        if (body?.limbs == null) return;
+
+        if (!_limbMatSearched)
+        {
+            _limbMatSearched = true;
+            _limbMatField = typeof(Limb).GetField("mat", BindingFlags.NonPublic | BindingFlags.Instance);
+            if (_limbMatField == null)
+                Plugin.Log.LogWarning("[NpcEntityFactory] Limb.mat reflection failed; material cleanup skipped (visual residue may persist)");
+        }
+
+        foreach (var limb in body.limbs)
+        {
+            if (limb == null) continue;
+
+            limb.furBloodAmount = 0f;
+
+            if (_limbMatField == null) continue;
+            try
+            {
+                if (_limbMatField.GetValue(limb) is Material mat)
+                {
+                    foreach (var prop in LimbMaterialFloats)
+                        mat.SetFloat(prop, 0f);
+                }
+            }
+            catch { /* 单肢体失败不影响其余 */ }
+        }
+    }
+
+    /// <summary>
+    /// 重置毁容/失明状态与面部表情残留。
+    /// FacialExpression.Update 每帧依据 body 标志自恢复默认头/眼 sprite 与鼻血透明度，
+    /// 这里复位状态标志并立即清掉当前帧可见的残留。
+    /// </summary>
+    public static void ResetFacialExpression(Body body)
+    {
+        if (body == null) return;
+
+        body.disfigured = false;
+        body.eyeGone = false;
+        body.bothEyesGone = false;
+
+        var face = body.GetComponentInChildren<FacialExpression>(true);
+        if (face == null) return;
+
+        face.disfiguredIndex = 0;
+        face.disfiguredTimeFullSkin = 0f;
+        face.eyeTimeHealed = 0f;
+
+        if (face.nosebleedSprite != null)
+            face.nosebleedSprite.color = Color.clear;
+        if (face.head != null && face.defaultHead != null)
+            face.head.sprite = face.defaultHead;
+        if (face.eyes != null && face.eyeList != null && face.eyeList.Count > 0)
+            face.eyes.sprite = face.eyeList[0].front;
+    }
+
+    /// <summary>
+    /// 仅视觉清理（不含 StripInventory/StripWearables）。
+    /// 联机客户端后处理专用：装备实体由 KrokMP NetObjectRegistry 同步过来，绝不能销毁。
+    /// </summary>
+    public static void CleanBodyVisuals(Body body)
+    {
+        if (body == null) return;
+
+        RefreshLimbMaterials(body);
+        ResetFacialExpression(body);
+        NormalizeFacing(body);
     }
 
     // ─── NPC实例化 ───

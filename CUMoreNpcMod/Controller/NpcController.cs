@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Reflection;
 using CUMoreNpcMod.Behavior;
 using CUMoreNpcMod.Core;
 using UnityEngine;
@@ -21,59 +19,46 @@ public sealed class NpcController : MonoBehaviour
 {
     // ─── 静态 ───
     private static readonly List<NpcController> _instances = new();
-    private static bool _krokMpChecked;
-    private static MethodInfo? _krokCreateNpc;
-    private static MethodInfo? _krokDestroyNpc;
-    private static PropertyInfo? _krokBodyProp;
+    private static readonly System.Random _appearanceRng = new();
 
     public static IReadOnlyList<NpcController> Instances => _instances;
     public static int Count => _instances.Count;
 
-    public static void InitializeKrokMpCompat()
-    {
-        if (_krokMpChecked) return;
-        _krokMpChecked = true;
-        try
-        {
-            var asm = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a =>
-                (a.GetName().Name ?? "").IndexOf("KrokoshaCasualtiesMP", StringComparison.OrdinalIgnoreCase) >= 0);
-            if (asm == null) return;
-            var t = asm.GetType("KrokoshaCasualtiesMP.NetBody");
-            if (t == null) return;
-            _krokCreateNpc = t.GetMethod("CreateNewNPC", BindingFlags.Public | BindingFlags.Static);
-            _krokDestroyNpc = t.GetMethod("DestroyNPC", BindingFlags.Public | BindingFlags.Static, null,
-                new[] { t }, null);
-            _krokBodyProp = t.GetProperty("body");
-            Plugin.Log.LogInfo($"KrokMP NPC API: Create={_krokCreateNpc != null}, Destroy={_krokDestroyNpc != null}");
-        }
-        catch (Exception ex) { Plugin.Log.LogWarning($"KrokMP NPC API init failed: {ex.Message}"); }
-    }
-
     /// <summary>
-    /// 创建NPC实例。优先使用KrokMP（联机），否则通过NpcEntityFactory创建。
+    /// 创建NPC实例。联机（KrokMP网络运行中）走服务器权威的 NetBody.CreateNewNPC，
+    /// 单机走 NpcEntityFactory 干净预制体。仅权威端（单机/服务器）允许调用：
+    /// 客户端自行创建会产生 netId 冲突的重复 NPC，直接拒绝。
     /// 无论哪种路径，创建后都会通过CleanBody确保Body状态干净。
     /// </summary>
     public static NpcController? Create(NpcDefinition def, Vector2 pos)
     {
+        // 生成权威门控：联机客户端不得生成 NPC
+        if (!NpcKrokMpCompat.IsSpawnAuthority())
+        {
+            Plugin.Log.LogWarning($"[NpcController] Create({def.Key}) rejected: not spawn authority (network client).");
+            return null;
+        }
+
         Plugin.Log.LogInfo($"[NpcController] Create({def.Key}) at {pos}");
+
+        // 在实体创建前选定皮肤：KrokMP 路径需要把 skinName 编码进名字通道同步给客户端
+        var skinName = NpcSkinCatalog.PickSkin(def, _appearanceRng);
 
         Body? body = null;
         object? krokNetBody = null;
         var fromKrokMp = false;
 
-        // 尝试 KrokMP
-        if (_krokCreateNpc != null)
+        // 联机会话中走 KrokMP 服务器权威创建（host/专用服务器）。
+        // 名字编码 NPC 元数据（CU|key|skinName|显示名）：KrokMP CharSync 会把 bodyname
+        // 同步给各客户端（迟加入自动补发），客户端补丁解码后本地重放同一皮肤。
+        if (NpcKrokMpCompat.Available && NpcKrokMpCompat.IsNetworkRunning)
         {
-            Plugin.Log.LogInfo("[NpcController] KrokMP detected, calling NetBody.CreateNewNPC...");
-            try
-            {
-                krokNetBody = _krokCreateNpc.Invoke(null, new object[] { pos, def.Key });
-                if (krokNetBody != null && _krokBodyProp != null)
-                    body = _krokBodyProp.GetValue(krokNetBody) as Body;
-                Plugin.Log.LogInfo($"[NpcController] KrokMP body: {body != null}");
-                fromKrokMp = body != null;
-            }
-            catch (Exception ex) { Plugin.Log.LogWarning($"[NpcController] KrokMP CreateNewNPC failed: {ex.Message}"); }
+            var encodedName = NpcNetNaming.Encode(def.Key, skinName, def.DisplayName);
+            Plugin.Log.LogInfo($"[NpcController] KrokMP network active, calling NetBody.CreateNewNPC (name='{encodedName}')...");
+            krokNetBody = NpcKrokMpCompat.CreateNetNpc(pos, encodedName);
+            body = NpcKrokMpCompat.GetBodyFromNetBody(krokNetBody);
+            Plugin.Log.LogInfo($"[NpcController] KrokMP body: {body != null}");
+            fromKrokMp = body != null;
         }
 
         // 通过NpcEntityFactory创建（干净预制体克隆）
@@ -111,6 +96,7 @@ public sealed class NpcController : MonoBehaviour
 
         Plugin.Log.LogInfo($"[NpcController] Adding NpcController to Body '{body.name}', limbs={body.limbs.Length}");
         var ctrl = body.gameObject.AddComponent<NpcController>();
+        ctrl.SkinName = skinName;
         ctrl.InitInternal(def, body, krokNetBody);
         Plugin.Log.LogInfo($"[NpcController] NPC created successfully. Total instances: {_instances.Count}");
         return ctrl;
@@ -133,6 +119,13 @@ public sealed class NpcController : MonoBehaviour
     public NpcDefinition Definition { get; private set; } = null!;
     public Body Body { get; private set; } = null!;
     public NpcBehaviorBase? Behavior { get; private set; }
+
+    /// <summary>
+    /// 本 NPC 应用的皮肤名（NpcSkinCatalog），null = 默认外观。
+    /// 联机下由权威端选定并编码进名字通道，客户端按名本地重放。
+    /// </summary>
+    public string? SkinName { get; private set; }
+
     public bool IsAlive => Body != null && Body.alive;
 
     // 简化生命模型
@@ -155,6 +148,14 @@ public sealed class NpcController : MonoBehaviour
 
         // 强制站立
         ForceStand();
+
+        // 应用皮肤（皮肤包缺失/无匹配渲染器时回落默认干净外观）+ 随机对话音色
+        if (SkinName != null && !NpcAppearance.Apply(Body, SkinName))
+            SkinName = null;
+        NpcAppearance.RandomizeVoice(Body, _appearanceRng);
+
+        // 技能随机化（围绕玩家基线 ±2 + Hostile 层深精锐化；直接写字段不触发玩家UI）
+        NpcSkills.Randomize(Body, def, _appearanceRng);
 
         // 随机装备（包含攀爬爪等）
         NpcEquipment.EquipRandom(Body, def);
@@ -280,11 +281,8 @@ public sealed class NpcController : MonoBehaviour
     public void DestroyNpc()
     {
         _instances.Remove(this);
-        if (_krokNetBody != null && _krokDestroyNpc != null)
-        {
-            try { _krokDestroyNpc.Invoke(null, new[] { _krokNetBody }); return; }
-            catch { }
-        }
+        if (NpcKrokMpCompat.DestroyNetNpc(_krokNetBody))
+            return;
         var parent = transform.parent;
         if (parent != null) Destroy(parent.gameObject);
         else Destroy(gameObject);

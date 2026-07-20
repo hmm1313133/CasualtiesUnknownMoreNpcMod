@@ -198,8 +198,8 @@ public sealed class NpcFramework
         if (KrokMpDetected)
         {
             return _config.CompatibilityMode.Value == MultiplayerCompatibilityMode.AutoSafe
-                ? "KrokMP detected; world spawn injection is suppressed to stay safe by default."
-                : "KrokMP detected; compatibility mode is forcing the configured feature set.";
+                ? "KrokMP detected; server-authoritative spawning active (server/host spawns, clients receive NPCs via sync)."
+                : "KrokMP detected; compatibility mode is adjusting the configured feature set.";
         }
 
         return "KrokMP not detected; full configured feature set is available.";
@@ -235,11 +235,9 @@ public sealed class NpcFramework
             case MultiplayerCompatibilityMode.ForceConfiguredMode:
                 return configured;
             default:
-                return configured == NpcFeatureMode.WorldSpawnOnly
-                    ? NpcFeatureMode.Disabled
-                    : configured == NpcFeatureMode.Both
-                        ? NpcFeatureMode.EventSpawnOnly
-                        : configured;
+                // AutoSafe：自 v0.4 起联机采用服务器权威生成（仅服务器/host 执行生成，
+                // 客户端由 KrokMP CharSync 自动获得 NPC），世界生成在权威端是安全的，不再降级。
+                return configured;
         }
     }
 
