@@ -51,6 +51,12 @@ public sealed class Plugin : BaseUnityPlugin
 
             // KrokMP 客户端补丁（仅KrokMP可用时手动打，接收编码名字同步的皮肤元数据）
             Patches.NpcKrokMpClientPatches.Apply(harmony);
+
+            // 控制台命令兜底注册：正常走 ConsoleScript.RegisterAllCommands 的 Postfix；
+            // 仅当原生命令已注册（Commands 非空，如热重载场景）才在此直接注册，
+            // 绝不抢先写入——否则 ConsoleScript.Start:148 会跳过全部原生命令注册。
+            if (ConsoleScript.Commands.Count > 0)
+                NpcConsoleCommands.Register();
         }
         catch (Exception ex)
         {
@@ -97,6 +103,7 @@ public sealed class Plugin : BaseUnityPlugin
     {
         _updateNotifier?.Tick();
         _debugHotkeys?.Tick();
+        NpcCommandMenu.Tick();
 
         // 场景加载后检测玩家Body是否存在，存在则标记世界就绪
         if (_pendingWorldReady)
@@ -139,5 +146,6 @@ public sealed class Plugin : BaseUnityPlugin
     private void OnGUI()
     {
         _updateNotifier?.OnGUI();
+        NpcCommandMenu.OnGUI();
     }
 }

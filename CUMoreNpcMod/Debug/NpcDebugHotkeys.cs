@@ -16,12 +16,12 @@ public sealed class NpcDebugHotkeys
 
     public void Tick()
     {
-        // 心跳日志：每5秒打印一次，确认Tick在运行
+        // 心跳日志：降级为 LogDebug（默认不刷屏，需排查时开 Debug 日志级别）
         _heartbeatTimer += Time.deltaTime;
         if (_heartbeatTimer >= 5f)
         {
             _heartbeatTimer = 0f;
-            _log.LogInfo($"[Debug] Heartbeat - Tick running. WorldReady={NpcSpawnManager.WorldReady}, NPCs={NpcController.Count}");
+            _log.LogDebug($"[Debug] Heartbeat - Tick running. WorldReady={NpcSpawnManager.WorldReady}, NPCs={NpcController.Count}");
         }
 
         if (Input.GetKeyDown(KeyCode.F7))

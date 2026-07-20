@@ -115,6 +115,43 @@ public static class NpcSpawnManager
     }
 
     /// <summary>
+    /// 按类型生成NPC（控制台命令 npcspawn 用）。不受目录 Enabled 开关限制（管理命令），
+    /// 但仍受生成权威门控（联机客户端拒绝，与 NpcController.Create 一致）。
+    /// explicitPos 为 null 时沿用"玩家附近 15-40 格找地面"逻辑；指定位置经 6 格半径可站立修正。
+    /// 返回实际生成数量。
+    /// </summary>
+    public static int SpawnOfType(NpcDefinition def, int count, Vector2? explicitPos = null)
+    {
+        if (!NpcKrokMpCompat.IsSpawnAuthority())
+        {
+            _log?.LogWarning("[NpcSpawnManager] SpawnOfType rejected: not spawn authority (network client).");
+            return 0;
+        }
+
+        var player = GetPlayerBody();
+        var spawned = 0;
+        for (var i = 0; i < count; i++)
+        {
+            Vector2 pos;
+            if (explicitPos.HasValue)
+            {
+                pos = NpcPathfinder.TryFindStandableNear(explicitPos.Value, 6, out var standable)
+                    ? standable
+                    : explicitPos.Value;
+            }
+            else
+            {
+                pos = GetSpawnPosition(player);
+            }
+
+            var ctrl = NpcController.Create(def, pos);
+            if (ctrl != null) spawned++;
+        }
+        _log?.LogInfo($"[NpcSpawnManager] SpawnOfType({def.Key} x{count}) -> spawned {spawned}.");
+        return spawned;
+    }
+
+    /// <summary>
     /// 绕过框架直接生成NPC（最后手段）。
     /// </summary>
     private static void DirectSpawn(int count)

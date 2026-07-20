@@ -94,6 +94,15 @@ public static class NpcEntityPatches
                 {
                     var name = ctrl.Definition.DisplayName;
                     var desc = I18n.Tr($"npc.{ctrl.Definition.Key}.desc");
+
+                    // §3.4：记录悬停目标；可交互类型（Companion 命令 / 投降 Raider 搜身）追加提示
+                    NpcCommandMenu.SetHovered(ctrl);
+                    if (ctrl.Behavior is Behavior.CompanionBehavior
+                        or Behavior.RaiderBehavior { IsSurrendered: true })
+                    {
+                        desc += "\n" + I18n.Tr("npc.menu.command");
+                    }
+
                     GlobalDark.main.SetTooltip((name, desc));
                     ___cursor = 4;
                     return false; // 跳过原生方法

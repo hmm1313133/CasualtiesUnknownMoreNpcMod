@@ -603,6 +603,25 @@ public static class NpcPathfinder
         return result;
     }
 
+    /// <summary>
+    /// 区域连通校验公开包装（RegionGraph 是 private 嵌套类）。
+    /// 空气不连通 = 物理隔绝 = 必然不可达；用于离屏传送落点校验（NPC_REDESIGN §5.6）。
+    /// </summary>
+    public static bool IsRegionReachable(Vector2Int blockA, Vector2Int blockB)
+        => RegionGraph.IsReachable(blockA, blockB);
+
+    /// <summary>世界坐标 → 方块坐标（WorldGeneration.world 转发，1:1 整数转换）。</summary>
+    public static Vector2Int WorldToBlockPos(Vector2 worldPos)
+        => WorldGeneration.world.WorldToBlockPos(worldPos);
+
+    /// <summary>方块危害标志公开包装（TileCache 是 private 嵌套类）：0=无, 1=有毒, 2=冰面。</summary>
+    public static byte GetGroundHazard(int blockX, int blockY)
+        => TileCache.GetGroundHazard(blockX, blockY);
+
+    /// <summary>方块液体类型公开包装（TileCache 是 private 嵌套类）：0=无液体。</summary>
+    public static byte GetLiquid(int blockX, int blockY)
+        => TileCache.GetLiquid(blockX, blockY);
+
     /// <summary>视线检查：两点间无Ground层遮挡。</summary>
     public static bool HasLineOfSight(Vector2 from, Vector2 to)
     {

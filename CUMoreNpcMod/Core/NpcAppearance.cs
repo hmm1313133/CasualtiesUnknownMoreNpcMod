@@ -64,17 +64,41 @@ public static class NpcAppearance
             return false;
 
         var applied = 0;
+        var dump = new System.Text.StringBuilder();
         foreach (var renderer in body.gameObject.GetComponentsInChildren<SpriteRenderer>(true))
         {
             var sprite = renderer.sprite;
-            if (sprite == null || !ReplaceableSpriteNames.Contains(sprite.name))
+            var name = sprite != null ? sprite.name : "<null>";
+            var whitelisted = sprite != null && ReplaceableSpriteNames.Contains(name);
+            dump.Append("  ").Append(GetPath(renderer.transform))
+                .Append(" | sprite=").Append(name)
+                .Append(" | wl=").Append(whitelisted ? 'Y' : 'N')
+                .Append(" | skinHas=").Append(textures.ContainsKey(name) ? 'Y' : 'N')
+                .Append(" | limb=").Append(renderer.GetComponent<Limb>() != null ? 'Y' : 'N')
+                .Append(" | enabled=").Append(renderer.enabled ? 'Y' : 'N')
+                .Append(" | order=").Append(renderer.sortingOrder)
+                .Append('\n');
+
+            if (!whitelisted)
                 continue;
 
             NpcSkinReplacer.Attach(renderer, textures).Apply();
             applied++;
         }
 
+        Plugin.Log.LogInfo($"[NpcAppearance] Apply '{skinName}': {applied} replacer(s) attached. Renderer dump:\n{dump}");
         return applied > 0;
+    }
+
+    private static string GetPath(Transform t)
+    {
+        var path = t.name;
+        while (t.parent != null)
+        {
+            t = t.parent;
+            path = t.name + "/" + path;
+        }
+        return path;
     }
 
     /// <summary>

@@ -1,17 +1,27 @@
 using System.Collections.Generic;
+using CUMoreNpcMod.Controller;
+using CUMoreNpcMod.Core;
 using UnityEngine;
 
 namespace CUMoreNpcMod.Behavior;
 
 /// <summary>
-/// NPC感知系统：玩家检测、视线判定、记忆系统。
+/// NPC感知系统：玩家检测、视线判定、记忆系统 + 实体目标泛化（NPC_REDESIGN §3.1）。
 /// 参考游戏原生 SpiderHandler 的检测模式（OverlapCircle + Linecast）。
+///
+/// 泛化内容：
+/// - 动物扫描：0.25s 节流 OverlapCircleAll（Descriptor/Body/Limb 层，与 TurretScript.Shoot:129
+///   可命中动物的层一致，排除 Ground 避免命中 tilemap 复合碰撞体），
+///   过滤 BuildingEntity.animal 且 health>=0.5f（存活阈值与 BuildingEntity.Update:83 一致）。
+/// - 敌对 NPC 扫描：NpcController.Instances 中 Hostile 个体（Friendly 护卫用）。
+/// - 阵营威胁裁决：Hostile=玩家主目标+动物近身反击；Friendly=威胁玩家/自身的动物与敌对NPC。
 /// </summary>
 public sealed class NpcSenses
 {
     private readonly Body _npcBody;
     private readonly float _detectionRange;
     private readonly float _loseSightTime;
+    private readonly NpcFaction _faction;
 
     /// <summary>是否当前能看到玩家</summary>
     public bool CanSeePlayer { get; private set; }
@@ -28,14 +38,73 @@ public sealed class NpcSenses
     /// <summary>到玩家的距离</summary>
     public float DistanceToPlayer { get; private set; } = float.MaxValue;
 
+    // ─── 实体目标泛化 ───
+
+    /// <summary>视野内存活动物（0.25s 节流刷新，均通过 LOS 校验）</summary>
+    public IReadOnlyList<BuildingEntity> VisibleAnimals => _visibleAnimals;
+
+    /// <summary>
+    /// 当前动物威胁。Hostile：近身（≤3格）动物=被攻击反击目标；
+    /// Friendly：距玩家或自身 ≤8格 的动物=正在攻击的威胁（蜘蛛对任何 Body 均敌对，
+    /// 见 SpiderHandler.cs:151 的无差别 Body/Limb 索敌）。
+    /// </summary>
+    public BuildingEntity? CurrentAnimalThreat { get; private set; }
+
+    /// <summary>当前可视敌对 NPC（仅 Friendly 阵营解析，用于护卫玩家反击 Raider）</summary>
+    public NpcController? CurrentHostileNpc { get; private set; }
+
+    /// <summary>动物威胁记忆位置（威胁丢失视线后供追击/调查）</summary>
+    public Vector2 LastKnownThreatPos { get; private set; }
+
+    /// <summary>距上次看到威胁目标的时间</summary>
+    public float TimeSinceThreatSeen { get; private set; }
+
+    /// <summary>是否记得威胁位置</summary>
+    public bool HasThreatMemory => TimeSinceThreatSeen < _loseSightTime;
+
+    // 动物扫描层：与 TurretScript.Shoot 的 RaycastAll 层一致（Ground/Body/Limb/Descriptor）
+    // 排除 Ground——动物宿主碰撞体必在其余三层之一（否则原生枪械也打不到动物）。
+    private static int _animalMask = -1;
+    private static int AnimalMask => _animalMask != -1 ? _animalMask
+        : (_animalMask = LayerMask.GetMask("Descriptor", "Body", "Limb"));
+
+    private const float AnimalScanInterval = 0.25f;   // §7 性能：不可每帧
+    private const float FriendlyThreatRadius = 8f;    // 动物距玩家/自身 ≤8格 = 威胁
+    private const float HostileRetaliateRange = 3f;   // 动物近身 ≤3格 = 被攻击，反击
+
+    private readonly List<BuildingEntity> _visibleAnimals = new();
+    private float _animalScanTimer;
+
+    // CurrentTarget 缓存（避免每帧分配包装对象）
+    private PlayerTarget? _playerTarget;
+    private AnimalTarget? _animalThreatTarget;
+    private NpcTarget? _hostileNpcTarget;
+
+    /// <summary>
+    /// 阵营裁决后的当前交战目标：
+    /// Hostile——玩家可见则玩家（主目标），否则近身动物（反击）；
+    /// Friendly——动物威胁优先，其次可视敌对 NPC。
+    /// </summary>
+    public ITarget? CurrentTarget
+    {
+        get
+        {
+            if (_faction == NpcFaction.Friendly)
+                return (ITarget?)_animalThreatTarget ?? _hostileNpcTarget;
+            if (CanSeePlayer && _playerTarget != null) return _playerTarget;
+            return _animalThreatTarget;
+        }
+    }
+
     private Body? _playerBody;
 
     private static Body? GetPlayerBody() => PlayerCamera.main != null ? PlayerCamera.main.body : null;
 
-    public NpcSenses(Body npcBody, float detectionRange, float loseSightTime = 8f)
+    public NpcSenses(Body npcBody, float detectionRange, NpcFaction faction = NpcFaction.Hostile, float loseSightTime = 8f)
     {
         _npcBody = npcBody;
         _detectionRange = detectionRange;
+        _faction = faction;
         _loseSightTime = loseSightTime;
     }
 
@@ -44,6 +113,18 @@ public sealed class NpcSenses
     /// </summary>
     public Body? Tick(float dt)
     {
+        var npcPos = (Vector2)_npcBody.transform.position;
+
+        // ── 实体扫描（0.25s 节流） ──
+        _animalScanTimer += dt;
+        TimeSinceThreatSeen += dt;
+        if (_animalScanTimer >= AnimalScanInterval)
+        {
+            _animalScanTimer = 0f;
+            ScanEntities(npcPos);
+        }
+
+        // ── 玩家检测（原逻辑不变） ──
         _playerBody = GetPlayerBody();
         TimeSinceLastSeen += dt;
 
@@ -53,7 +134,6 @@ public sealed class NpcSenses
             return null;
         }
 
-        var npcPos = (Vector2)_npcBody.transform.position;
         var playerPos = (Vector2)_playerBody.transform.position;
         DistanceToPlayer = Vector2.Distance(npcPos, playerPos);
 
@@ -72,11 +152,91 @@ public sealed class NpcSenses
             CanSeePlayer = true;
             LastKnownPlayerPos = playerPos;
             TimeSinceLastSeen = 0f;
+            _playerTarget ??= new PlayerTarget(_playerBody);
             return _playerBody;
         }
 
         CanSeePlayer = false;
         return null;
+    }
+
+    /// <summary>
+    /// 节流扫描动物与敌对 NPC，并按阵营规则裁决威胁目标。
+    /// </summary>
+    private void ScanEntities(Vector2 npcPos)
+    {
+        // ── 动物扫描 ──
+        _visibleAnimals.Clear();
+        var hits = Physics2D.OverlapCircleAll(npcPos, _detectionRange, AnimalMask);
+        foreach (var hit in hits)
+        {
+            if (!hit.TryGetComponent<BuildingEntity>(out var b)) continue;
+            if (!b.animal || b.health < 0.5f) continue; // 死亡阈值 BuildingEntity.Update:83
+            if (!NpcPathfinder.HasLineOfSight(npcPos, (Vector2)b.transform.position)) continue;
+            _visibleAnimals.Add(b);
+        }
+
+        // ── 威胁裁决 ──
+        BuildingEntity? threat = null;
+        var threatDist = float.MaxValue;
+        var player = GetPlayerBody();
+
+        if (_faction == NpcFaction.Friendly)
+        {
+            // Friendly：动物距玩家或自身 ≤8格 = 正在攻击的威胁
+            var playerPos = player != null && player.alive ? (Vector2)player.transform.position : (Vector2?)null;
+            foreach (var a in _visibleAnimals)
+            {
+                var aPos = (Vector2)a.transform.position;
+                var dSelf = Vector2.Distance(npcPos, aPos);
+                var dPlayer = playerPos.HasValue ? Vector2.Distance(playerPos.Value, aPos) : float.MaxValue;
+                if (dSelf > FriendlyThreatRadius && dPlayer > FriendlyThreatRadius) continue;
+                var d = Mathf.Min(dSelf, dPlayer);
+                if (d < threatDist) { threatDist = d; threat = a; }
+            }
+
+            // Friendly：可视敌对 NPC（护卫反击 Raider）
+            CurrentHostileNpc = null;
+            var hostileDist = float.MaxValue;
+            foreach (var ctrl in NpcController.Instances)
+            {
+                if (!ctrl.IsAlive || ctrl.Body == _npcBody) continue;
+                if (ctrl.Definition.Faction != NpcFaction.Hostile) continue;
+                var d = Vector2.Distance(npcPos, (Vector2)ctrl.Body.transform.position);
+                if (d > _detectionRange) continue;
+                if (!NpcPathfinder.HasLineOfSight(npcPos, (Vector2)ctrl.Body.transform.position)) continue;
+                if (d < hostileDist) { hostileDist = d; CurrentHostileNpc = ctrl; }
+            }
+        }
+        else if (_faction == NpcFaction.Hostile)
+        {
+            // Hostile：动物近身 = 被攻击，反击
+            foreach (var a in _visibleAnimals)
+            {
+                var d = Vector2.Distance(npcPos, (Vector2)a.transform.position);
+                if (d > HostileRetaliateRange) continue;
+                if (d < threatDist) { threatDist = d; threat = a; }
+            }
+        }
+
+        // 更新威胁记忆与缓存包装
+        if (threat != null)
+        {
+            LastKnownThreatPos = threat.transform.position;
+            TimeSinceThreatSeen = 0f;
+            if (_animalThreatTarget == null || _animalThreatTarget.Animal != threat)
+                _animalThreatTarget = new AnimalTarget(threat);
+        }
+        else
+        {
+            _animalThreatTarget = null;
+        }
+        CurrentAnimalThreat = threat;
+
+        _hostileNpcTarget = CurrentHostileNpc != null
+            ? (_hostileNpcTarget != null && _hostileNpcTarget.Controller == CurrentHostileNpc
+                ? _hostileNpcTarget : new NpcTarget(CurrentHostileNpc))
+            : null;
     }
 
     /// <summary>
@@ -86,6 +246,15 @@ public sealed class NpcSenses
     {
         LastKnownPlayerPos = pos;
         TimeSinceLastSeen = 0f;
+    }
+
+    /// <summary>
+    /// 强制设置威胁目标位置（被动物/NPC攻击时）。
+    /// </summary>
+    public void AlertThreat(Vector2 pos)
+    {
+        LastKnownThreatPos = pos;
+        TimeSinceThreatSeen = 0f;
     }
 }
 
@@ -101,7 +270,37 @@ public sealed class NpcCombatHandler
     private readonly float _attackCooldown;
     private float _cooldownTimer;
 
+    // ─── 远程射击状态（NPC_REDESIGN §3.2） ───
+    private static readonly System.Random _shootRng = new();
+    private float _shootCooldown;          // 单发间隔
+    private int _burstLeft;                // 当前点射剩余发数
+    private float _burstPauseTimer;        // 点射间停火
+    private int _reserveMags;              // 备用弹匣（总携弹 2-3 个）
+    private bool _reloading;
+    private float _reloadTimer;
+    private float _recoil;                 // 连续射击后坐递增
+    private bool _outOfAmmo;               // 弹尽 -> 永久近战
+
+    private const float ShootInterval = 0.3f;     // 单发间隔
+    private const float ReloadTime = 2.5f;        // 换弹窗口（留给玩家的反制时机）
+    private const float SelfMuzzleOffset = 1.2f;  // 枪口前移到自身碰撞体外（半宽0.9）
+
+    /// <summary>射击伤害系数（打玩家，深层精锐 0.6-0.8，见 §7 风险2）。由行为层按层深设置。</summary>
+    public float GunDamageMultiplier { get; set; } = 0.7f;
+
+    /// <summary>本次换弹窗口开始事件（供行为层播台词，读后清零）</summary>
+    public bool ReloadStarted { get; private set; }
+
+    /// <summary>是否处于换弹窗口（停止开火，行为层可读做边退边走）</summary>
+    public bool IsReloading => _reloading;
+
+    /// <summary>弹尽（永久转近战）</summary>
+    public bool OutOfAmmo => _outOfAmmo;
+
     public bool CanAttack => _cooldownTimer <= 0f;
+
+    /// <summary>攻击范围（供行为层射程判定）</summary>
+    public float AttackRange => _attackRange;
 
     public NpcCombatHandler(Body npcBody, float attackRange, float attackDamage, float attackCooldown = 1f)
     {
@@ -109,6 +308,9 @@ public sealed class NpcCombatHandler
         _attackRange = attackRange;
         _attackDamage = attackDamage;
         _attackCooldown = attackCooldown;
+        // 携弹 2-3 个备用弹匣（§3.2 弹药模型）
+        _reserveMags = 2 + _shootRng.Next(2);
+        _burstLeft = 3 + _shootRng.Next(3); // 首个点射 3-5 发
     }
 
     /// <summary>
@@ -118,7 +320,129 @@ public sealed class NpcCombatHandler
     {
         if (_cooldownTimer > 0f)
             _cooldownTimer -= dt;
+        if (_shootCooldown > 0f)
+            _shootCooldown -= dt;
+        if (_burstPauseTimer > 0f)
+            _burstPauseTimer -= dt;
+        if (_recoil > 0f)
+            _recoil = Mathf.Max(0f, _recoil - dt * 3f);
+
+        // 换弹窗口结束：装满弹匣（弹药从备用弹匣来，弹匣物品本身不实例化）
+        if (_reloading)
+        {
+            _reloadTimer -= dt;
+            if (_reloadTimer <= 0f)
+            {
+                _reloading = false;
+                var gun = GetHeldGun();
+                if (gun != null)
+                {
+                    gun.roundsInMag = gun.magCapacity;
+                    gun.hasMag = true;
+                }
+            }
+        }
     }
+
+    /// <summary>当前手持枪械（slot 0），无枪返回 null。</summary>
+    public GunScript? GetHeldGun()
+    {
+        if (!_npcBody.HoldingItem(0)) return null;
+        var item = _npcBody.GetItem(0);
+        return item != null ? item.GetComponent<GunScript>() : null;
+    }
+
+    /// <summary>是否可远程作战（有枪且未弹尽）。</summary>
+    public bool HasUsableGun() => !_outOfAmmo && GetHeldGun() != null;
+
+    /// <summary>
+    /// 尝试射击目标点（NPC_REDESIGN §3.2）。
+    /// 复用 TurretScript.Shoot（public static，TurretScript.cs:127）：
+    /// - ignoreBody=false 才能伤害玩家 Body（原生 GunScript.Fire 传 true 是因为单机只有玩家自己）；
+    /// - 枪口取胸口+方向×1.2 前移出自身碰撞体（Shoot 的 ignoreTrans 只跳过精确 transform，
+    ///   挡不住自身 limb，见 TurretScript.cs:147）；
+    /// - doTinnitus=false（与原生 GunScript.Fire:284 一致）。
+    /// 返回 true=本帧执行了射击或处于射击流程（换弹/点射停火中），false=无法射击。
+    /// </summary>
+    public bool TryShoot(Vector2 targetPos, float targetSpeed = 0f)
+    {
+        if (_outOfAmmo) return false;
+        var gun = GetHeldGun();
+        if (gun == null) return false;
+        if (_reloading) return true;          // 换弹窗口：停止开火
+        if (_burstPauseTimer > 0f) return true; // 点射间停火
+        if (_shootCooldown > 0f) return true;
+
+        // 弹药检查：打空进入换弹/弹尽
+        if (gun.roundsInMag <= 0)
+        {
+            if (_reserveMags > 0)
+            {
+                _reserveMags--;
+                _reloading = true;
+                _reloadTimer = ReloadTime;
+                ReloadStarted = true; // 行为层读后清零并播台词
+            }
+            else
+            {
+                _outOfAmmo = true; // 永久转近战
+                return false;
+            }
+            return true;
+        }
+
+        // ── 精度模型（§3.2）：散布随 距离↑/目标移速↑/自身移动↑/连射后坐↑ 增大 ──
+        var muzzle = (Vector2)_npcBody.limbs[1].transform.position; // 胸口
+        var toTarget = targetPos - muzzle;
+        var dist = toTarget.magnitude;
+        if (dist < 0.1f) return false;
+        var dirNorm = toTarget / dist;
+
+        var selfMoving = _npcBody.rb != null && _npcBody.rb.velocity.sqrMagnitude > 1f;
+        var spreadDeg = 2f + dist * 0.15f + targetSpeed * 0.8f + (selfMoving ? 2f : 0f) + _recoil * 1.5f;
+        var angle = ((float)_shootRng.NextDouble() * 2f - 1f) * spreadDeg;
+        var dir = (Vector2)(Quaternion.Euler(0f, 0f, angle) * dirNorm);
+
+        // 枪口前移出自身碰撞体（碰撞体半宽0.9）
+        var firePos = muzzle + dirNorm * SelfMuzzleOffset;
+
+        // ── 发射 ──
+        gun.roundsInMag--;
+        var item = _npcBody.GetItem(0);
+        if (item != null)
+            item.condition -= gun.conditionLossPerShot * 0.01f; // 与原生 Fire:263 一致
+
+        TurretScript.Shoot(new FireInfo
+        {
+            pos = firePos,
+            dir = dir,
+            ignoreTrans = _npcBody.transform,
+            ignoreBody = false,
+            doTinnitus = false,
+            structureDamage = gun.structureDamage,
+            animalDamage = gun.animalDamage,
+            forceHead = false, // §7 风险2：爆头由射线自然命中决定
+            playerDamageMultiplier = GunDamageMultiplier,
+        });
+
+        if (gun.fireSound != null)
+            Sound.Play(gun.fireSound, firePos, twoDimensional: false, pitchShift: false);
+
+        // ── 点射节奏：3-5 发停 0.8-1.5s；后坐递增 ──
+        _recoil += 1f;
+        _shootCooldown = ShootInterval;
+        _burstLeft--;
+        if (_burstLeft <= 0)
+        {
+            _burstLeft = 3 + _shootRng.Next(3);
+            _burstPauseTimer = 0.8f + (float)_shootRng.NextDouble() * 0.7f;
+        }
+
+        return true;
+    }
+
+    /// <summary>清零换弹开始事件（行为层播完台词后调用）。</summary>
+    public void ClearReloadStarted() => ReloadStarted = false;
 
     /// <summary>
     /// 尝试攻击目标Body。如果目标在攻击范围内且冷却完成，调用原生Attack()。
@@ -173,6 +497,61 @@ public sealed class NpcCombatHandler
         catch (System.Exception ex)
         {
             Plugin.Log.LogWarning($"[NpcCombat] DamageTargetLimbs failed: {ex.Message}");
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 尝试近战攻击动物目标（蜘蛛/水晶怪等 BuildingEntity.animal）。
+    /// 复用原生 Attack() 的动画/音效/朝向，伤害走 NpcTargeting.DamageAnimal
+    /// （扣 health + AnimalHit，与 TurretScript.Shoot 动物分支同模式）。
+    /// </summary>
+    public bool TryAttackAnimal(BuildingEntity animal)
+    {
+        if (!CanAttack || !NpcTargeting.IsAnimalAlive(animal)) return false;
+
+        var dist = Vector2.Distance(_npcBody.transform.position, animal.transform.position);
+        if (dist > _attackRange) return false;
+
+        var npcPos = (Vector2)_npcBody.transform.position;
+        var clampedY = Mathf.Clamp(animal.transform.position.y, npcPos.y - 1.5f, npcPos.y + 1.5f);
+        _npcBody.targetLookPos = new Vector3(animal.transform.position.x, clampedY, 0f);
+
+        _cooldownTimer = _attackCooldown;
+
+        var atk = new AttackInfo
+        {
+            damage = _attackDamage,
+            structuralDamage = _attackDamage * 0.6f,
+            distance = _attackRange + 1f,
+            knockBack = 200f,
+            cooldown = 0.3f,
+            attackAnim = Resources.Load<GameObject>("ClawAnim"),
+            staminaUse = 1f,
+            piercing = false,
+            swingSounds = new[] { "BSSwing1", "BSSwing2", "BSSwing3", "BSSwing4" },
+            volume = 0.3f,
+            rotateAmount = 11.5f,
+            unarmed = true,
+        };
+
+        try
+        {
+            _npcBody.Attack(atk, 0);
+        }
+        catch (System.Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcCombat] Attack anim failed: {ex.Message}");
+        }
+
+        try
+        {
+            NpcTargeting.DamageAnimal(animal, _attackDamage, (Vector2)animal.transform.position);
+        }
+        catch (System.Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcCombat] DamageAnimal failed: {ex.Message}");
         }
 
         return true;
@@ -273,8 +652,8 @@ public sealed class NpcDialogueHandler
         var talker = GetTalker();
         if (talker == null) return;
 
-        // 某些事件可以重复触发（攻击、受伤），其他事件只触发一次
-        var repeatable = eventType is "attack" or "hit" or "alert";
+        // 某些事件可以重复触发（攻击、受伤、警觉、换弹、急救/追赶相关），其他事件只触发一次
+        var repeatable = eventType is "attack" or "hit" or "alert" or "reload" or "firstaid" or "needbandage" or "catchup" or "pant" or "help" or "thanks";
         if (!repeatable && _spokenEvents.Contains(eventType)) return;
         _spokenEvents.Add(eventType);
 

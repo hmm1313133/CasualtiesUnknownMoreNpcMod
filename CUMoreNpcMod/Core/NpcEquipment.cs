@@ -130,9 +130,10 @@ public static class NpcEquipment
         }
 
         // 耐久度随层浮动：浅层 0.3-0.7，深层 0.6-1.0
+        // Item.condition 语义为 0..1（Item.cs:21/HandleDecay Clamp01），不可按百分数赋值
         var condition = depth <= 2
-            ? 100f * (0.3f + (float)_rng.NextDouble() * 0.4f)
-            : 100f * (0.6f + (float)_rng.NextDouble() * 0.4f);
+            ? 0.3f + (float)_rng.NextDouble() * 0.4f
+            : 0.6f + (float)_rng.NextDouble() * 0.4f;
 
         if (weaponPool != null && (float)_rng.NextDouble() < weaponChance)
             TryEquip(body, weaponPool[_rng.Next(weaponPool.Length)], Slot.Weapon, condition);
@@ -204,8 +205,9 @@ public static class NpcEquipment
 
     /// <summary>
     /// 尝试装备一个物品到指定槽位。先 Resources.Load 试存在再实例化，失败静默跳过。
+    /// condition 为 0..1 耐久（Item.condition 语义）。
     /// </summary>
-    private static void TryEquip(Body body, string itemId, Slot slot, float condition = 100f)
+    private static void TryEquip(Body body, string itemId, Slot slot, float condition = 1f)
     {
         try
         {

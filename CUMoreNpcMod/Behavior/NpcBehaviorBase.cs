@@ -96,7 +96,7 @@ public abstract class NpcBehaviorBase
     {
         Definition = def;
         NpcBody = npcBody;
-        Senses = new NpcSenses(npcBody, def.DetectionRange);
+        Senses = new NpcSenses(npcBody, def.DetectionRange, def.Faction);
         Combat = new NpcCombatHandler(npcBody, def.AttackRange, def.AttackDamage);
         Dialogue = new NpcDialogueHandler(npcBody, def.Key);
         PathFollower = new NpcPathFollower(npcBody);
@@ -151,6 +151,31 @@ public abstract class NpcBehaviorBase
         // Defensive行为在被攻击时激怒
         if (this is DefensiveBehavior defensive)
             defensive.Provocate();
+    }
+
+    /// <summary>
+    /// 接收同类警报广播（NpcTargeting.BroadcastAlert）：同步警觉到目标位置。
+    /// </summary>
+    public void ReceiveAlert(Vector2 pos)
+    {
+        Senses.AlertTo(pos);
+        _wasAggro = true;
+    }
+
+    /// <summary>供 NpcCatchUp 传送后朝向玩家（FaceTarget 是 protected）。</summary>
+    internal void FaceTowards(Vector2 target) => FaceTarget(target);
+
+    /// <summary>
+    /// 传送/状态外部重置后清理寻路状态：清失败计数与不可达驻守，立即触发 repath。
+    /// 供 NpcCatchUp 离屏传送后调用（NPC_REDESIGN §5.6 传送后处理）。
+    /// </summary>
+    internal void ResetPathState()
+    {
+        _pathFailCount = 0;
+        _execFailCount = 0;
+        _targetUnreachable = false;
+        _repathTimer = RepathInterval; // 下帧立即寻路
+        PathFollower.Clear();
     }
 
     /// <summary>

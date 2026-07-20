@@ -1,7 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using BepInEx;
 using BepInEx.Configuration;
+using UnityEngine;
+using Random = System.Random;
 using BepInEx.Logging;
 using CUMoreNpcMod.Util;
 
@@ -9,46 +13,54 @@ namespace CUMoreNpcMod.Core;
 
 /// <summary>
 /// 内置 NPC 目录（默认 NPC 定义）。
+/// NPC_REDESIGN §2.1：仅 raider（敌对）+ companion（友好）参与生成，
+/// 旧 4 类代码保留但默认 enabled:false（可经 BepInEx 配置逐类重新启用）。
 /// </summary>
 public static class NpcCatalog
 {
     public static readonly IReadOnlyList<NpcDefinition> DefaultNpcs = new[]
     {
         new NpcDefinition(
+            "raider", I18n.Tr("npc.raider.name"),
+            NpcBehaviorType.Hunter, NpcFaction.Hostile,
+            spawnWeight: 10, minCount: 1, maxCount: 3,
+            moveSpeed: 4.5f, detectionRange: 35f, attackRange: 3f, attackDamage: 18f, maxHealth: 90,
+            enabled: true),
+
+        new NpcDefinition(
+            "companion", I18n.Tr("npc.companion.name"),
+            NpcBehaviorType.Follower, NpcFaction.Friendly,
+            spawnWeight: 4, minCount: 0, maxCount: 1,
+            moveSpeed: 3.5f, detectionRange: 30f, attackRange: 3f, attackDamage: 12f, maxHealth: 100,
+            enabled: true),
+
+        new NpcDefinition(
             "patrol_scout", I18n.Tr("npc.patrol_scout.name"),
             NpcBehaviorType.Patrol, NpcFaction.Hostile,
             spawnWeight: 10, minCount: 1, maxCount: 3,
-            moveSpeed: 4f, detectionRange: 30f, attackRange: 3f, attackDamage: 18f, maxHealth: 80),
+            moveSpeed: 4f, detectionRange: 30f, attackRange: 3f, attackDamage: 18f, maxHealth: 80,
+            enabled: false),
 
         new NpcDefinition(
             "guard_sentinel", I18n.Tr("npc.guard_sentinel.name"),
             NpcBehaviorType.Guard, NpcFaction.Hostile,
             spawnWeight: 8, minCount: 1, maxCount: 2,
-            moveSpeed: 2.5f, detectionRange: 25f, attackRange: 3f, attackDamage: 22f, maxHealth: 120),
+            moveSpeed: 2.5f, detectionRange: 25f, attackRange: 3f, attackDamage: 22f, maxHealth: 120,
+            enabled: false),
 
         new NpcDefinition(
             "wanderer_drifter", I18n.Tr("npc.wanderer_drifter.name"),
             NpcBehaviorType.Wander, NpcFaction.Neutral,
             spawnWeight: 12, minCount: 1, maxCount: 4,
-            moveSpeed: 3f, detectionRange: 15f, attackRange: 2.5f, attackDamage: 10f, maxHealth: 60),
-
-        new NpcDefinition(
-            "hunter_stalker", I18n.Tr("npc.hunter_stalker.name"),
-            NpcBehaviorType.Hunter, NpcFaction.Hostile,
-            spawnWeight: 6, minCount: 1, maxCount: 2,
-            moveSpeed: 5f, detectionRange: 40f, attackRange: 3f, attackDamage: 20f, maxHealth: 90),
+            moveSpeed: 3f, detectionRange: 15f, attackRange: 2.5f, attackDamage: 10f, maxHealth: 60,
+            enabled: false),
 
         new NpcDefinition(
             "defensive_warden", I18n.Tr("npc.defensive_warden.name"),
             NpcBehaviorType.Defensive, NpcFaction.Neutral,
             spawnWeight: 7, minCount: 1, maxCount: 2,
-            moveSpeed: 2f, detectionRange: 18f, attackRange: 3f, attackDamage: 25f, maxHealth: 150),
-
-        new NpcDefinition(
-            "friendly_companion", I18n.Tr("npc.friendly_companion.name"),
-            NpcBehaviorType.Follower, NpcFaction.Friendly,
-            spawnWeight: 4, minCount: 0, maxCount: 1,
-            moveSpeed: 3.5f, detectionRange: 30f, attackRange: 3f, attackDamage: 12f, maxHealth: 100),
+            moveSpeed: 2f, detectionRange: 18f, attackRange: 3f, attackDamage: 25f, maxHealth: 150,
+            enabled: false),
     };
 }
 
@@ -107,7 +119,44 @@ public sealed class NpcModConfig
         LogGeneratedPlans = config.Bind(
             "Debug", "LogGeneratedPlans", true,
             "启动时是否在日志中输出生成计划。");
+
+        // ── NPC_REDESIGN §2.1：每类开关。raider/companion 默认启用，旧 4 类默认关闭 ──
+        EnableRaider = config.Bind(
+            "NpcTypes", "EnableRaider", true,
+            "是否生成掠袭者（敌对）。");
+
+        EnableCompanion = config.Bind(
+            "NpcTypes", "EnableCompanion", true,
+            "是否生成伙伴（友好）。");
+
+        EnablePatrolScout = config.Bind(
+            "NpcTypes", "EnablePatrolScout", false,
+            "是否生成巡逻侦察兵（旧类型，默认关闭）。");
+
+        EnableGuardSentinel = config.Bind(
+            "NpcTypes", "EnableGuardSentinel", false,
+            "是否生成守卫哨兵（旧类型，默认关闭）。");
+
+        EnableWandererDrifter = config.Bind(
+            "NpcTypes", "EnableWandererDrifter", false,
+            "是否生成游荡流浪者（旧类型，默认关闭）。");
+
+        EnableDefensiveWarden = config.Bind(
+            "NpcTypes", "EnableDefensiveWarden", false,
+            "是否生成防御看守者（旧类型，默认关闭）。");
     }
+
+    /// <summary>按 key 查询某类 NPC 是否启用（BepInEx 配置覆盖目录默认）。</summary>
+    public bool IsNpcEnabled(string key) => key switch
+    {
+        "raider" => EnableRaider.Value,
+        "companion" => EnableCompanion.Value,
+        "patrol_scout" => EnablePatrolScout.Value,
+        "guard_sentinel" => EnableGuardSentinel.Value,
+        "wanderer_drifter" => EnableWandererDrifter.Value,
+        "defensive_warden" => EnableDefensiveWarden.Value,
+        _ => true,
+    };
 
     public ConfigEntry<bool> EnableMod { get; }
     public ConfigEntry<NpcFeatureMode> FeatureMode { get; }
@@ -121,6 +170,12 @@ public sealed class NpcModConfig
     public ConfigEntry<int> MaxConcurrentNpcs { get; }
     public ConfigEntry<int> Seed { get; }
     public ConfigEntry<bool> LogGeneratedPlans { get; }
+    public ConfigEntry<bool> EnableRaider { get; }
+    public ConfigEntry<bool> EnableCompanion { get; }
+    public ConfigEntry<bool> EnablePatrolScout { get; }
+    public ConfigEntry<bool> EnableGuardSentinel { get; }
+    public ConfigEntry<bool> EnableWandererDrifter { get; }
+    public ConfigEntry<bool> EnableDefensiveWarden { get; }
 }
 
 /// <summary>
@@ -140,7 +195,11 @@ public sealed class NpcFramework
         _log = log;
         _config = new NpcModConfig(config);
         _krokMpDetected = DetectKrokMp();
-        _catalog = NpcCatalog.DefaultNpcs;
+        // NPC_REDESIGN §2.1：按每类配置开关覆盖目录默认 Enabled
+        _catalog = NpcCatalog.DefaultNpcs
+            .Select(d => d.WithEnabled(_config.IsNpcEnabled(d.Key)))
+            .ToList();
+        _catalog = ApplyJsonOverrides(_catalog);
         _effectiveMode = ResolveEffectiveMode();
         _random = CreateRandom();
     }
@@ -291,6 +350,70 @@ public sealed class NpcFramework
         return items[items.Count - 1];
     }
 
+    // ─── P4：目录外置 JSON 覆盖 ───
+
+    [Serializable]
+    private class NpcOverrideEntry
+    {
+        public string key = "";
+        public int enabled = -1;          // -1=不覆盖, 0/1
+        public float spawnWeight = -1f;   // 负数=不覆盖
+        public int minCount = -1;
+        public int maxCount = -1;
+        public float moveSpeed = -1f;
+        public float detectionRange = -1f;
+        public float attackDamage = -1f;
+        public float maxHealth = -1f;
+    }
+
+    [Serializable]
+    private class NpcCatalogOverride
+    {
+        public NpcOverrideEntry[] npcs = Array.Empty<NpcOverrideEntry>();
+    }
+
+    /// <summary>
+    /// P4：目录外置 JSON——读取 BepInEx 配置目录下 CUMoreNpcMod.npcs.json，
+    /// 按 key 覆盖数值参数与启用状态（负数/-1 字段不覆盖）。文件缺失或解析失败静默回退默认目录。
+    /// </summary>
+    private IReadOnlyList<NpcDefinition> ApplyJsonOverrides(IReadOnlyList<NpcDefinition> catalog)
+    {
+        try
+        {
+            var path = Path.Combine(Paths.ConfigPath, "CUMoreNpcMod.npcs.json");
+            if (!File.Exists(path)) return catalog;
+
+            var wrapper = JsonUtility.FromJson<NpcCatalogOverride>(File.ReadAllText(path));
+            if (wrapper?.npcs == null) return catalog;
+
+            var applied = 0;
+            var result = catalog.Select(d =>
+            {
+                var o = wrapper.npcs.FirstOrDefault(x => x.key == d.Key);
+                if (o == null) return d;
+                applied++;
+                return d.WithOverrides(
+                    o.enabled >= 0 ? o.enabled == 1 : null,
+                    o.spawnWeight >= 0f ? (int)o.spawnWeight : null,
+                    o.minCount >= 0 ? o.minCount : null,
+                    o.maxCount >= 0 ? o.maxCount : null,
+                    o.moveSpeed >= 0f ? o.moveSpeed : null,
+                    o.detectionRange >= 0f ? o.detectionRange : null,
+                    o.attackDamage >= 0f ? o.attackDamage : null,
+                    o.maxHealth >= 0f ? (int)o.maxHealth : null);
+            }).ToList();
+
+            if (applied > 0)
+                _log?.LogInfo($"[NPC] 应用 JSON 目录覆盖 {applied} 条（{path}）");
+            return result;
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[NPC] JSON 目录覆盖解析失败，回退默认目录: {ex.Message}");
+            return catalog;
+        }
+    }
+
     private bool DetectKrokMp()
     {
         var assemblies = AppDomain.CurrentDomain.GetAssemblies();
@@ -340,6 +463,12 @@ public static class NpcFrameworkApi
     public static IReadOnlyList<NpcSpawnRequest> BuildEventSpawns()
     {
         return _instance?.BuildEventSpawns() ?? Array.Empty<NpcSpawnRequest>();
+    }
+
+    /// <summary>P4：注册自定义行为类（覆盖内置构造器）。供其他 Mod 扩展行为类型。</summary>
+    public static void RegisterBehavior(NpcBehaviorType type, Func<NpcDefinition, Body, Behavior.NpcBehaviorBase> ctor)
+    {
+        Behavior.NpcBehaviorFactory.Register(type, ctor);
     }
 
     internal static NpcModConfig? GetConfigInternal()

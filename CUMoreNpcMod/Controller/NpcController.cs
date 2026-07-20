@@ -161,7 +161,7 @@ public sealed class NpcController : MonoBehaviour
         NpcEquipment.EquipRandom(Body, def);
 
         // 创建行为系统
-        Behavior = NpcBehaviorFactory.Create(def, body, null);
+        Behavior = NpcBehaviorFactory.Create(def, body);
         var spawn = (Vector2)body.transform.position;
         if (def.Behavior == NpcBehaviorType.Patrol)
             Behavior.SetPathPoints(GeneratePatrolPath(spawn, 5));
@@ -276,6 +276,109 @@ public sealed class NpcController : MonoBehaviour
         var p = GetPlayerBody();
         if (p != null && Vector2.Distance(Body.transform.position, p.transform.position) < 32f)
             p.skills.AddExp(1, Definition.MaxHealth / 100f);
+
+        DropAllLoot();
+    }
+
+    // ─── 死亡掉落（NPC_REDESIGN §3.3） ───
+
+    /// <summary>
+    /// 掉落全部物品：手持物品（武器弹药/耐久随物品保留）+ 穿戴装备 + 按类型杂物表。
+    /// 用原生 DropItem/DropWearable 解除父级落地（Body.cs:1727/1814），
+    /// 尸体 30s 清理不影响掉落物（独立 GameObject，父级已解除）。
+    /// 死亡时由 OnNpcDeath 调用；投降 Raider 被搜身时由 NpcCommandMenu 调用（P3）。
+    /// </summary>
+    public void DropAllLoot()
+    {
+        try
+        {
+            // 手持物品（slot0 武器 / slot1-2 工具；GunScript.roundsInMag 与 Item.condition 随物品保留）
+            for (var i = 0; i < Body.slots.Length; i++)
+            {
+                if (!Body.HoldingItem(i)) continue;
+                var item = Body.GetItem(i);
+                Body.DropItem(i);
+                if (item != null) item.gameObject.AddComponent<FreshItemDrop>();
+            }
+
+            // 穿戴装备（含攀爬爪；先拷贝列表，DropWearable 会改父级）
+            foreach (var w in Body.GetAllWearables().ToArray())
+            {
+                Body.DropWearable(w);
+                w.gameObject.AddComponent<FreshItemDrop>();
+            }
+
+            DropBonusLoot();
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcController] DropAllLoot failed for {Definition.Key}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 按类型杂物掉落表（§4.2/§5.5）：分类经 ItemLootPool.AllItemsFromPool 安全抽取
+    /// （pool 未初始化/分类缺失返回 null，静默跳过；物品分类名已核对 Item.cs：
+    /// medical/drug/food/trash/utility 均存在），Utils.Create 实例化 + FreshItemDrop
+    /// （与 TraderScript.DropInventory 同模式，TraderScript.cs:771-786）。
+    /// </summary>
+    private void DropBonusLoot()
+    {
+        var depth = 0;
+        try { depth = WorldGeneration.world != null ? WorldGeneration.world.biomeDepth : 0; } catch { }
+
+        var pos = (Vector2)Body.transform.position;
+        var rng = new System.Random();
+
+        if (Definition.Faction == NpcFaction.Hostile)
+        {
+            // Raider：bandage 30%、废金属(trash) 40%；深层追加 medical/drug
+            if (rng.NextDouble() < 0.3) SpawnLootItem("bandage", pos, rng);
+            if (rng.NextDouble() < 0.4) SpawnLootFromCategory("trash", pos, rng);
+            if (depth >= 2 && rng.NextDouble() < (depth >= 4 ? 0.5 : 0.3))
+                SpawnLootFromCategory("medical", pos, rng);
+            if (depth >= 3 && rng.NextDouble() < 0.25)
+                SpawnLootFromCategory("drug", pos, rng);
+        }
+        else if (Definition.Faction == NpcFaction.Friendly)
+        {
+            // Companion：食物杂物 30%（玩家给予的物品已随手持/穿戴掉落）
+            if (rng.NextDouble() < 0.3) SpawnLootFromCategory("food", pos, rng);
+        }
+    }
+
+    private static void SpawnLootFromCategory(string category, Vector2 pos, System.Random rng)
+    {
+        try
+        {
+            if (ItemLootPool.pool == null) return;
+            var items = ItemLootPool.AllItemsFromPool(category);
+            if (items == null || items.Count == 0) return;
+            var (id, _) = items[rng.Next(items.Count)];
+            SpawnLootItem(id, pos, rng);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcController] SpawnLootFromCategory(\"{category}\") failed: {ex.Message}");
+        }
+    }
+
+    private static void SpawnLootItem(string id, Vector2 pos, System.Random rng)
+    {
+        try
+        {
+            // Resources.Load 试存在（Utils.Create 内部 Load 失败会抛异常）
+            if (Resources.Load(id) == null) return;
+            var go = Utils.Create(id, pos, (float)rng.NextDouble() * 360f);
+            var item = go.GetComponent<Item>();
+            if (item == null) return;
+            item.SetCondition(0.3f + (float)rng.NextDouble() * 0.6f);
+            go.AddComponent<FreshItemDrop>();
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcController] SpawnLootItem(\"{id}\") failed: {ex.Message}");
+        }
     }
 
     public void DestroyNpc()

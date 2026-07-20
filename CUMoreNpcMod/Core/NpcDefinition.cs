@@ -108,6 +108,32 @@ public sealed class NpcDefinition
     public int MaxHealth { get; }
     public bool Enabled { get; }
 
+    /// <summary>返回仅 Enabled 不同的副本（配置开关覆盖目录默认值用）。</summary>
+    public NpcDefinition WithEnabled(bool enabled)
+    {
+        return new NpcDefinition(
+            Key, DisplayName, Behavior, Faction,
+            SpawnWeight, MinCount, MaxCount,
+            MoveSpeed, DetectionRange, AttackRange, AttackDamage, MaxHealth,
+            enabled);
+    }
+
+    /// <summary>返回应用数值覆盖的副本（P4：目录外置 JSON 调参用，null=不覆盖）。</summary>
+    public NpcDefinition WithOverrides(
+        bool? enabled = null, int? spawnWeight = null,
+        int? minCount = null, int? maxCount = null,
+        float? moveSpeed = null, float? detectionRange = null,
+        float? attackDamage = null, int? maxHealth = null)
+    {
+        return new NpcDefinition(
+            Key, DisplayName, Behavior, Faction,
+            spawnWeight ?? SpawnWeight,
+            minCount ?? MinCount, maxCount ?? MaxCount,
+            moveSpeed ?? MoveSpeed, detectionRange ?? DetectionRange,
+            AttackRange, attackDamage ?? AttackDamage, maxHealth ?? MaxHealth,
+            enabled ?? Enabled);
+    }
+
     public override string ToString()
     {
         return $"{DisplayName} ({Key}) x{MinCount}-{MaxCount}, Behavior={Behavior}, Faction={Faction}, W={SpawnWeight}";

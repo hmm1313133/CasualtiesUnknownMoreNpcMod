@@ -1,22 +1,52 @@
 ﻿# Casualties: Unknown - More NPCs Mod
 
-为《Casualties: Unknown Demo》添加更多NPC的BepInEx模组。NPC使用游戏原生角色系统（克隆 Experiment 对象），具备完整的肢体物理、动画、血液循环和战斗系统。
+为《Casualties: Unknown Demo》添加更多 NPC 的 BepInEx 模组。NPC 使用游戏原生角色系统（克隆 Experiment 对象），具备完整的肢体物理、动画、血液循环、战斗与智能寻路。
 
-**版本：v0.3.0** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
+**版本：v0.4.0** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
 
 ## 功能特性
 
-- **6种NPC类型**：巡逻侦察兵、守卫哨兵、游荡流浪者、猎杀追踪者、防御看守者、友好同伴
-- **6种行为模式**：巡逻、守卫、游荡、追击、防御、跟随
-- **3种阵营**：敌对（攻击玩家）、中立（被动/反击）、友好（跟随玩家）
-- **原生系统兼容**：NPC使用游戏原生 `Body` 组件，拥有完整的肢体系统、物理碰撞和动画
-- **血液循环与伤害**：复用原生 `HandleBody` 失血/疼痛/休克/意识系统，NPC可被击杀、断肢
-- **A\*路点图寻路**：物理感知导航图，支持跳跃/下落/蹬墙攀爬/蹲下通过，LRU路径缓存
-- **装备系统**：按NPC类型从装备池随机分配装备（攀爬爪、手电筒、绷带等），支持 `RegisterEquipPool`/`AddToEquipPool` 扩展
-- **KrokMP联机兼容**：检测到KrokMP时自动通过反射调用 `NetBody.CreateNewNPC` 实现联机同步
+### NPC 角色
+
+- **6 种 NPC 类型**：默认启用 2 种（突击者、同伴），另有 4 种传统类型可通过配置启用
+- **3 种阵营**：敌对（攻击玩家）、中立（被动/反击）、友好（跟随并保护玩家）
+- **原生系统兼容**：NPC 使用游戏原生 `Body` 组件，拥有完整的肢体系统、物理碰撞、Ragdoll 和动画
+- **血液循环与伤害**：复用原生失血/疼痛/休克/意识系统，NPC 可被击杀、断肢
+- **社区皮肤包**：支持通过皮肤包替换 NPC 外观（34 个 experiment 系列 sprite 惰性替换，保留原版 pivot/ppu）
+
+### 突击者 (Raider)
+
+- **持枪战斗**：使用原生 `TurretScript.Shoot` 弹道，3-5 发点射 + 0.8-1.5s 停歇，散布随距离/目标速度/移动/后坐力增大
+- **换弹系统**：弹匣打空自动换弹（2.5s），备用弹匣耗尽永久转近战，换弹时边退边走并播台词
+- **接敌警报**：发现目标后向 25 格内同阵营 NPC 广播警觉位置
+- **战术撤退**：血量低于 25% 时按地下深度概率逃跑（深层 35% / 浅层 70%），弹尽劣势也会撤离
+- **投降机制**：血量低于 20% 时有概率投降（丢武器进入待机），玩家走近 6 格可按 E 搜身
+- **动物反击**：感知到敌对动物进入射程时自动开火
+
+### 同伴 (Companion)
+
+- **命令菜单**：悬停 NPC 按 E 打开命令菜单（跟随/待命/集合/急救/给予物品/喂食）
+- **战场急救**：检测到玩家失血/疼痛/昏迷时自动接近施放（2.5s 引导），消耗绷带止血镇痛
+- **追赶传送**：距离 20-45 格冲刺追赶（×1.6 速度），超过 45 格且离屏时安全传送至玩家附近
+- **自卫战斗**：感知到威胁时近战交战（12 格限），血量低于 30% 撤至玩家身后
+- **好感度系统**：急救成功/喂食积累好感度（基础框架，后续解锁扩展）
+
+### 寻路系统 (v2 架构)
+
+- **NpcMotor**：反应式运动层，统一处理障碍跳/跨隙跳/蹬墙攀爬/翻越前压/抓绳/坠落保护/自动蹲下
+- **NpcPathfinder**：A\* 路点图寻路引擎，TerrainBitmap 固体缓存 + 空间网格建边 + LRU 路径缓存 + 失败负缓存
+- **RegionGraph**：32×32 区域 flood fill 空气连通性分析，portal 提取与配对，全局可达性判定
+- **FollowPath**：直扑优先（LOS 可达直接追踪），双向驻留防横跳，目标不可达协议（锚定守望 + 定期复查）
+- **路径动作**：Walk / Jump / Drop / WallClimb / Crouch / Climb / Bounce
+
+### 其他
+
+- **KrokMP 联机兼容**：检测到 KrokMP 时通过反射调用 `NetBody.CreateNewNPC` 实现联机同步
+- **控制台命令**：`npcspawn` / `npcremove` / `npclist`（注册于原生控制台，带自动补全）
 - **多语言支持**：中英文双语，支持自定义语言文件
+- **目录外置 JSON**：NPC 属性可经 `CUMoreNpcMod.npcs.json` 运行时调参（负数/-1 不覆盖）
 - **自动更新**：游戏内检查 GitHub Releases，支持一键下载安装
-- **调试热键**：F7生成NPC，F8清理NPC，F9查看状态
+- **调试热键**：F7 生成 NPC，F8 清理 NPC，F9 查看状态
 
 ## 技术架构
 
@@ -25,74 +55,93 @@ CUMoreNpcMod/
 ├── Plugin.cs                     # BepInEx 插件入口、场景加载管理、更新检查
 ├── Core/                         # 核心框架
 │   ├── NpcDefinition.cs          # 数据模型（枚举 + 定义类 + 生成请求/计划）
-│   ├── NpcFramework.cs           # 配置管理、NPC目录、权重随机生成计划、KrokMP检测
-│   ├── NpcEntityFactory.cs       # 干净预制体工厂（克隆Experiment + 状态剥离）
-│   └── NpcEquipment.cs           # 装备系统（按类型随机分配装备池，支持扩展）
+│   ├── NpcFramework.cs           # 配置管理、NPC 目录、权重随机生成、JSON 调参覆盖
+│   ├── NpcEntityFactory.cs       # 干净预制体工厂（克隆 Experiment + 状态剥离）
+│   ├── NpcEquipment.cs           # 装备系统（按类型随机分配装备池，支持扩展）
+│   ├── NpcAppearance.cs          # 皮肤外观（sprite 白名单 + 惰性替换）
+│   ├── NpcSkinCatalog.cs         # 皮肤纹理目录（社区皮肤包加载）
+│   ├── NpcSkills.cs              # 技能随机化
+│   ├── NpcKrokMpCompat.cs        # KrokMP 联机兼容
+│   └── NpcNetNaming.cs           # 联机命名
 ├── Controller/                   # 控制器
-│   ├── NpcController.cs          # NPC控制器（生命周期、简化生命模型、行为驱动、KrokMP兼容）
-│   └── NpcSpawnManager.cs        # 生成管理器（世界生成时注入、运行时补充、场景生命周期）
+│   ├── NpcController.cs          # NPC 控制器（生命周期、简化生命模型、行为驱动）
+│   ├── NpcSpawnManager.cs        # 生成管理器（世界生成注入、运行时补充、场景生命周期）
+│   └── NpcCommandMenu.cs         # 命令菜单（E 键交互、OnGUI 自绘）
 ├── Behavior/                     # 行为系统
-│   ├── NpcBehaviorBase.cs        # FSM基类（寻路+感知+战斗+对话）
-│   ├── NpcBehaviorFactory.cs     # 行为工厂（按NpcDefinition.Behavior创建对应实例）
-│   ├── NpcPathfinder.cs          # A*路点图寻路引擎（TerrainBitmap + 空间网格建边 + LRU缓存）
-│   ├── NpcPathFollower.cs        # 路径跟随器（沿PathStep移动 + 动作执行 + 卡住检测）
-│   ├── NpcSenses.cs              # 感知系统（OverlapCircle + Linecast + 记忆系统）
+│   ├── NpcBehaviorBase.cs        # FSM 基类（模板化 TickState + 寻路 + 感知 + 战斗 + 对话）
+│   ├── NpcBehaviorFactory.cs     # 行为工厂（注册表模式，支持外部 Mod 注册自定义行为）
+│   ├── NpcTarget.cs              # 统一目标抽象（ITarget: 玩家/NPC/动物 + 阵营警报广播）
+│   ├── NpcMotor.cs               # 反应式运动层（障碍跳/蹬墙/抓绳/坠落保护/自动蹲下）
+│   ├── NpcPathfinder.cs          # A* 寻路引擎 + RegionGraph 区域连通性分析
+│   ├── NpcSenses.cs              # 感知系统（玩家/动物扫描 + LOS + 记忆 + 战斗处理器）
+│   ├── NpcCatchUp.cs             # 同伴追赶/离屏传送
+│   ├── RaiderBehavior.cs         # 突击者（持枪战斗/换弹/投降/撤退/动物反击）
+│   ├── CompanionBehavior.cs      # 同伴（命令/急救/喂食/追赶/自卫）
 │   ├── PatrolBehavior.cs         # 巡逻行为
 │   ├── GuardBehavior.cs          # 守卫行为
 │   ├── WanderBehavior.cs         # 游荡行为
-│   ├── HunterBehavior.cs         # 猎杀行为
-│   ├── DefensiveBehavior.cs      # 防御行为
-│   └── FollowerBehavior.cs       # 跟随行为
-├── Patches/                      # Harmony补丁
+│   └── DefensiveBehavior.cs      # 防御行为
+├── Patches/                      # Harmony 补丁
 │   ├── NpcNativeSuppressor.cs    # 原生逻辑抑制（跳过玩家专属系统，放行血液循环）
-│   └── NpcEntityPatches.cs       # 玩家攻击命中NPC、鼠标悬停显示NPC名称
+│   ├── NpcEntityPatches.cs       # 玩家攻击命中 NPC、鼠标悬停显示名称
+│   ├── NpcSpriteSkinPatch.cs     # Sprite setter 拦截（皮肤替换）
+│   ├── ConsoleCommandsPatch.cs   # 原生控制台命令注册
+│   ├── PantSoundBarkPatch.cs     # 同伴命令集合语音过滤
+│   ├── TerrainPatch.cs           # 地形变更寻路缓存失效
+│   └── NpcKrokMpClientPatches.cs # KrokMP 客户端补丁
 ├── Debug/                        # 调试工具
-│   └── NpcDebugHotkeys.cs        # F7/F8/F9 热键
+│   ├── NpcDebugHotkeys.cs        # F7/F8/F9 热键
+│   └── NpcConsoleCommands.cs     # npcspawn/npcremove/npclist 控制台命令
 ├── Util/                         # 工具类
 │   ├── I18n.cs                   # 多语言本地化
-│   └── UpdateNotifier.cs         # GitHub自动更新（检查/下载/安装）
+│   └── UpdateNotifier.cs         # GitHub 自动更新
 └── Lang/                         # 语言文件
     ├── EN.json
     └── zh_CN.json
 ```
 
-### NPC创建机制
+### NPC 创建机制
 
-1. **干净预制体**：`NpcEntityFactory` 从场景中的 `Experiment` 对象克隆一次，一次性剥离玩家状态（清空物品/装备、重置生命体征、治愈所有肢体），后续所有NPC从此干净模板克隆
-2. **原生抑制**：`NpcNativeSuppressor` 通过 Harmony Prefix 对 NPC Body 跳过原生玩家专属逻辑（温度、辐射、音效、视觉特效等），避免干扰NPC行为；通过反射设置关键移动参数（`currentTemperatureMovementMult`/`currentWeightMovementMult`，否则 `legSpeedMult=0` 导致无法移动）
-3. **血液循环**：放行原生 `HandleBody`/`HandleCirculation`，NPC享受原生的失血/疼痛/休克/意识/Ragdoll系统。Postfix 补充外出血失血和凝血逻辑
-4. **装备分配**：`NpcEquipment` 按行为类型从装备池按权重随机分配装备，攀爬爪保证至少装备（移动系统依赖）。通过原生 `WearWearable`/`PickUpItem` 装备
-5. **AI驱动**：通过设置 `Body.moveDir` 和 `Body.targetLookPos` 控制移动和朝向，由游戏原生 `Body.Update()` 自动处理物理和动画
-6. **KrokMP兼容**：检测到KrokMP时通过反射调用 `NetBody.CreateNewNPC(pos, name)` 创建NPC，实现联机同步
+1. **干净预制体**：`NpcEntityFactory` 从场景 `Experiment` 对象克隆一次，一次性剥离玩家状态（清空物品/装备、重置生命体征、治愈肢体），后续所有 NPC 从此模板克隆
+2. **原生抑制**：`NpcNativeSuppressor` 通过 Harmony Prefix 跳过玩家专属逻辑（温度/辐射/音效/视觉特效等），通过反射设置关键移动参数（否则 `legSpeedMult=0` 无法移动）
+3. **血液循环**：放行原生 `HandleBody`/`HandleCirculation`，NPC 享受原生的失血/疼痛/休克/意识/Ragdoll 系统
+4. **装备分配**：`NpcEquipment` 按行为类型从装备池按权重随机分配（攀爬爪保证至少装备），通过原生 `WearWearable`/`PickUpItem` 装备
+5. **皮肤替换**：`NpcAppearance` 为白名单渲染器挂载 `NpcSkinReplacer`，惰性复制被替换原版 sprite 的 ppu + 归一化 pivot，不依赖 Resources 模板
+6. **AI 驱动**：通过 `NpcMotor.SetDestination` + `Body.moveDir` + `Body.targetLookPos` 控制移动和朝向，由游戏原生 `Body.Update()` 处理物理和动画
 
-### 寻路系统
+### 寻路 v2 架构
 
-- **NpcPathfinder**：A\*路点图寻路引擎。TerrainBitmap 一次扫描建 `bool[]`，后续 O(1) 查询；自适应扫描半径 `min(30, dist+8)`；空间网格按 x 分桶建边 O(n×k)；LRU 路径缓存（`LinkedList` 实现）。支持跳跃（3种力度多弧线抛物线 + 着陆区验证）、下落、蹬墙攀爬
-- **NpcPathFollower**：沿 `PathStep` 移动，按动作（Walk/Jump/Drop/WallClimb）执行。物理节流（探路射线每3帧1次、墙壁检查缓存0.2s）。含卡住检测 + 有限位置修正（上移0.5-1格，每waypoint最多2次）
-- **NpcSenses**：`OverlapCircle` + `Linecast` 检测玩家，记忆系统（`LastKnownPlayerPos`）
+| 层级 | 组件 | 职责 |
+|------|------|------|
+| L0 | `NpcMotor` | 反应式运动：障碍跳/跨隙跳/蹬墙/抓绳/坠落保护/自动蹲下/无进展抑制 |
+| L1 | `NpcPathfinder` | A\* 路点图：TerrainBitmap + 空间网格建边 + LRU 缓存 + 失败负缓存 + LEDGE_JUMP 边 |
+| L2 | `RegionGraph` | 32×32 区域 flood fill 空气连通性 + portal 配对 + BFS 可达性判定 |
+| L3 | `FollowPath` | 直扑优先 + 双向驻留 + 不可达协议（锚定守望 + 定期复查） |
 
 ### 伤害与死亡
 
 NPC 复用原生血液循环系统，完整的伤害链：
 
 ```
-玩家攻击 -> Limb.ImpactDamage -> internalBleeding + bleedAmount + (头部)brainHealth直伤
+玩家攻击 -> Limb.ImpactDamage -> internalBleeding + bleedAmount + (头部)brainHealth 直伤
   -> HandleBody: bloodVolume -= internalBleeding * dt
   -> HandleCirculation: bloodOxygen 随 bloodVolume 下降
   -> HandleCirculation: brainHealth 随 bloodOxygen 下降
-  -> brainHealth <= 0 -> alive=false -> Ragdoll -> 死亡清理
+  -> brainHealth <= 0 -> alive=false -> Ragdoll -> 死亡清理/掉落
 ```
 
-### 内置NPC
+## 内置 NPC
 
-| NPC | Key | 行为 | 阵营 | 血量 | 速度 | 感知范围 | 攻击力 | 特点 |
-|-----|-----|------|------|------|------|----------|--------|------|
-| 巡逻侦察兵 | `patrol_scout` | 巡逻 | 敌对 | 80 | 4 | 30 | 18 | 沿路径巡逻，检测到玩家追击 |
-| 守卫哨兵 | `guard_sentinel` | 守卫 | 敌对 | 120 | 2.5 | 25 | 22 | 固定区域守卫，脱离范围返回 |
-| 游荡流浪者 | `wanderer_drifter` | 游荡 | 中立 | 60 | 3 | 15 | 10 | 随机游荡，不主动攻击 |
-| 猎杀追踪者 | `hunter_stalker` | 追击 | 敌对 | 90 | 5 | 40 | 20 | 主动追踪玩家，感知范围最大 |
-| 防御看守者 | `defensive_warden` | 防御 | 中立 | 150 | 2 | 18 | 25 | 被动防御，被攻击后反击 |
-| 友好同伴 | `friendly_companion` | 跟随 | 友好 | 100 | 3.5 | 30 | 12 | 跟随玩家 |
+| NPC | Key | 行为 | 阵营 | 血量 | 速度 | 感知范围 | 默认启用 | 特点 |
+|-----|-----|------|------|------|------|----------|----------|------|
+| 突击者 | `raider` | 追击 | 敌对 | 90 | 4.5 | 35 | 是 | 持枪点射/换弹/投降/撤退/动物反击 |
+| 同伴 | `companion` | 跟随 | 友好 | 100 | 3.5 | 30 | 是 | 命令菜单/急救/追赶传送/自卫/好感度 |
+| 巡逻侦察兵 | `patrol_scout` | 巡逻 | 敌对 | 80 | 4 | 30 | 否 | 沿路径巡逻，检测到玩家追击 |
+| 守卫哨兵 | `guard_sentinel` | 守卫 | 敌对 | 120 | 2.5 | 25 | 否 | 固定区域守卫，脱离范围返回 |
+| 游荡流浪者 | `wanderer_drifter` | 游荡 | 中立 | 60 | 3 | 15 | 否 | 随机游荡，不主动攻击 |
+| 防御看守者 | `defensive_warden` | 防御 | 中立 | 150 | 2 | 18 | 否 | 被动防御，被攻击后反击 |
+
+> 默认仅 `raider` 和 `companion` 参与世界生成。旧 4 类可在 `BepInEx/config/com.cu.morenpcmod.cfg` 中逐类启用。
 
 ## 配置项
 
@@ -113,6 +162,25 @@ NPC 复用原生血液循环系统，完整的伤害链：
 | `Distribution > Seed` | `0` | 确定性随机种子（0=运行时随机） |
 | `Debug > LogGeneratedPlans` | `true` | 启动时是否在日志中输出生成计划 |
 
+### NPC 属性调参
+
+在 BepInEx 配置目录创建 `CUMoreNpcMod.npcs.json` 可覆盖 NPC 属性：
+
+```json
+{
+  "npcs": [
+    {
+      "key": "raider",
+      "maxHealth": 120,
+      "moveSpeed": 5.0,
+      "detectionRange": 40
+    }
+  ]
+}
+```
+
+负数或 -1 的字段表示不覆盖（保留目录默认值）。
+
 ## 安装
 
 1. 安装 [BepInEx](https://github.com/BepInEx/BepInEx) 5.x
@@ -129,19 +197,42 @@ NPC 复用原生血液循环系统，完整的伤害链：
 dotnet build CUMoreNpcMod/CUMoreNpcMod.csproj
 ```
 
-构建后会自动复制DLL和语言文件到 `BepInEx/plugins/CUMoreNpcMod/`。
+构建后会自动复制 DLL 和语言文件到 `BepInEx/plugins/CUMoreNpcMod/`。
 
 ## 依赖
 
 - BepInEx 5.x
 - .NET Framework 4.8
 - Unity 2022.3.18
-- (可选) [KrokMP](https://github.com/Krokosha/CasualtiesMP) — 联机兼容
+- (可选) [KrokMP](https://github.com/Krokosha/CasualtiesMP) - 联机兼容
 
 ## 调试
 
 | 按键 | 功能 |
 |------|------|
-| F7 | 强制生成3个NPC |
-| F8 | 清理所有NPC |
-| F9 | 打印当前NPC状态（Key/存活/坐标） |
+| F7 | 强制生成 3 个 NPC |
+| F8 | 清理所有 NPC |
+| F9 | 打印当前 NPC 状态（Key/存活/坐标） |
+
+### 控制台命令
+
+| 命令 | 说明 |
+|------|------|
+| `npcspawn [type] [count] [position]` | 生成指定类型 NPC（无参列出类型，position 支持 cursor/player/random/#,#） |
+| `npcremove [type\|all] [count]` | 删除指定类型 NPC（按离玩家距离从近到远） |
+| `npclist` | 列出当前活动 NPC（类型/血量/坐标/存活） |
+
+## API 扩展
+
+其他 Mod 可通过 `NpcFrameworkApi` 扩展功能：
+
+```csharp
+// 注册自定义行为
+NpcFrameworkApi.RegisterBehavior(NpcBehaviorType.Hunter, (def, body) => new MyCustomBehavior(def, body));
+
+// 注册自定义装备池
+NpcEquipment.RegisterEquipPool(NpcBehaviorType.Hunter, new Dictionary<string, float> { ... });
+
+// 访问当前 NPC 目录
+var catalog = NpcFrameworkApi.Catalog;
+```
