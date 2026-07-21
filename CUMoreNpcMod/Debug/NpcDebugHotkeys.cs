@@ -46,5 +46,11 @@ public sealed class NpcDebugHotkeys
                 _log.LogInfo($"  - {npc.Definition.Key} alive={npc.IsAlive} pos={pos}");
             }
         }
+
+        if (Input.GetKeyDown(KeyCode.F10))
+        {
+            NpcDbg.Enabled = !NpcDbg.Enabled;
+            _log.LogInfo($"[Debug] F10 - VerboseNpcLogs={(NpcDbg.Enabled ? "ON" : "OFF")}");
+        }
     }
 }

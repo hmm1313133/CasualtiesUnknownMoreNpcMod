@@ -77,12 +77,11 @@ public abstract class NpcBehaviorBase
     private bool _directMode;                 // 当前是否直扑模式
     private int _modeDesireCount;             // 模式切换驻留计数（切直扑2次/切路径3次0.3s评估）
     private bool _targetUnreachable;          // 目标不可达驻守状态
-    private float _unreachableApproachTimer;  // 不可达接近期剩余（期满后锚定驻守不走位）
     private float _unreachableRecheckTimer;   // 不可达复查计时
+    private Vector2 _unreachableTarget;       // 不可达锚点（2s复查节奏更新，直扑目标）
     private int _pathFailCount;               // 连续寻路失败次数
     private int _execFailCount;               // 连续执行失败轮数（ForceRepath触发）
     private const float UnreachableRecheckInterval = 2f;
-    private const float UnreachableApproachTime = 1.5f;
 
     // ─── v2架构: Flee目标离散化缓存（B7: 不再每帧重算15格外点导致repath抖动） ───
     private Vector2 _fleeTarget;
@@ -429,6 +428,7 @@ public abstract class NpcBehaviorBase
     protected virtual void ChangeState(NpcState newState)
     {
         if (State == newState) return;
+        DebugTools.NpcDbg.Log($"[Behavior] {Definition.Key}#{NpcBody.GetInstanceID()} {State} -> {newState} pos={NpcBody.transform.position}");
         State = newState;
         StateTimer = 0f;
         HasMoveTarget = false;
@@ -514,22 +514,14 @@ public abstract class NpcBehaviorBase
         var npcPos = (Vector2)NpcBody.transform.position;
         var target = CurrentMoveTarget;
 
-        // ── 目标不可达协议：先短暂尽力接近（≤1.5s或受阻即停），之后完全锚定驻守 ──
-        // 修横跳根因A：不可达状态下持续DriveDirect会让NPC追踪玩家水平位置左右走；
-        // 锚定后玩家在对岸/高台上左右移动时NPC原地守望（仅面向，不走位）。
+        // ── 目标不可达协议：固定锚点直扑，不再原地罚站 ──
+        // Motor 反应层在障碍前自然停下（Blocked）并持续尝试翻越（障碍跳/蹬墙），
+        // 视觉上是"在墙根/崖边尝试突破"而非僵死驻守（旧版 moveDir=0 是"NPC经常不动"的根因）。
+        // 锚点只在 2s 复查节奏上更新为最新目标，避免每帧追踪玩家水平位置的横跳抖动。
         if (_targetUnreachable)
         {
             _unreachableRecheckTimer -= dt;
-            if (_unreachableApproachTimer > 0f)
-            {
-                _unreachableApproachTimer -= dt;
-                if (PathFollower.DriveDirect(target, dt) == MotorStatus.Blocked)
-                    _unreachableApproachTimer = 0f; // 已到最近点（崖边/墙根），立即锚定
-            }
-            else
-            {
-                NpcBody.moveDir = Vector2.zero;
-            }
+            PathFollower.DriveDirect(_unreachableTarget, dt);
             FaceTarget(target); // 带±1格朝向死区，玩家水平微移不再甩头
             if (_unreachableRecheckTimer <= 0f)
             {
@@ -548,6 +540,10 @@ public abstract class NpcBehaviorBase
                         _pathFailCount = 0;
                         PathFollower.SetPath(path);
                         _repathTimer = 0f;
+                    }
+                    else
+                    {
+                        _unreachableTarget = target; // 2s节奏更新锚点
                     }
                 }
             }
@@ -596,8 +592,9 @@ public abstract class NpcBehaviorBase
                 if (OnTargetUnreachable())
                 {
                     _targetUnreachable = true;
-                    _unreachableApproachTimer = UnreachableApproachTime;
+                    _unreachableTarget = target;
                     _unreachableRecheckTimer = UnreachableRecheckInterval;
+                    DebugTools.NpcDbg.Log($"[FollowPath] {Definition.Key} UNREACHABLE(exec x3) pos={npcPos} target={target}");
                 }
                 return;
             }
@@ -616,14 +613,16 @@ public abstract class NpcBehaviorBase
             {
                 // 寻路失败：Motor直扑兜底（自然停在障碍前）；连续3次进入不可达协议
                 _pathFailCount++;
+                DebugTools.NpcDbg.Log($"[FollowPath] {Definition.Key} pathfail #{_pathFailCount} pos={npcPos} target={target}");
                 if (_pathFailCount >= 3)
                 {
                     _pathFailCount = 0;
                     if (OnTargetUnreachable())
                     {
                         _targetUnreachable = true;
-                        _unreachableApproachTimer = UnreachableApproachTime;
+                        _unreachableTarget = target;
                         _unreachableRecheckTimer = UnreachableRecheckInterval;
+                        DebugTools.NpcDbg.Log($"[FollowPath] {Definition.Key} UNREACHABLE(path x3) pos={npcPos} target={target}");
                     }
                 }
                 PathFollower.DriveDirect(target, dt);

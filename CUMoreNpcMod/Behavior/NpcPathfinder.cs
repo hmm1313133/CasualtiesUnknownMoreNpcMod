@@ -514,19 +514,23 @@ public static class NpcPathfinder
         var negKey = (HashPos(rawStart), HashPos(rawGoal));
         if (_negCache.TryGetValue(negKey, out var neg) && neg.From == rawStart && neg.To == rawGoal
             && Time.time - neg.Time < NegativeCacheTtl)
+        {
+            DebugTools.NpcDbg.LogThrottled("fp_neg", 2f, $"[FindPath] negcache hit {from}->{to}");
             return new List<PathStep>();
+        }
 
         // 所有失败出口统一写负缓存（预算不足除外——那是"没执行"而非"无解"）
-        List<PathStep> Fail()
+        List<PathStep> Fail(string reason)
         {
             _negCache[negKey] = new NegativeEntry(rawStart, rawGoal, Time.time);
+            DebugTools.NpcDbg.LogThrottled($"fp_{reason}", 1f, $"[FindPath] FAIL({reason}) {from}->{to} startBlk={rawStart} goalBlk={rawGoal}");
             return new List<PathStep>();
         }
 
         var startBlock = FindNearestStandable(rawStart, 5);
-        if (startBlock == InvalidPos) return Fail();
+        if (startBlock == InvalidPos) return Fail("start-not-standable");
         var goalBlock = FindNearestStandable(rawGoal, 5);
-        if (goalBlock == InvalidPos) return Fail();
+        if (goalBlock == InvalidPos) return Fail("goal-not-standable");
 
         var dist = Vector2Int.Distance(startBlock, goalBlock);
 
@@ -539,7 +543,7 @@ public static class NpcPathfinder
         {
             // 全局不可达即时判定：空气都不连通=物理隔绝，无需浪费局部建图
             if (!RegionGraph.IsReachable(startBlock, goalBlock))
-                return Fail();
+                return Fail("region-unreachable");
 
             var regionPath = RegionGraph.FindRegionPath(startBlock, goalBlock);
             if (regionPath != null && regionPath.Count > 1)
@@ -583,7 +587,20 @@ public static class NpcPathfinder
 
         // A*搜索
         var nodePath = AStarSearch(graph, graph.StartIdx, graph.GoalIdx);
-        if (nodePath == null) return Fail();
+        if (nodePath == null)
+        {
+            // 边诊断：总边数 / 起点出度 / 终点入度——定位"图建出来了但不连通"的原因
+            var totalEdges = 0;
+            foreach (var kv in graph.Edges) totalEdges += kv.Value.Count;
+            var startOut = graph.Edges.TryGetValue(graph.StartIdx, out var so) ? so.Count : 0;
+            var goalIn = 0;
+            foreach (var kv in graph.Edges)
+                foreach (var e in kv.Value)
+                    if (e.Target == graph.GoalIdx) goalIn++;
+            DebugTools.NpcDbg.LogThrottled("fp_astar", 1f,
+                $"[FindPath] astar-null: nodes={graph.Nodes.Count} edges={totalEdges} startOut={startOut} goalIn={goalIn} {startBlock}->{actualGoalBlock}");
+            return Fail("astar-null");
+        }
 
         // 转换为PathStep
         var result = new List<PathStep>(nodePath.Count);
@@ -2175,14 +2192,11 @@ public sealed class NpcPathFollower
     {
         _body = body;
         _motor = new NpcMotor(body);
-        _colSize = new Vector2(1.6f, 5.0f);  // 运行时日志确认值
+        _colSize = new Vector2(1.6f, 5.0f);  // 运行时日志确认值（origColSize）
+        // 枢轴约定：transform.position = 碰撞体中心（col.offset站立时≈0）。
+        // 不可用 col.bounds 捕获：克隆预制体激活前 bounds 是陈旧值（实测全部NPC
+        // bounds.center=(0,-85)），位置修正盒体验证会查到百里之外恒失败。
         _colOffset = Vector2.zero;
-        var col = body.GetComponent<Collider2D>();
-        if (col != null)
-        {
-            _colSize = col.bounds.size;
-            _colOffset = col.bounds.center - body.transform.position;
-        }
     }
 
     public void SetPath(List<PathStep> path)
@@ -2261,6 +2275,7 @@ public sealed class NpcPathFollower
             var timeout = step.Action == PathAction.Climb ? StuckTimeoutClimb : StuckTimeout;
             if (_stuckTimer >= timeout)
             {
+                DebugTools.NpcDbg.Log($"[PathFollower] stuck {timeout}s at {pos}, action={step.Action} wp={_currentIndex}/{_path.Count} target={target}");
                 TryPositionCorrection();
                 _stuckTimer = 0f;
                 AdvanceWaypoint();

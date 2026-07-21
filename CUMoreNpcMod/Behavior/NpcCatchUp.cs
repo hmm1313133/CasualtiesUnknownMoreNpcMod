@@ -17,11 +17,15 @@ namespace CUMoreNpcMod.Behavior;
 /// ⑤ 距上次尝试 ≥3s（无玩法冷却，仅摊薄采样开销）
 /// ⑥ 玩家存活且意识清醒
 ///
-/// 落点：玩家周围 10-16 格圆环 12 候选，过滤：可站立 + 落点离屏（视口外且无 LOS）
-/// + 无危害（TileCache.GetGroundHazard:147 / GetLiquid:140）+ RegionGraph 连通
-/// （IsRegionReachable，空气不连通=物理隔绝=必然不可达）+ OverlapBox 防嵌墙
-/// （与 IsCorrectionTargetFree 同式，NpcPathfinder.cs:2449）；偏好玩家移动方向侧后方。
-/// 全失败 1s 后重试。
+/// 落点：两轮采样——第1轮真离屏环（视口对角线+2~8格，要求视口外，开阔环境首选，
+/// 从屏幕外跑进来不穿帮）；第2轮近环10-16格（要求厚墙≥2格遮挡：双向射线测遮挡厚度，
+/// 1格薄地板/薄墙不算隐藏，杜绝"穿地板传到玩家正下方/贴脸蹦出"；高差≤8格）。
+/// 过滤：可站立 + 隐藏 + 无危害（TileCache.GetGroundHazard / GetLiquid）
+/// + RegionGraph 连通（IsRegionReachable，空气不连通=物理隔绝=必然不可达）
+/// + OverlapBox 防嵌墙（与 IsCorrectionTargetFree 同式，NpcPathfinder.cs:2449）；
+/// 偏好玩家移动方向侧后方。全失败 1s 后重试。
+/// （旧版近环"视口外或无LOS"过松：1格薄地板即判隐藏 → 传到玩家附近/正下方穿帮；
+///   更旧版"视口外且无LOS"过严 → 近环全灭恒不触发；现按轮次分离两种隐藏语义。）
 ///
 /// 传送后：velocity 清零、朝向玩家、ResetPathState（ForceRepath+清不可达/卡住计数）、
 /// 0.8s 后喘气台词。已知简化：玩家被攻击时落点放宽 16-22 格的边界规则未实现（恒用 10-16）。
@@ -30,7 +34,7 @@ public sealed class NpcCatchUp
 {
     private const float SprintMinDist = 20f;
     private const float TeleportDist = 45f;
-    private const float TeleportMinInterval = 3f;
+    private const float TeleportMinInterval = 8f;   // 两次传送最小间隔（3s 太短会演变成"靠传送赶路"）
     private const float FailRetryInterval = 1f;
     private const int SampleCount = 12;
     private const float RingMin = 10f;
@@ -38,8 +42,9 @@ public sealed class NpcCatchUp
     private const float PantDelay = 0.8f;
 
     // 碰撞盒（与 IsCorrectionTargetFree 同源：origColSize=(1.60,5.00) edgeRadius=0.1）
+    // 枢轴约定：transform.position = 碰撞体中心，offset=0（腿部在中心下方2.5，不可偏移+2.5，否则落点腿埋地里）
     private static readonly Vector2 ColSize = new(1.6f, 5.0f);
-    private static readonly Vector2 ColOffset = new(0f, 2.5f);
+    private static readonly Vector2 ColOffset = Vector2.zero;
 
     private readonly Body _npcBody;
     private readonly NpcBehaviorBase _behavior;
@@ -94,43 +99,84 @@ public sealed class NpcCatchUp
 
         // ── 传送 6 条件 ──
         if (dist <= TeleportDist) return;                                   // ①
-        if (IsVisibleToPlayer(npcPos, playerPos)) return;                   // ②
-        if (!IsMobile(_npcBody)) { _teleportCooldown = FailRetryInterval; return; } // ④
+        if (!IsHiddenFromPlayer(npcPos, playerPos))                         // ②
+        {
+            DebugTools.NpcDbg.LogThrottled("catchup_gate", 2f,
+                $"[CatchUp] gate2 blocked: NPC visible at {npcPos}, dist={dist:F1}");
+            return;
+        }
+        if (!IsMobile(_npcBody))                                            // ④
+        {
+            DebugTools.NpcDbg.LogThrottled("catchup_gate", 2f,
+                $"[CatchUp] gate4 blocked: not mobile (conscious={_npcBody.conscious} standing={_npcBody.standing} shock={_npcBody.shock:F1} legMult={_npcBody.legSpeedMult:F2})");
+            _teleportCooldown = FailRetryInterval;
+            return;
+        }
         if (_teleportCooldown > 0f) return;                                 // ⑤
         if (!player.alive || !player.conscious) return;                     // ⑥
 
+        DebugTools.NpcDbg.Log($"[CatchUp] teleport eval: npc={npcPos} player={playerPos} dist={dist:F1}");
         _teleportCooldown = TeleportMinInterval;
         TryTeleport(playerPos, player);
     }
 
     /// <summary>
-    /// 玩家是否"看得见"NPC：视口内（外扩 10%）且 玩家↔NPC 有 LOS。
-    /// 隔着厚墙算看不见（允许传）；Camera.main 缺失时视为看不见。
+    /// 条件②（NPC 自身是否被玩家看见）专用：视口外（外扩 10%）或 无 LOS。
+    /// 距玩家 45+ 格才评估传送，薄墙遮挡即可视为未被注视（传送发生在远处，穿帮无感）。
+    /// 落点过滤不用此判定——落点在玩家 10-16 格近旁，薄墙"隐藏"会穿帮。
     /// </summary>
-    private static bool IsVisibleToPlayer(Vector2 npcPos, Vector2 playerPos)
+    private static bool IsHiddenFromPlayer(Vector2 pos, Vector2 playerPos)
     {
-        var cam = Camera.main;
-        if (cam != null)
-        {
-            var vp = cam.WorldToViewportPoint(npcPos);
-            var inViewport = vp.z > 0f && vp.x is >= -0.1f and <= 1.1f && vp.y is >= -0.1f and <= 1.1f;
-            if (inViewport && NpcPathfinder.HasLineOfSight(playerPos, npcPos))
-                return true;
-        }
-        return false;
+        if (IsOffScreen(pos)) return true;
+        return !NpcPathfinder.HasLineOfSight(playerPos, pos);
     }
 
-    /// <summary>落点是否离屏（比②更严格：视口外 且 无 LOS，§5.6 落点规则）。</summary>
-    private static bool IsOffScreen(Vector2 pos, Vector2 playerPos)
+    /// <summary>该点是否在玩家视口外（外扩 10%）。Camera.main 缺失时按"非离屏"处理。</summary>
+    private static bool IsOffScreen(Vector2 pos)
     {
         var cam = Camera.main;
-        if (cam != null)
+        if (cam == null) return false;
+        var vp = cam.WorldToViewportPoint(pos);
+        return !(vp.z > 0f && vp.x is >= -0.1f and <= 1.1f && vp.y is >= -0.1f and <= 1.1f);
+    }
+
+    /// <summary>
+    /// 厚墙遮挡判定：双向射线测玩家↔该点连线上实心段的近似厚度，≥2 格才算真正隐藏。
+    /// 正向射线得玩家侧遮挡起点，反向射线得落点侧遮挡终点，中间夹的实心段即厚度——
+    /// 1 格薄地板/薄墙不满足，杜绝"穿地板传到玩家正下方"式穿帮（tilemap 是复合碰撞体，
+    /// 无法用碰撞体计数测厚度，双向射线是对复合碰撞体唯一可靠的近似）。
+    /// </summary>
+    private static bool IsThickWallHidden(Vector2 from, Vector2 to)
+    {
+        var delta = to - from;
+        var dist = delta.magnitude;
+        if (dist < 0.5f) return false;
+        var dir = delta / dist;
+        var fwd = Physics2D.Raycast(from, dir, dist, NpcPathfinder.GroundMask);
+        if (fwd.collider == null) return false; // 无遮挡=看得见
+        var bwd = Physics2D.Raycast(to, -dir, dist, NpcPathfinder.GroundMask);
+        var thickness = dist - fwd.distance - (bwd.collider != null ? bwd.distance : 0f);
+        return thickness >= 2f;
+    }
+
+    /// <summary>
+    /// 玩家到视口四角的最大世界距离（开阔地落点须超出此半径才真正离屏）。
+    /// Camera.main 缺失时返回近环下限。
+    /// </summary>
+    private static float OffScreenRadius(Vector2 playerPos)
+    {
+        var cam = Camera.main;
+        if (cam == null) return RingMin;
+        var pv = cam.WorldToViewportPoint(playerPos);
+        var max = 0f;
+        for (var cx = 0; cx <= 1; cx++)
+        for (var cy = 0; cy <= 1; cy++)
         {
-            var vp = cam.WorldToViewportPoint(pos);
-            var inViewport = vp.z > 0f && vp.x is >= -0.1f and <= 1.1f && vp.y is >= -0.1f and <= 1.1f;
-            if (inViewport) return false;
+            var w = cam.ViewportToWorldPoint(new Vector3(cx, cy, pv.z));
+            var d = Vector2.Distance(playerPos, w);
+            if (d > max) max = d;
         }
-        return !NpcPathfinder.HasLineOfSight(playerPos, pos);
+        return max;
     }
 
     /// <summary>传送目的地整个身体盒无 Ground 碰撞（与 IsCorrectionTargetFree 同式，收缩 10%）。</summary>
@@ -151,37 +197,73 @@ public sealed class NpcCatchUp
         Vector2? best = null;
         var bestScore = float.MinValue;
 
-        for (var i = 0; i < SampleCount; i++)
+        // 两轮采样：第1轮真离屏环（视口对角线+2~8格，开阔环境首选——从屏幕外跑进来）；
+        // 全失败则第2轮近环10-16格（要求厚墙≥2格遮挡，地下洞穴环境兜底）。
+        for (var round = 0; round < 2 && best == null; round++)
         {
-            var angle = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
-            var radius = UnityEngine.Random.Range(RingMin, RingMax);
-            var candidate = playerPos + new Vector2(Mathf.Cos(angle), Mathf.Sin(angle)) * radius;
-
-            // 可站立
-            if (!NpcPathfinder.TryFindStandableNear(candidate, 3, out var standable)) continue;
-
-            // 落点离屏
-            if (!IsOffScreen(standable, playerPos)) continue;
-
-            // 非危害：脚下地面无毒/非冰 + 站格无液体
-            var block = NpcPathfinder.WorldToBlockPos(standable);
-            if (NpcPathfinder.GetGroundHazard(block.x, block.y - 1) != 0) continue;
-            if (NpcPathfinder.GetLiquid(block.x, block.y) != 0) continue;
-
-            // 区域连通（空气不连通=物理隔绝=必然不可达）
-            if (!NpcPathfinder.IsRegionReachable(block, playerBlock)) continue;
-
-            // 防嵌墙
-            if (!IsLandingBoxFree(standable)) continue;
-
-            // 评分：偏好玩家移动方向侧后方
-            var toLanding = (standable - playerPos).normalized;
-            var score = preferDir != Vector2.zero ? Vector2.Dot(toLanding, preferDir) : 0f;
-            if (score > bestScore)
+            float rMin, rMax, maxDy;
+            if (round == 0)
             {
-                bestScore = score;
-                best = standable;
+                var vr = OffScreenRadius(playerPos);
+                DebugTools.NpcDbg.Log($"[CatchUp] round0 offscreen radius={vr:F1}");
+                if (vr <= RingMax) continue; // 视口比近环还小（近距变焦），直接走近环
+                rMin = vr + 2f;
+                rMax = vr + 8f;
+                maxDy = 12f;
             }
+            else
+            {
+                rMin = RingMin;
+                rMax = RingMax;
+                maxDy = 5f; // 近环限高差：杜绝传到玩家正下方/头顶深层洞穴
+            }
+
+            // 诊断：各过滤阶段的拒绝计数
+            var rejStand = 0; var rejDy = 0; var rejHidden = 0; var rejHazard = 0; var rejRegion = 0; var rejBox = 0;
+
+            for (var i = 0; i < SampleCount; i++)
+            {
+                var angle = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
+                var radius = UnityEngine.Random.Range(rMin, rMax);
+                var candidate = playerPos + new Vector2(Mathf.Cos(angle), Mathf.Sin(angle)) * radius;
+
+                // 可站立
+                if (!NpcPathfinder.TryFindStandableNear(candidate, 3, out var standable)) { rejStand++; continue; }
+
+                // 实际距离下限：standable 修正可能把候选拉回玩家同层近旁（贴脸蹦出）
+                if (Vector2.Distance(standable, playerPos) < 12f) { rejDy++; continue; }
+
+                // 高差限制
+                if (Mathf.Abs(standable.y - playerPos.y) > maxDy) { rejDy++; continue; }
+
+                // 隐藏：离屏轮要求视口外；近环要求厚墙(≥2格)遮挡
+                var hidden = round == 0
+                    ? IsOffScreen(standable)
+                    : IsThickWallHidden(playerPos, standable);
+                if (!hidden) { rejHidden++; continue; }
+
+                // 非危害：脚下地面无毒/非冰 + 站格无液体
+                var block = NpcPathfinder.WorldToBlockPos(standable);
+                if (NpcPathfinder.GetGroundHazard(block.x, block.y - 1) != 0) { rejHazard++; continue; }
+                if (NpcPathfinder.GetLiquid(block.x, block.y) != 0) { rejHazard++; continue; }
+
+                // 区域连通（空气不连通=物理隔绝=必然不可达）
+                if (!NpcPathfinder.IsRegionReachable(block, playerBlock)) { rejRegion++; continue; }
+
+                // 防嵌墙
+                if (!IsLandingBoxFree(standable)) { rejBox++; continue; }
+
+                // 评分：偏好玩家移动方向侧后方
+                var toLanding = (standable - playerPos).normalized;
+                var score = preferDir != Vector2.zero ? Vector2.Dot(toLanding, preferDir) : 0f;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = standable;
+                }
+            }
+
+            DebugTools.NpcDbg.Log($"[CatchUp] round{round} r={rMin:F0}-{rMax:F0} rejects: stand={rejStand} dy={rejDy} hidden={rejHidden} hazard={rejHazard} region={rejRegion} box={rejBox} best={(best.HasValue ? best.Value.ToString() : "none")}");
         }
 
         if (best == null)
@@ -191,10 +273,12 @@ public sealed class NpcCatchUp
         }
 
         // ── 传送后处理（§5.6） ──
+        var from = (Vector2)_npcBody.transform.position;
         _npcBody.transform.position = new Vector3(best.Value.x, best.Value.y, _npcBody.transform.position.z);
         if (_npcBody.rb != null) _npcBody.rb.velocity = Vector2.zero;
         _behavior.FaceTowards(playerPos);
         _behavior.ResetPathState(); // ForceRepath + 清不可达/卡住计数
         _pantTimer = PantDelay;
+        DebugTools.NpcDbg.Log($"[CatchUp] TELEPORT {from} -> {best.Value} (distToPlayer={Vector2.Distance(best.Value, playerPos):F1}, dy={best.Value.y - playerPos.y:F1}, offscreen={IsOffScreen(best.Value)})");
     }
 }

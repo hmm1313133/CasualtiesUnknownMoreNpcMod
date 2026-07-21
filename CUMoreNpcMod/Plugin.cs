@@ -31,6 +31,7 @@ public sealed class Plugin : BaseUnityPlugin
     private void Awake()
     {
         Log = Logger;
+        _instance = this;
 
         _framework = new NpcFramework(Config, Logger);
         _framework.Initialize();
@@ -42,6 +43,10 @@ public sealed class Plugin : BaseUnityPlugin
         NpcSkinCatalog.Initialize();
 
         _debugHotkeys = new NpcDebugHotkeys(Logger);
+
+        // 开发期详细诊断日志（F10 运行时可切换；release 前改默认 false）
+        NpcDbg.Enabled = Config.Bind("Debug", "VerboseNpcLogs", true,
+            "是否输出NPC详细诊断日志（寻路/蹬墙/传送决策细节）。排查问题时开启。").Value;
 
         try
         {
@@ -72,6 +77,21 @@ public sealed class Plugin : BaseUnityPlugin
         SceneManager.sceneLoaded += OnSceneLoaded;
         SceneManager.sceneUnloaded += OnSceneUnloaded;
     }
+
+    /// <summary>
+    /// 世界重建（RegenerateWorld 同场景不换场景）后重新武装 world-ready 检测。
+    /// 由 WorldRegenPatch 调用；Update 会等 generatingWorld=false 再触发 OnWorldReady。
+    /// </summary>
+    internal static void RearmWorldReady()
+    {
+        if (_instance != null)
+        {
+            _instance._pendingWorldReady = true;
+            _instance._sceneLoadTimer = 0f;
+        }
+    }
+
+    private static Plugin? _instance;
 
     private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
     {
@@ -109,7 +129,11 @@ public sealed class Plugin : BaseUnityPlugin
         if (_pendingWorldReady)
         {
             _sceneLoadTimer += Time.deltaTime;
-            if (_sceneLoadTimer >= 1f)
+            // 世界重建中（RegenerateWorld协程进行期）等待生成完成
+            var worldGenerating = false;
+            try { worldGenerating = WorldGeneration.world != null && WorldGeneration.world.generatingWorld; }
+            catch { }
+            if (_sceneLoadTimer >= 1f && !worldGenerating)
             {
                 Body? playerBody = null;
                 try { playerBody = PlayerCamera.main?.body; }
@@ -146,6 +170,5 @@ public sealed class Plugin : BaseUnityPlugin
     private void OnGUI()
     {
         _updateNotifier?.OnGUI();
-        NpcCommandMenu.OnGUI();
     }
 }
