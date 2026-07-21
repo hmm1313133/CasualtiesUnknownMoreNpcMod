@@ -578,7 +578,7 @@ public abstract class NpcBehaviorBase
         }
 
         // ── 路径模式（L2 RegionGraph全局 + L1局部A*） ──
-        var repathInterval = State is NpcState.Chase or NpcState.Investigate ? 0.5f : RepathInterval;
+        var repathInterval = State is NpcState.Chase or NpcState.Investigate ? 0.3f : RepathInterval;
         if (PathFollower.IsFinished || _repathTimer >= repathInterval || PathFollower.ForceRepath)
         {
             _repathTimer = 0f;
@@ -667,8 +667,8 @@ public abstract class NpcBehaviorBase
         CurrentMoveTarget = target;
         HasMoveTarget = true;
         // 仅在目标显著移动或路径已完成时触发重算，避免每帧寻路
-        // v2: 阈值2→3.5格，Chase中玩家左右小步移动不再频繁触发repath首节点反转
-        if (movedDist > 3.5f || PathFollower.IsFinished)
+        // 双向直扑驻留已抑制近距离反转；2格位移即重算以保持追赶响应。
+        if (movedDist > 2f || PathFollower.IsFinished)
             _repathTimer = RepathInterval;
     }
 

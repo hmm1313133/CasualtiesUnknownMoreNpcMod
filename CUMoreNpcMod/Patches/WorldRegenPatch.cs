@@ -17,9 +17,9 @@ internal static class WorldRegenPatch
 {
     private static void Prefix()
     {
-        Plugin.Log.LogInfo("[WorldRegen] RegenerateWorld detected: cleaning up NPCs and pathfinder caches.");
+        global::CUMoreNpcMod.Plugin.Log.LogInfo("[WorldRegen] RegenerateWorld detected: cleaning up NPCs and pathfinder caches.");
         NpcSpawnManager.OnWorldUnloaded();
         NpcPathfinder.ClearAllCaches();
-        Plugin.RearmWorldReady();
+        global::CUMoreNpcMod.Plugin.RearmWorldReady();
     }
 }

@@ -360,8 +360,11 @@ public sealed class NpcMotor
     // 蹲下判定与原生强制蹲下完全同式（Body.cs:3304：position+(0,origColSize.y*0.25)
     // 盒 (1.6,2.5) 查上半身被挡→crouching=true）。旧版射线从中心上探2.7格严于原生，
     // 5格净空洞窟（合法站立高度）里NPC被误判成必须蹲→蹲着爬行/蹲原地。
-    private static readonly Vector2 UpperBoxCenter = new(0f, 1.25f); // origColSize.y * 0.25
-    private static readonly Vector2 UpperBoxSize = new(1.6f, 2.5f);  // origColSize * (1, 0.5)
+    private static readonly Vector2 UpperBoxCenter = new(0f, 1.25f); // 站立时新增占用的上半身
+    private static readonly Vector2 UpperBoxSize = new(1.6f, 2.5f);
+    // 蹲姿实际占用下半身；略微内缩，避免与脚下地面接触边界被OverlapBox误判。
+    private static readonly Vector2 CrouchBoxCenter = new(0f, -1.15f);
+    private static readonly Vector2 CrouchBoxSize = new(1.5f, 2.3f);
 
     /// <summary>
     /// 预蹲检测（吸收自原MoveDirectly）：当前位置或前方2格上半身盒被挡（与原生强制蹲下
@@ -370,13 +373,22 @@ public sealed class NpcMotor
     private void ManageAutoCrouch(Vector2 pos, float horizontalDir)
     {
         var mask = NpcPathfinder.GroundMask;
-        var ceilingLow = Physics2D.OverlapBox(pos + UpperBoxCenter, UpperBoxSize, 0f, mask) != null;
+        var ceilingLow = IsCrouchPassageAt(pos, mask);
         if (!ceilingLow)
         {
             var frontPos = pos + Vector2.right * horizontalDir * 2f;
-            ceilingLow = Physics2D.OverlapBox(frontPos + UpperBoxCenter, UpperBoxSize, 0f, mask) != null;
+            ceilingLow = IsCrouchPassageAt(frontPos, mask);
         }
         NpcNativeSuppressor.SetCrouchRequested(_body, ceilingLow);
+    }
+
+    private static bool IsCrouchPassageAt(Vector2 pos, int mask)
+    {
+        // 必须同时满足“站立上半身被挡”和“蹲姿下半身可容纳”。正面高墙会同时挡住
+        // 上下两个盒，因此不能被误判为低矮通道；真正3-4格净空通道只挡上半身。
+        if (Physics2D.OverlapBox(pos + UpperBoxCenter, UpperBoxSize, 0f, mask) == null)
+            return false;
+        return Physics2D.OverlapBox(pos + CrouchBoxCenter, CrouchBoxSize, 0f, mask) == null;
     }
 
     /// <summary>缓存的贴墙检测：前缘外0.95起探0.5格，中心/腰下1.2格双高度任一命中即算贴墙。</summary>

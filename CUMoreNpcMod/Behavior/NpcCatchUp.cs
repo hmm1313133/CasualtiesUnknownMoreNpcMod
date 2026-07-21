@@ -192,7 +192,7 @@ public sealed class NpcCatchUp
         var playerMove = player.rb != null ? (Vector2)player.rb.velocity : Vector2.zero;
         var preferDir = playerMove.sqrMagnitude > 0.5f ? -playerMove.normalized : Vector2.zero;
 
-        var playerBlock = NpcPathfinder.WorldToBlockPos(playerPos);
+        var playerBlock = NpcPathfinder.BodyCenterToStandableBlock(playerPos);
 
         Vector2? best = null;
         var bestScore = float.MinValue;
@@ -223,9 +223,14 @@ public sealed class NpcCatchUp
 
             for (var i = 0; i < SampleCount; i++)
             {
-                var angle = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
-                var radius = UnityEngine.Random.Range(rMin, rMax);
-                var candidate = playerPos + new Vector2(Mathf.Cos(angle), Mathf.Sin(angle)) * radius;
+                // 水平带采样：圆周随机在44格半径配合|dy|<=12会先天淘汰约3/4候选。
+                // 传送目标是从视野左右外侧跑入，故独立采样水平距离和受控高差。
+                var side = UnityEngine.Random.value < 0.5f ? -1f : 1f;
+                if (preferDir != Vector2.zero && Mathf.Abs(preferDir.x) > 0.25f && i < SampleCount / 2)
+                    side = Mathf.Sign(preferDir.x);
+                var candidate = playerPos + new Vector2(
+                    side * UnityEngine.Random.Range(rMin, rMax),
+                    UnityEngine.Random.Range(-maxDy, maxDy));
 
                 // 可站立
                 if (!NpcPathfinder.TryFindStandableNear(candidate, 3, out var standable)) { rejStand++; continue; }
@@ -243,7 +248,7 @@ public sealed class NpcCatchUp
                 if (!hidden) { rejHidden++; continue; }
 
                 // 非危害：脚下地面无毒/非冰 + 站格无液体
-                var block = NpcPathfinder.WorldToBlockPos(standable);
+                var block = NpcPathfinder.BodyCenterToStandableBlock(standable);
                 if (NpcPathfinder.GetGroundHazard(block.x, block.y - 1) != 0) { rejHazard++; continue; }
                 if (NpcPathfinder.GetLiquid(block.x, block.y) != 0) { rejHazard++; continue; }
 

@@ -393,8 +393,11 @@ public static class NpcPathfinder
 
             void TryExpand(Vector2Int neighborPos, int curRx, int curRy)
             {
+                var neighborRx = neighborPos.x >> 5;
+                var neighborRy = neighborPos.y >> 5;
+                if (neighborRx == curRx && neighborRy == curRy) return;
+                GetOrCompute(neighborRx, neighborRy);
                 if (!_portalIndex.TryGetValue(neighborPos, out var np)) return;
-                if (np.rx == curRx && np.ry == curRy) return;
                 var next = (np.rx, np.ry, np.group);
                 if (visited.Add(next)) queue.Enqueue(next);
             }
@@ -436,8 +439,11 @@ public static class NpcPathfinder
                     for (var d = 0; d < 4 && !found; d++)
                     {
                         var np = p + (d == 0 ? new Vector2Int(1, 0) : d == 1 ? new Vector2Int(-1, 0) : d == 2 ? new Vector2Int(0, 1) : new Vector2Int(0, -1));
+                        var neighborRx = np.x >> 5;
+                        var neighborRy = np.y >> 5;
+                        if (neighborRx == cur.rx && neighborRy == cur.ry) continue;
+                        GetOrCompute(neighborRx, neighborRy);
                         if (!_portalIndex.TryGetValue(np, out var dst)) continue;
-                        if (dst.rx == cur.rx && dst.ry == cur.ry) continue;
                         var next = (dst.rx, dst.ry, dst.group);
                         if (!visited.Add(next)) continue;
                         cameFrom[next] = ((cur.rx, cur.ry, cur.group), p);
@@ -505,16 +511,19 @@ public static class NpcPathfinder
     public static List<PathStep> FindPath(Vector2 from, Vector2 to, Body? body = null)
     {
         LastFindPathBudgetLimited = false;
+        LastFindPathCachedFailure = false;
         var world = WorldGeneration.world;
         if (world == null) return new List<PathStep>();
 
-        // v2架构: 负缓存检查（原始起终点，可站立修正前）——近期已知失败直接返回空
-        var rawStart = world.WorldToBlockPos(from);
-        var rawGoal = world.WorldToBlockPos(to);
+        // from/to 是 Body.transform.position（碰撞体中心）；路点图节点是脚下第一格空气。
+        // 站立时身体底面在中心-2.5，脚下空气格中心在地表+0.5，因此固定相差2格。
+        var rawStart = BodyCenterToStandableBlock(from);
+        var rawGoal = BodyCenterToStandableBlock(to);
         var negKey = (HashPos(rawStart), HashPos(rawGoal));
         if (_negCache.TryGetValue(negKey, out var neg) && neg.From == rawStart && neg.To == rawGoal
             && Time.time - neg.Time < NegativeCacheTtl)
         {
+            LastFindPathCachedFailure = true;
             DebugTools.NpcDbg.LogThrottled("fp_neg", 2f, $"[FindPath] negcache hit {from}->{to}");
             return new List<PathStep>();
         }
@@ -563,7 +572,7 @@ public static class NpcPathfinder
                     if (intermediateBlock != InvalidPos)
                     {
                         actualGoalBlock = intermediateBlock;
-                        actualGoalWorld = world.BlockToWorldPos(intermediateBlock);
+                        actualGoalWorld = StandableBlockToBodyCenter(intermediateBlock);
                         isPartialPath = true;
                     }
                 }
@@ -608,7 +617,7 @@ public static class NpcPathfinder
         {
             var node = graph.Nodes[nodePath[i]];
             var action = i == 0 ? PathAction.Walk : graph.GetEdgeAction(nodePath[i - 1], nodePath[i]);
-            var worldPos = world.BlockToWorldPos(node.BlockPos);
+            var worldPos = StandableBlockToBodyCenter(node.BlockPos);
             result.Add(new PathStep(worldPos, action));
         }
 
@@ -1909,15 +1918,31 @@ public static class NpcPathfinder
         return InvalidPos;
     }
 
-    /// <summary>v2架构: 公开的世界坐标可站立点修正（巡逻点/随机目标生成验证用）。</summary>
+    private const float StandableToBodyCenterY = 2f;
+
+    /// <summary>Body.transform.position（碰撞体中心）转脚下第一格空气的方块坐标。</summary>
+    public static Vector2Int BodyCenterToStandableBlock(Vector2 bodyCenter)
+    {
+        var world = WorldGeneration.world;
+        return world.WorldToBlockPos(bodyCenter - Vector2.up * StandableToBodyCenterY);
+    }
+
+    /// <summary>脚下第一格空气的方块坐标转站立 Body 中心。</summary>
+    public static Vector2 StandableBlockToBodyCenter(Vector2Int block)
+    {
+        var world = WorldGeneration.world;
+        return world.BlockToWorldPos(block) + Vector2.up * StandableToBodyCenterY;
+    }
+
+    /// <summary>v2架构: 公开的世界坐标可站立点修正（输入输出均为 Body 中心坐标）。</summary>
     public static bool TryFindStandableNear(Vector2 worldPos, int radius, out Vector2 result)
     {
         result = default;
         var world = WorldGeneration.world;
         if (world == null) return false;
-        var block = FindNearestStandable(world.WorldToBlockPos(worldPos), radius);
+        var block = FindNearestStandable(BodyCenterToStandableBlock(worldPos), radius);
         if (block == InvalidPos) return false;
-        result = world.BlockToWorldPos(block);
+        result = StandableBlockToBodyCenter(block);
         return true;
     }
 
@@ -1945,6 +1970,9 @@ public static class NpcPathfinder
 
     /// <summary>上次FindPath是否因帧预算不足而未执行（上层据此下帧重试，不计入失败次数）。</summary>
     public static bool LastFindPathBudgetLimited { get; private set; }
+
+    /// <summary>上次FindPath是否命中已有失败缓存（不是一次新的搜索失败）。</summary>
+    public static bool LastFindPathCachedFailure { get; private set; }
 
     private static bool TryAcquireBudget()
     {
@@ -2365,16 +2393,16 @@ public sealed class NpcPathFollower
         // Fix 6.4: 智能蹲下管理 - 预蹲+延迟起身，确保crouchAmount有足够渐变时间
         // 游戏原生crouchAmount lerp速率6/s，达0.88（通过3格通道）需~0.35s，NPC约6格/s行走 -> 需2格预蹲
         var wantsCrouch = step.Action == PathAction.Crouch;
-        if (!wantsCrouch)
+        // 预蹲/延迟起身只属于普通Walk过渡。Jump/WallClimb/Drop等机动动作必须立即释放蹲姿，
+        // 否则Motor的crouchAmount门控会形成“持续蹲下→永远不能跳”的闭环。
+        if (step.Action == PathAction.Walk)
         {
-            // 预蹲：当前Walk路点接近下一个Crouch路点时提前蹲下
             if (_currentIndex + 1 < _path.Count && _path[_currentIndex + 1].Action == PathAction.Crouch)
             {
                 var distToCrouch = Vector2.Distance(pos, _path[_currentIndex + 1].Position);
                 if (distToCrouch <= CrouchPreDist)
                     wantsCrouch = true;
             }
-            // 延迟起身：刚离开Crouch路点时保持蹲下，避免碰撞体未恢复时撞天花板
             if (!wantsCrouch && _currentIndex > 0 && _path[_currentIndex - 1].Action == PathAction.Crouch)
             {
                 var distFromCrouch = Vector2.Distance(pos, _path[_currentIndex - 1].Position);
@@ -2383,6 +2411,18 @@ public sealed class NpcPathFollower
             }
         }
         NpcNativeSuppressor.SetCrouchRequested(_body, wantsCrouch);
+
+        var mobilityAction = step.Action is PathAction.Jump or PathAction.WallClimb or PathAction.Drop or PathAction.Bounce;
+        if (mobilityAction && _body.grounded && _body.crouchAmount > 0.3f)
+        {
+            // Postfix已收到取消蹲下请求；原生碰撞体以6/s恢复。站稳后再交给Motor起跳，
+            // 避免蹲姿碰撞体尚未恢复时向墙内起跳或被canJump门控吞掉。
+            _body.moveDir = Vector2.zero;
+            _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
+            DebugTools.NpcDbg.LogThrottled($"stand-jump-{_body.GetInstanceID()}", 0.5f,
+                $"[PathFollower] stand before {step.Action} crouch={_body.crouchAmount:F2} pos={pos} target={target}");
+            return;
+        }
 
         // v2架构: Walk/Jump/Drop/WallClimb/Crouch 统一由Motor反应式执行。
         // Motor根据目标相对方位自动选择：平走/障碍跳/跨隙跳/上跳/空中蹬墙/翻越前压/坠落保护。
