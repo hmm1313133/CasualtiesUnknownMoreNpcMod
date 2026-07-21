@@ -51,6 +51,9 @@ public abstract class NpcBehaviorBase
     protected bool HasMoveTarget;
 
     // ─── 配置（子类设置） ───
+    /// <summary>静止时是否维持子类请求的蹲下状态。</summary>
+    protected virtual bool KeepCrouchWhenStationary => false;
+
     /// <summary>是否在检测到敌人时主动追击</summary>
     protected bool AggressiveOnDetect = true;
     /// <summary>是否在低血量时逃跑</summary>
@@ -201,7 +204,7 @@ public abstract class NpcBehaviorBase
         else
         {
             NpcBody.moveDir = Vector2.zero;
-            NpcNativeSuppressor.SetCrouchRequested(NpcBody, false);
+            NpcNativeSuppressor.SetCrouchRequested(NpcBody, KeepCrouchWhenStationary);
         }
 
         // 看向玩家：FollowPath会设置targetLookPos为移动方向，

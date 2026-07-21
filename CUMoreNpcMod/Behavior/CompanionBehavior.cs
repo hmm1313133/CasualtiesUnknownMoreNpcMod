@@ -23,12 +23,22 @@ public sealed class CompanionBehavior : NpcBehaviorBase
     /// <summary>急救请求标记（命令菜单/bark 设置，由急救逻辑消费）</summary>
     public bool FirstAidRequested { get; private set; }
 
-    // ─── 战场急救状态（§5.2） ───
+    // ─── 战场急救状态（按原生绷带机制） ───
     private const float FirstAidTriggerRange = 15f;
     private const float FirstAidApplyRange = 2.5f;
     private const float FirstAidChannelTime = 2.5f;
+    private const float FirstAidRetryCooldown = 4f;
+    private const float FirstAidInterruptedCooldown = 8f;
+    private const float FirstAidMinBleed = 1f;
+    private const float FirstAidMinSkinDamage = 2f;
+    private const float BandageDosePerWrap = 1f / 12f;
     private float _firstAidChannel = -1f;   // <0 = 未在施放
+    private float _firstAidAppliedDose;
+    private float _firstAidCooldown;
     private float _noBandageCooldown;
+    private Body? _firstAidTarget;
+    private Limb? _firstAidLimb;
+    private Item? _firstAidBandage;
 
     public CompanionBehavior(NpcDefinition def, Body npcBody) : base(def, npcBody)
     {
@@ -36,6 +46,7 @@ public sealed class CompanionBehavior : NpcBehaviorBase
         FleeWhenLowHealth = false;
         InvestigateLastPos = true;
         _catchUp = new NpcCatchUp(npcBody, this, Dialogue);
+        ChangeState(NpcState.Follow);
     }
 
     // ─── 命令系统（§5.1） ───
@@ -43,6 +54,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase
     /// <summary>命令：跟随玩家。</summary>
     public void CommandFollow()
     {
+        if (_firstAidChannel >= 0f)
+            CancelFirstAid(FirstAidInterruptedCooldown, consumeProgress: true);
         IsHolding = false;
         ChangeState(NpcState.Follow);
     }
@@ -50,6 +63,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase
     /// <summary>命令：待命——锚定当前位置（复用 Guard 锚点机制）。</summary>
     public void CommandHold()
     {
+        if (_firstAidChannel >= 0f)
+            CancelFirstAid(FirstAidInterruptedCooldown, consumeProgress: true);
         IsHolding = true;
         SetAnchor(NpcBody.transform.position, WanderRadius);
         HasMoveTarget = false;
@@ -61,6 +76,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase
     /// <summary>命令：集合——立即寻路到玩家身边（打断当前任务，bark 集结同此）。</summary>
     public void CommandRally()
     {
+        if (_firstAidChannel >= 0f)
+            CancelFirstAid(FirstAidInterruptedCooldown, consumeProgress: true);
         IsHolding = false;
         var player = PlayerCamera.main?.body;
         if (player != null && player.alive)
@@ -137,13 +154,30 @@ public sealed class CompanionBehavior : NpcBehaviorBase
         ChangeState(IsHolding ? NpcState.Idle : NpcState.Follow);
     }
 
+    protected override bool KeepCrouchWhenStationary => _firstAidChannel >= 0f;
+
+    private void CancelFirstAid(float cooldown, bool consumeProgress = false)
+    {
+        if (consumeProgress && _firstAidBandage != null)
+            ApplyFirstAidProgress(_firstAidLimb, _firstAidBandage, _firstAidAppliedDose);
+        _firstAidChannel = -1f;
+        _firstAidAppliedDose = 0f;
+        _firstAidTarget = null;
+        _firstAidLimb = null;
+        _firstAidBandage = null;
+        _firstAidCooldown = Mathf.Max(_firstAidCooldown, cooldown);
+        HasMoveTarget = false;
+        NpcBody.moveDir = Vector2.zero;
+    }
+
     /// <summary>
     /// 受击打断急救施放（§5.2：绷带已消耗不返还）。
     /// </summary>
     public override void OnHit()
     {
         base.OnHit();
-        _firstAidChannel = -1f;
+        if (_firstAidChannel >= 0f)
+            CancelFirstAid(FirstAidInterruptedCooldown, consumeProgress: true);
     }
 
     // ─── 自卫近战（§5.4，战斗弱化：迎击攻击者，不主动猎杀） ───
@@ -203,15 +237,24 @@ public sealed class CompanionBehavior : NpcBehaviorBase
 
     // ─── 战场急救（§5.2，核心特色） ───
 
-    /// <summary>玩家是否需要急救：失血/高疼痛/昏迷/大出血（§5.2 触发条件）。</summary>
-    private static bool PlayerNeedsFirstAid(Body player)
+    private static Limb? FindInjuredLimb(Body player)
     {
-        if (player.bloodVolume < 60f) return true;
-        if (player.averagePain > 40f) return true;
-        if (player.consciousness < 50f) return true;
+        Limb? best = null;
+        var bestScore = 0f;
         foreach (var limb in player.limbs)
-            if (limb != null && limb.bleedAmount > 2f) return true;
-        return false;
+        {
+            if (limb == null || limb.dismembered) continue;
+            var score = limb.bleedAmount * 10f + Mathf.Max(0f, 100f - limb.skinHealth);
+            if (limb.bleedAmount < FirstAidMinBleed &&
+                limb.skinHealth >= 100f - FirstAidMinSkinDamage)
+                continue;
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = limb;
+            }
+        }
+        return best;
     }
 
     private Item? FindBandage()
@@ -220,47 +263,61 @@ public sealed class CompanionBehavior : NpcBehaviorBase
         {
             if (!NpcBody.HoldingItem(i)) continue;
             var item = NpcBody.GetItem(i);
-            if (item != null && item.id == "bandage") return item;
+            if (item != null && item.id == "bandage" && item.condition > 0f)
+                return item;
         }
         return null;
     }
 
-    /// <summary>
-    /// 急救 Tick（仅非战斗状态 Follow/Idle 调用）。返回 true=本帧被急救逻辑接管。
-    /// 流程：判定需求 → 检查绷带 → 寻路接近 → 蹲下施放 2.5s → 结算（§5.2）。
-    /// </summary>
+    /// <summary>急救只处理一个真实肢体伤口，并沿用原生绷带的 2.5 秒施放与效果字段。</summary>
     private bool TickFirstAid(float dt, Body player)
     {
         if (_noBandageCooldown > 0f) _noBandageCooldown -= dt;
+        if (_firstAidCooldown > 0f) _firstAidCooldown -= dt;
 
-        // ── 施放中 ──
         if (_firstAidChannel >= 0f)
         {
-            var distC = Vector2.Distance(NpcBody.transform.position, player.transform.position);
-            if (distC > FirstAidApplyRange + 1.5f)
+            if (!player.alive || _firstAidTarget != player || _firstAidLimb == null ||
+                _firstAidLimb.dismembered ||
+                Vector2.Distance(NpcBody.transform.position, player.transform.position) > FirstAidApplyRange + 0.5f ||
+                TickSelfDefense())
             {
-                _firstAidChannel = -1f; // 玩家走开：中止（绷带已消耗不返还）
-                return false;
+                CancelFirstAid(FirstAidInterruptedCooldown, consumeProgress: true);
+                return true;
             }
+
             HasMoveTarget = false;
             NpcBody.moveDir = Vector2.zero;
             FaceTarget(player.transform.position);
             _firstAidChannel += dt;
+            var dose = Mathf.Min(BandageDosePerWrap,
+                BandageDosePerWrap * Mathf.Clamp01(_firstAidChannel / FirstAidChannelTime));
+            ApplyFirstAidProgress(_firstAidLimb, _firstAidBandage, dose - _firstAidAppliedDose);
+            _firstAidAppliedDose = dose;
             if (_firstAidChannel >= FirstAidChannelTime)
             {
-                _firstAidChannel = -1f;
-                ApplyFirstAid(player);
+                var treatedLimb = _firstAidLimb;
+                CancelFirstAid(FirstAidRetryCooldown);
+                if (treatedLimb != null) Affection++;
             }
             return true;
         }
 
-        // ── 触发判定：命令请求 或 自动（非战斗 + <15格 + 玩家重伤） ──
-        if (State is not (NpcState.Follow or NpcState.Idle)) return false;
+        if (State is not (NpcState.Follow or NpcState.Idle) || _firstAidCooldown > 0f || !player.alive)
+            return false;
+
+        var limbToTreat = FindInjuredLimb(player);
+        if (limbToTreat == null)
+        {
+            ClearFirstAidRequest();
+            return false;
+        }
         var dist = Vector2.Distance(NpcBody.transform.position, player.transform.position);
         if (dist > FirstAidTriggerRange) return false;
-        if (!FirstAidRequested && !PlayerNeedsFirstAid(player)) return false;
+        if (!FirstAidRequested && limbToTreat.bleedAmount < FirstAidMinBleed &&
+            limbToTreat.skinHealth >= 100f - FirstAidMinSkinDamage)
+            return false;
 
-        // ── 绷带检查：无绷带提示（驱动玩家"给予绷带"互动） ──
         var bandage = FindBandage();
         if (bandage == null)
         {
@@ -273,45 +330,37 @@ public sealed class CompanionBehavior : NpcBehaviorBase
             return false;
         }
 
-        // ── 接近玩家 ──
         if (dist > FirstAidApplyRange)
         {
+            if (IsHolding) return false;
             SetMoveTarget(player.transform.position);
             return true;
         }
 
-        // ── 开始施放：消耗绷带（condition 归零 → destroyAtZeroCondition 由
-        // Item.Update:136 自动销毁，与原生绷带消耗同机制） ──
-        bandage.condition = 0f;
+        _firstAidTarget = player;
+        _firstAidLimb = limbToTreat;
+        _firstAidBandage = bandage;
+        _firstAidAppliedDose = 0f;
         _firstAidChannel = 0f;
         Dialogue.OnEvent("firstaid");
         ClearFirstAidRequest();
         return true;
     }
 
-    /// <summary>
-    /// 急救结算：止血 + 疼痛缓解 + 阿片（§5.2）。
-    /// 字段与原生绷带 useLimbAction（Item.cs:246-255：skinHealAmount+30/bandageSlowAmount+45）
-    /// 及医疗站（MedStationScript.cs:47：opiateAmount+=30，急救取半量 15）对齐。
-    /// </summary>
-    private void ApplyFirstAid(Body player)
+    private static void ApplyFirstAidProgress(Limb? limb, Item? bandage, float dose)
     {
+        if (limb == null || bandage == null || dose <= 0f || bandage.condition <= 0f) return;
         try
         {
-            foreach (var limb in player.limbs)
-            {
-                if (limb == null) continue;
-                limb.bleedAmount = 0f;
-                limb.pain *= 0.4f;
-                limb.skinHealAmount += 30f;
-                limb.bandageSlowAmount += 45f;
-            }
-            // GetOrAddComponent 是游戏内部扩展（不在公开程序集），手写等价逻辑
-            var pk = player.GetComponent<Painkillers>();
-            if (pk == null) pk = player.gameObject.AddComponent<Painkillers>();
-            if (pk != null) pk.opiateAmount += 15f;
-            Sound.Play("bandage", player.transform.position);
-            Affection++; // 成功急救积累好感（P3）
+            var actualDose = Mathf.Min(dose, bandage.condition);
+            bandage.condition -= actualDose;
+            limb.skinHealAmount += actualDose * 30f;
+            limb.bandageSlowAmount += actualDose * 45f;
+            limb.pain = Mathf.Max(0f, limb.pain - actualDose * 60f);
+            limb.boneHealTimer -= actualDose * 20f;
+            limb.dislocationTimer -= actualDose * 20f;
+            if (limb.bleedAmount > 0f && limb.bandageSlowAmount > 0f)
+                limb.bleedAmount = Mathf.Min(limb.bleedAmount, 1f);
         }
         catch (System.Exception ex)
         {
@@ -329,11 +378,13 @@ public sealed class CompanionBehavior : NpcBehaviorBase
             return;
         }
 
-        // 战场急救优先于跟随/待命
-        if (TickFirstAid(dt, player)) return;
+        // 已开始的医疗任务先完成或由距离、死亡、威胁检查中断。
+        if (_firstAidChannel >= 0f && TickFirstAid(dt, player)) return;
 
-        // 自卫迎击（§5.4：威胁玩家/自身的动物与敌对 NPC）
+        // 活跃威胁优先于启动新的医疗任务。
         if (TickSelfDefense()) return;
+
+        if (TickFirstAid(dt, player)) return;
 
         // 待命模式：原地驻守，看向玩家（待命伙伴不追赶不传送，§5.1）
         if (IsHolding)

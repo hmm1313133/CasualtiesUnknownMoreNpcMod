@@ -33,34 +33,34 @@ public static class NpcCatalog
             spawnWeight: 4, minCount: 0, maxCount: 1,
             moveSpeed: 3.5f, detectionRange: 30f, attackRange: 3f, attackDamage: 12f, maxHealth: 100,
             enabled: true),
+        // 下列NPC类型还未完善暂时屏蔽
+        // new NpcDefinition(
+        //     "patrol_scout", I18n.Tr("npc.patrol_scout.name"),
+        //     NpcBehaviorType.Patrol, NpcFaction.Hostile,
+        //     spawnWeight: 10, minCount: 1, maxCount: 3,
+        //     moveSpeed: 4f, detectionRange: 30f, attackRange: 3f, attackDamage: 18f, maxHealth: 80,
+        //     enabled: false),
 
-        new NpcDefinition(
-            "patrol_scout", I18n.Tr("npc.patrol_scout.name"),
-            NpcBehaviorType.Patrol, NpcFaction.Hostile,
-            spawnWeight: 10, minCount: 1, maxCount: 3,
-            moveSpeed: 4f, detectionRange: 30f, attackRange: 3f, attackDamage: 18f, maxHealth: 80,
-            enabled: false),
+        // new NpcDefinition(
+        //     "guard_sentinel", I18n.Tr("npc.guard_sentinel.name"),
+        //     NpcBehaviorType.Guard, NpcFaction.Hostile,
+        //     spawnWeight: 8, minCount: 1, maxCount: 2,
+        //     moveSpeed: 2.5f, detectionRange: 25f, attackRange: 3f, attackDamage: 22f, maxHealth: 120,
+        //     enabled: false),
 
-        new NpcDefinition(
-            "guard_sentinel", I18n.Tr("npc.guard_sentinel.name"),
-            NpcBehaviorType.Guard, NpcFaction.Hostile,
-            spawnWeight: 8, minCount: 1, maxCount: 2,
-            moveSpeed: 2.5f, detectionRange: 25f, attackRange: 3f, attackDamage: 22f, maxHealth: 120,
-            enabled: false),
+        // new NpcDefinition(
+        //     "wanderer_drifter", I18n.Tr("npc.wanderer_drifter.name"),
+        //     NpcBehaviorType.Wander, NpcFaction.Neutral,
+        //     spawnWeight: 12, minCount: 1, maxCount: 4,
+        //     moveSpeed: 3f, detectionRange: 15f, attackRange: 2.5f, attackDamage: 10f, maxHealth: 60,
+        //     enabled: false),
 
-        new NpcDefinition(
-            "wanderer_drifter", I18n.Tr("npc.wanderer_drifter.name"),
-            NpcBehaviorType.Wander, NpcFaction.Neutral,
-            spawnWeight: 12, minCount: 1, maxCount: 4,
-            moveSpeed: 3f, detectionRange: 15f, attackRange: 2.5f, attackDamage: 10f, maxHealth: 60,
-            enabled: false),
-
-        new NpcDefinition(
-            "defensive_warden", I18n.Tr("npc.defensive_warden.name"),
-            NpcBehaviorType.Defensive, NpcFaction.Neutral,
-            spawnWeight: 7, minCount: 1, maxCount: 2,
-            moveSpeed: 2f, detectionRange: 18f, attackRange: 3f, attackDamage: 25f, maxHealth: 150,
-            enabled: false),
+        // new NpcDefinition(
+        //     "defensive_warden", I18n.Tr("npc.defensive_warden.name"),
+        //     NpcBehaviorType.Defensive, NpcFaction.Neutral,
+        //     spawnWeight: 7, minCount: 1, maxCount: 2,
+        //     moveSpeed: 2f, detectionRange: 18f, attackRange: 3f, attackDamage: 25f, maxHealth: 150,
+        //     enabled: false),
     };
 }
 
@@ -144,6 +144,44 @@ public sealed class NpcModConfig
         EnableDefensiveWarden = config.Bind(
             "NpcTypes", "EnableDefensiveWarden", false,
             "是否生成防御看守者（旧类型，默认关闭）。");
+
+        // ── 沙盒菜单：每类 NPC 生成参数覆盖（默认 -1=使用目录值；目录值已含 JSON 覆盖，配置项优先级更高） ──
+        foreach (var d in NpcCatalog.DefaultNpcs)
+        {
+            var k = d.Key;
+            _spawnWeightOverrides[k] = config.Bind(
+                "NpcTypes", $"{k}.SpawnWeight", -1,
+                $"{k} 的生成权重覆盖（0-100，-1=使用目录默认值）。");
+            _minCountOverrides[k] = config.Bind(
+                "NpcTypes", $"{k}.MinCount", -1,
+                $"{k} 的每次生成最少数量覆盖（-1=使用目录默认值）。");
+            _maxCountOverrides[k] = config.Bind(
+                "NpcTypes", $"{k}.MaxCount", -1,
+                $"{k} 的每次生成最多数量覆盖（-1=使用目录默认值）。");
+        }
+    }
+
+    private readonly Dictionary<string, ConfigEntry<int>> _spawnWeightOverrides = new();
+    private readonly Dictionary<string, ConfigEntry<int>> _minCountOverrides = new();
+    private readonly Dictionary<string, ConfigEntry<int>> _maxCountOverrides = new();
+
+    /// <summary>该类 NPC 的生效生成权重（配置覆盖 ≥0 时优先，否则目录/JSON 值）。</summary>
+    public int GetSpawnWeight(string key, int catalogDefault) =>
+        _spawnWeightOverrides.TryGetValue(key, out var e) && e.Value >= 0 ? e.Value : catalogDefault;
+
+    /// <summary>该类 NPC 的生效每次生成最少数量。</summary>
+    public int GetMinCount(string key, int catalogDefault) =>
+        _minCountOverrides.TryGetValue(key, out var e) && e.Value >= 0 ? e.Value : catalogDefault;
+
+    /// <summary>该类 NPC 的生效每次生成最多数量。</summary>
+    public int GetMaxCount(string key, int catalogDefault) =>
+        _maxCountOverrides.TryGetValue(key, out var e) && e.Value >= 0 ? e.Value : catalogDefault;
+
+    /// <summary>沙盒菜单用：设置权重覆盖（夹取 0-100；传 -1 恢复目录默认）。</summary>
+    public void SetSpawnWeightOverride(string key, int weight)
+    {
+        if (_spawnWeightOverrides.TryGetValue(key, out var e))
+            e.Value = weight < 0 ? -1 : Mathf.Clamp(weight, 0, 100);
     }
 
     /// <summary>按 key 查询某类 NPC 是否启用（BepInEx 配置覆盖目录默认）。</summary>
@@ -156,6 +194,18 @@ public sealed class NpcModConfig
         "wanderer_drifter" => EnableWandererDrifter.Value,
         "defensive_warden" => EnableDefensiveWarden.Value,
         _ => true,
+    };
+
+    /// <summary>按 key 取启用开关 ConfigEntry（沙盒菜单行内切换用；未知 key 返回 null）。</summary>
+    public ConfigEntry<bool>? GetEnableEntry(string key) => key switch
+    {
+        "raider" => EnableRaider,
+        "companion" => EnableCompanion,
+        "patrol_scout" => EnablePatrolScout,
+        "guard_sentinel" => EnableGuardSentinel,
+        "wanderer_drifter" => EnableWandererDrifter,
+        "defensive_warden" => EnableDefensiveWarden,
+        _ => null,
     };
 
     public ConfigEntry<bool> EnableMod { get; }
@@ -186,9 +236,10 @@ public sealed class NpcFramework
     private readonly ManualLogSource _log;
     private readonly NpcModConfig _config;
     private readonly bool _krokMpDetected;
-    private readonly NpcFeatureMode _effectiveMode;
     private readonly Random _random;
     private readonly IReadOnlyList<NpcDefinition> _catalog;
+    // JSON 覆盖中的 enabled 记录（key→enabled）：动态启用判定时优先于 BepInEx 配置（与构造期覆盖顺序一致）
+    private readonly Dictionary<string, bool> _jsonEnabledOverrides = new();
 
     public NpcFramework(ConfigFile config, ManualLogSource log)
     {
@@ -200,12 +251,12 @@ public sealed class NpcFramework
             .Select(d => d.WithEnabled(_config.IsNpcEnabled(d.Key)))
             .ToList();
         _catalog = ApplyJsonOverrides(_catalog);
-        _effectiveMode = ResolveEffectiveMode();
         _random = CreateRandom();
     }
 
     public bool KrokMpDetected => _krokMpDetected;
-    public NpcFeatureMode EffectiveMode => _effectiveMode;
+    // 动态解析：沙盒菜单运行时改 FeatureMode 即时生效
+    public NpcFeatureMode EffectiveMode => ResolveEffectiveMode();
     public IReadOnlyList<NpcDefinition> Catalog => _catalog;
     public NpcModConfig Config => _config;
 
@@ -213,7 +264,7 @@ public sealed class NpcFramework
     {
         NpcFrameworkApi.Register(this);
 
-        _log.LogInfo($"NPC framework initialized. KrokMP detected={KrokMpDetected}, effective mode={_effectiveMode}.");
+        _log.LogInfo($"NPC framework initialized. KrokMP detected={KrokMpDetected}, effective mode={EffectiveMode}.");
         _log.LogInfo($"Catalog NPCs available: {_catalog.Count}.");
         _log.LogInfo($"Compatibility summary: {DescribeCompatibility()}");
 
@@ -229,7 +280,7 @@ public sealed class NpcFramework
     {
         var worldSpawns = BuildWorldSpawns();
         var eventSpawns = BuildEventSpawns();
-        return new NpcSpawnPlan(_effectiveMode, worldSpawns, eventSpawns);
+        return new NpcSpawnPlan(EffectiveMode, worldSpawns, eventSpawns);
     }
 
     public IReadOnlyList<NpcSpawnRequest> BuildWorldSpawns()
@@ -266,16 +317,16 @@ public sealed class NpcFramework
 
     private bool IsFeatureEnabledForWorldSpawn()
     {
-        if (!_config.EnableMod.Value || _effectiveMode == NpcFeatureMode.Disabled)
+        if (!_config.EnableMod.Value || EffectiveMode == NpcFeatureMode.Disabled)
             return false;
-        return _effectiveMode == NpcFeatureMode.WorldSpawnOnly || _effectiveMode == NpcFeatureMode.Both;
+        return EffectiveMode == NpcFeatureMode.WorldSpawnOnly || EffectiveMode == NpcFeatureMode.Both;
     }
 
     private bool IsFeatureEnabledForEventSpawn()
     {
-        if (!_config.EnableMod.Value || _effectiveMode == NpcFeatureMode.Disabled)
+        if (!_config.EnableMod.Value || EffectiveMode == NpcFeatureMode.Disabled)
             return false;
-        return _effectiveMode == NpcFeatureMode.EventSpawnOnly || _effectiveMode == NpcFeatureMode.Both;
+        return EffectiveMode == NpcFeatureMode.EventSpawnOnly || EffectiveMode == NpcFeatureMode.Both;
     }
 
     private NpcFeatureMode ResolveEffectiveMode()
@@ -306,9 +357,18 @@ public sealed class NpcFramework
         return seed != 0 ? new Random(seed) : new Random(Environment.TickCount ^ GetHashCode());
     }
 
+    /// <summary>
+    /// 动态启用判定：JSON 覆盖的 enabled 优先（与构造期覆盖顺序一致），否则实时读 BepInEx 配置。
+    /// 沙盒菜单运行时切换 Enable* 即时生效。
+    /// </summary>
+    private bool IsEnabledDynamic(NpcDefinition d) =>
+        _jsonEnabledOverrides.TryGetValue(d.Key, out var jsonEnabled)
+            ? jsonEnabled
+            : _config.IsNpcEnabled(d.Key);
+
     private IReadOnlyList<NpcSpawnRequest> BuildRandomSpawnList(int minNpcs, int maxNpcs, string source)
     {
-        var usableCatalog = _catalog.Where(x => x.Enabled).ToList();
+        var usableCatalog = _catalog.Where(IsEnabledDynamic).ToList();
         if (usableCatalog.Count == 0 || maxNpcs <= 0)
             return Array.Empty<NpcSpawnRequest>();
 
@@ -319,9 +379,9 @@ public sealed class NpcFramework
         for (var i = 0; i < count && remaining.Count > 0; i++)
         {
             var chosen = PickWeighted(remaining);
-            var spawnCount = chosen.MinCount == chosen.MaxCount
-                ? chosen.MinCount
-                : _random.Next(chosen.MinCount, chosen.MaxCount + 1);
+            var minC = Math.Max(0, _config.GetMinCount(chosen.Key, chosen.MinCount));
+            var maxC = Math.Max(minC, _config.GetMaxCount(chosen.Key, chosen.MaxCount));
+            var spawnCount = minC == maxC ? minC : _random.Next(minC, maxC + 1);
 
             results.Add(new NpcSpawnRequest(chosen.Key, chosen.DisplayName, spawnCount, source));
 
@@ -336,13 +396,13 @@ public sealed class NpcFramework
     {
         var totalWeight = 0;
         for (var i = 0; i < items.Count; i++)
-            totalWeight += Math.Max(1, items[i].SpawnWeight);
+            totalWeight += Math.Max(1, _config.GetSpawnWeight(items[i].Key, items[i].SpawnWeight));
 
         var roll = _random.Next(1, totalWeight + 1);
         var accumulator = 0;
         for (var i = 0; i < items.Count; i++)
         {
-            accumulator += Math.Max(1, items[i].SpawnWeight);
+            accumulator += Math.Max(1, _config.GetSpawnWeight(items[i].Key, items[i].SpawnWeight));
             if (roll <= accumulator)
                 return items[i];
         }
@@ -392,6 +452,9 @@ public sealed class NpcFramework
                 var o = wrapper.npcs.FirstOrDefault(x => x.key == d.Key);
                 if (o == null) return d;
                 applied++;
+                // 记录 JSON 的 enabled 覆盖：动态启用判定时优先于 BepInEx 配置
+                if (o.enabled >= 0)
+                    _jsonEnabledOverrides[d.Key] = o.enabled == 1;
                 return d.WithOverrides(
                     o.enabled >= 0 ? o.enabled == 1 : null,
                     o.spawnWeight >= 0f ? (int)o.spawnWeight : null,
