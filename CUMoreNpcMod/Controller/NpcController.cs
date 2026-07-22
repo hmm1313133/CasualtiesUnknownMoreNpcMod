@@ -11,9 +11,9 @@ namespace CUMoreNpcMod.Controller;
 ///
 /// 架构变更（v0.3）：
 /// - Body创建：通过NpcEntityFactory从干净预制体克隆，不再直接复制玩家实时状态
-/// - 原生抑制：通过NpcNativeSuppressor(Harmony补丁)在源头跳过原生HandleBody/HandlePeriodicChecks等
+/// - 原生抑制：仅隔离玩家输入、UI、相机和全局状态副作用
 /// - 装备系统：通过NpcEquipment随机分配装备，不再硬编码climbingclaws
-/// - 生命模型：NPC使用简化生命值模型，不依赖原生血液循环/饥饿/口渴系统
+/// - 生命状态：Body + Limb 是唯一真相，控制器只观察状态并处理 AI 与死亡业务
 /// </summary>
 public sealed class NpcController : MonoBehaviour
 {
@@ -127,12 +127,15 @@ public sealed class NpcController : MonoBehaviour
     public string? SkinName { get; private set; }
 
     public bool IsAlive => Body != null && Body.alive;
+    internal NpcHealthSnapshot Health => NpcHealthState.Capture(Body);
 
-    // 简化生命模型
     private object? _krokNetBody;
+    private bool _wasAlive;
     private bool _deadHandled;
     private float _cleanupTimer;
+    private float _healthSyncTimer;
     private const float CorpseCleanupDelay = 30f;
+    private const float HealthSnapshotSyncInterval = 5f;
 
     // 站立维护
     private float _standRetryTimer;
@@ -145,6 +148,9 @@ public sealed class NpcController : MonoBehaviour
 
         // 从玩家复制基础移动参数
         CopyMoveParams();
+
+        // 血容量是原生生理输入，只在生成时按目录倍率初始化一次。
+        Body.bloodVolume = Mathf.Max(0f, Body.bloodVolume * Definition.BloodVolumeScale);
 
         // 强制站立
         ForceStand();
@@ -168,26 +174,27 @@ public sealed class NpcController : MonoBehaviour
         else
             Behavior.SetAnchor(spawn, def.DetectionRange);
         Behavior.OnSpawn();
+        _wasAlive = body.alive;
         _instances.Add(this);
     }
 
     /// <summary>
-    /// 从玩家Body复制移动参数（maxSpeed/jumpSpeed/moveForce）。
-    /// NpcEntityFactory创建的干净模板没有这些值。
+    /// 以玩家Body为运动基线，并应用目录速度倍率。
+    /// NpcEntityFactory创建的干净模板没有这些运动参数。
     /// </summary>
     private void CopyMoveParams()
     {
         var player = GetPlayerBody();
-        if (player != null)
+        if (player == null)
         {
-            Body.maxSpeed = player.maxSpeed;
-            Body.jumpSpeed = player.jumpSpeed;
-            Body.moveForce = player.moveForce;
+            // 专用服务器没有本地玩家；采用历史 3.0 的基线，而非把旧 moveSpeed 当绝对速度。
+            Body.maxSpeed = 3f * Definition.MoveSpeedMultiplier;
+            return;
         }
-        else
-        {
-            Body.maxSpeed = Definition.MoveSpeed;
-        }
+
+        Body.maxSpeed = player.maxSpeed * Definition.MoveSpeedMultiplier;
+        Body.jumpSpeed = player.jumpSpeed;
+        Body.moveForce = player.moveForce;
     }
 
     private void ForceStand()
@@ -196,37 +203,26 @@ public sealed class NpcController : MonoBehaviour
         catch (Exception ex) { Plugin.Log.LogWarning($"[NpcController] ForceStand failed: {ex.Message}"); }
     }
 
-    // ─── 简化生命模型 ───
+    // ─── 原生生命状态观察 ───
 
     /// <summary>
-    /// NPC被攻击时调用。简化伤害模型：直接扣血。
-    /// 原生Limb伤害由NpcEntityPatches处理，这里同步简化生命值。
+    /// 通知行为系统受到攻击。伤害与死亡状态由原生 Limb/Body 维护。
     /// </summary>
     public void OnHit()
     {
         Behavior?.OnHit();
-        CheckDeath();
     }
 
-    /// <summary>
-    /// 检查NPC是否应该死亡（基于limb状态）。
-    /// </summary>
-    private void CheckDeath()
+    private void ObserveAliveEdge()
     {
-        if (_deadHandled) return;
-
-        // 头部或下躯干被截肢 -> 立即死亡
-        if (Body.limbs[0] != null && Body.limbs[0].dismembered)
-            Body.brainHealth = 0f;
-        if (Body.limbs[2] != null && Body.limbs[2].dismembered)
-            Body.brainHealth = 0f;
-
-        // brainHealth <= 0 -> alive变为false（alive是只读属性: brainHealth > 0f）
-        // 失血/缺氧导致的brainHealth下降由HandleBody Postfix处理
-        if (Body.brainHealth <= 0f && Body.alive)
+        if (Body == null) return;
+        bool alive = Body.alive;
+        if (_wasAlive && !alive && !_deadHandled)
         {
-            Body.Ragdoll();
+            _deadHandled = true;
+            OnNpcDeath();
         }
+        _wasAlive = alive;
     }
 
     // ─── 主循环 ───
@@ -234,7 +230,7 @@ public sealed class NpcController : MonoBehaviour
     private void Update()
     {
         if (Body == null) { _instances.Remove(this); return; }
-        if (!Body.alive && !_deadHandled) { OnNpcDeath(); _deadHandled = true; }
+        ObserveAliveEdge();
 
         // 活体NPC维护
         if (Body.alive)
@@ -254,12 +250,20 @@ public sealed class NpcController : MonoBehaviour
                 _standRetryTimer = 0f;
             }
 
-            // 检查死亡条件
-            CheckDeath();
-
             // 行为Tick
             if (Body.conscious && Body.standing)
                 Behavior?.Tick(Time.deltaTime);
+
+            // KrokMP 已经在命中后立即同步；这里仅做低频完整快照补发，覆盖迟加入和丢包。
+            if (NpcKrokMpCompat.IsNetworkRunning && NpcKrokMpCompat.IsSpawnAuthority())
+            {
+                _healthSyncTimer += Time.deltaTime;
+                if (_healthSyncTimer >= HealthSnapshotSyncInterval)
+                {
+                    _healthSyncTimer = 0f;
+                    NpcKrokMpCompat.QueueBodyHealthSync(Body, force: true);
+                }
+            }
         }
 
         // 尸体清理
@@ -275,7 +279,8 @@ public sealed class NpcController : MonoBehaviour
         Plugin.Log.LogInfo($"NPC {Definition.Key} died at {Body.transform.position}");
         var p = GetPlayerBody();
         if (p != null && Vector2.Distance(Body.transform.position, p.transform.position) < 32f)
-            p.skills.AddExp(1, Definition.MaxHealth / 100f);
+            p.skills.AddExp(1, Definition.RewardScale);
+
 
         DropAllLoot();
     }
@@ -391,7 +396,12 @@ public sealed class NpcController : MonoBehaviour
         else Destroy(gameObject);
     }
 
-    private void OnDestroy() { _instances.Remove(this); }
+    private void OnDestroy()
+    {
+        NpcHealthState.Forget(Body);
+        _instances.Remove(this);
+    }
+
 
     /// <summary>
     /// v2架构: B4修复——巡逻点生成后验证可站立性（原圆周随机点可能直接落在实心岩层里，

@@ -411,8 +411,8 @@ public abstract class NpcBehaviorBase
     protected virtual bool ShouldFlee()
     {
         if (!FleeWhenLowHealth) return false;
-        var healthPercent = NpcBody.brainHealth / 100f;
-        return healthPercent < FleeHealthPercent;
+        var combatFitness = NpcHealthState.GetCombatFitness(NpcBody);
+        return combatFitness < FleeHealthPercent;
     }
 
     /// <summary>

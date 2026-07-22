@@ -1,7 +1,10 @@
 using System.Reflection;
+using CUMoreNpcMod.Controller;
 using CUMoreNpcMod.Core;
 using CUMoreNpcMod.Util;
 using HarmonyLib;
+using UnityEngine;
+
 
 namespace CUMoreNpcMod.Patches;
 
@@ -52,6 +55,19 @@ public static class NpcKrokMpClientPatches
                 harmony.Patch(NpcKrokMpCompat.TooltipMethod, prefix: prefix);
             }
 
+            if (NpcKrokMpCompat.ServerMeleeDamageMethod != null)
+            {
+                var meleePrefix = new HarmonyMethod(typeof(NpcKrokMpClientPatches).GetMethod(
+                    nameof(SuppressNpcClientMeleePrediction), BindingFlags.NonPublic | BindingFlags.Static));
+                meleePrefix.priority = Priority.First;
+                var observePrefix = new HarmonyMethod(typeof(NpcKrokMpClientPatches).GetMethod(
+                    nameof(ServerMeleeDamagePrefix), BindingFlags.NonPublic | BindingFlags.Static));
+                var meleePostfix = new HarmonyMethod(typeof(NpcKrokMpClientPatches).GetMethod(
+                    nameof(ServerMeleeDamagePostfix), BindingFlags.NonPublic | BindingFlags.Static));
+                harmony.Patch(NpcKrokMpCompat.ServerMeleeDamageMethod, prefix: meleePrefix, postfix: meleePostfix);
+                harmony.Patch(NpcKrokMpCompat.ServerMeleeDamageMethod, prefix: observePrefix);
+            }
+
             _applied = true;
             Plugin.Log.LogInfo("[NpcKrokMpClientPatches] Client patches applied (ApplyNameAndColor postfix, tooltip prefix).");
         }
@@ -100,6 +116,34 @@ public static class NpcKrokMpClientPatches
         {
             Plugin.Log.LogWarning($"[NpcKrokMpClientPatches] display name restore failed: {ex.Message}");
         }
+    }
+
+    // 客户端仍需运行 Body.Attack 以发送攻击意图；仅跳过其后 DoPVPMeleeDamage 的本地预测写入。
+    // 服务器会重放同一攻击并由 MedicalSync 返回权威生命状态。
+    private static bool SuppressNpcClientMeleePrediction(Limb target, ref float __result, ref Vector2 __5)
+    {
+        if (!NpcKrokMpCompat.IsNetworkClient || target == null || !NpcController.IsNpcBody(target.body))
+            return true;
+
+        __result = 0f;
+        __5 = Vector2.zero;
+        return false;
+    }
+
+    // KrokMP 的远程玩家近战在私有服务器接收器中直接调用 DoPVPMeleeDamage。
+    // 这里只保存前态并观察其已完成的权威写入；MedicalSync 已由 KrokMP 在调用方排队。
+    private static void ServerMeleeDamagePrefix(Limb target, out NpcDamageBridge.DamageStamp __state)
+    {
+        __state = NpcDamageBridge.CaptureNativeDamage(target != null ? target.body : null);
+    }
+
+    private static void ServerMeleeDamagePostfix(Body attacker, Limb target, NpcDamageBridge.DamageStamp __state)
+    {
+        if (target == null || !NpcController.IsNpcBody(target.body))
+            return;
+
+        NpcDamageBridge.ObserveAuthoritativeNativeDamage(target.body, __state, "krokmp-melee",
+            queueHealthSync: false, attackerInstanceId: attacker != null ? attacker.GetInstanceID() : 0);
     }
 
     // prefix(void DoMouseHoverTooltip(string tooltipName_text))：编码段兜底剥离（所有端生效）

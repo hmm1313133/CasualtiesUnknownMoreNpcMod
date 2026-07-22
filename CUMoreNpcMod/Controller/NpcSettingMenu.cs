@@ -892,11 +892,11 @@ public static class NpcSettingMenu
         nRt.anchoredPosition = new Vector2(10f, 0f);
         nRt.sizeDelta = new Vector2(150f, 32f);
 
-        var hp = npc.Body != null ? Mathf.RoundToInt(npc.Body.brainHealth) : 0;
+        var fitness = Mathf.RoundToInt(npc.Health.CombatFitness * 100f);
         var dist = player != null && npc.Body != null
             ? Mathf.RoundToInt(Vector2.Distance(npc.Body.transform.position, player.transform.position)) + "m"
             : "-";
-        var info = alive ? $"HP {hp} · {dist}" : $"{I18n.Tr("npc.setting.dead")} · {dist}";
+        var info = alive ? $"FIT {fitness}% · {dist}" : $"{I18n.Tr("npc.setting.dead")} · {dist}";
         var infoTmp = MakeText(rt, info, 13f, alive ? TextSub : Red, TextAlignmentOptions.MidlineRight);
         var iRt = infoTmp.rectTransform;
         iRt.anchorMin = iRt.anchorMax = new Vector2(1f, 0.5f);

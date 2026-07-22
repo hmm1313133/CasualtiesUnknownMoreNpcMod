@@ -8,16 +8,16 @@ using UnityEngine;
 namespace CUMoreNpcMod.Patches;
 
 /// <summary>
-/// 原生逻辑抑制器：通过Harmony Prefix补丁，对NPC Body跳过游戏原生的
-/// 健康/温度/辐射/周期检查/视觉/音效等系统，避免原生逻辑干扰NPC行为。
+/// 原生逻辑抑制器：健康和生理循环保持原生执行；仅通过 Harmony 补丁抑制会把
+/// NPC 当作本地玩家处理的音效、视觉和输入副作用。
 ///
 /// 原生Body.Update()每帧调用以下方法：
-///   HandleVariableUpdates  - 保留（计时器更新，attackCooldown/jumpCooldown等）
-///   HandleBody             - 保留（失血/疼痛/休克/意识/Ragdoll），Postfix补充外出血+凝血
-///   HandleBodyTemperature   - 跳过（温度模拟）
+///   HandleVariableUpdates   - 保留（计时器更新，attackCooldown/jumpCooldown等）
+///   HandleBody              - 保留（失血/疼痛/休克/意识/Ragdoll）
+///   HandleBodyTemperature   - 保留（温度、湿度与热伤害）
 ///   HandleDogWaterShaking   - 跳过（视觉效果）
-///   HandleRadiationSickness - 跳过（辐射病）
-///   HandlePeriodicChecks    - 跳过但设置关键移动参数（否则legSpeedMult=0）
+///   HandleRadiationSickness - 保留（辐射病）
+///   HandlePeriodicChecks    - 保留；仅屏蔽脑损伤的玩家 UI、输入、掉物和协程分支
 ///   HandleGroundedState     - 保留（地面检测，NPC移动依赖）
 ///   HandlePhysics           - 保留（物理/crouch检测，NPC移动依赖）
 ///   HandleVisuals           - 保留（动画驱动/朝向翻转，对NPC原生运行，无对应补丁）
@@ -28,7 +28,7 @@ namespace CUMoreNpcMod.Patches;
 /// - Stand() Postfix: standLerpTime=1f（Stand设置0导致actualMaxSpeed=0，NPC无法水平移动）
 /// - Start() Prefix: 创建bodyAffect（否则Jump/HandlePhysics中NRE）
 ///
-/// NPC的生命值/死亡由NpcController自行管理（简化模型）。
+/// NPC生命与死亡由原生 Body/Limb 维护；NpcController仅观察并处理AI和死亡后业务。
 /// </summary>
 public static class NpcNativeSuppressor
 {
@@ -37,6 +37,7 @@ public static class NpcNativeSuppressor
     private static PropertyInfo? _bleedingSpeedMultProp;
     private static PropertyInfo? _bleedClottingSpeedProp;
     private static PropertyInfo? _thirstBloodPressureProp;
+    [System.ThreadStatic] private static bool _isNpcPeriodicCheck;
 
     // ─── 蹲下请求（由NpcPathFollower设置） ───
     // 路径跟随器在执行Crouch动作时将Body加入此集合，
@@ -61,10 +62,12 @@ public static class NpcNativeSuppressor
         body.GetComponent<NpcController>() != null ||
         body.GetComponent<NpcEntityFactory.NpcMarker>() != null);
 
+    private static bool IsRemoteNetworkNpc(Body body) => IsNpc(body) && NpcKrokMpCompat.IsNetworkClient;
+
     /// <summary>
-    /// 通过反射设置原生HandlePeriodicChecks中管理但被跳过的关键属性（均为private set）。
-    /// 对照原生Awake() + Start() + HandlePeriodicChecks()初始化的所有属性。
-    /// 不设置会导致严重的系统故障：
+    /// 在 NPC Start 时写入原生周期检查的首个派生值（均为 private set）。
+    /// 首次原生 HandlePeriodicChecks 执行后，这些字段完全由原生逻辑接管。
+    /// 不初始化会导致首秒内出现严重系统故障：
     /// - currentTemperatureMovementMult=0 -> legSpeedMult=0 -> 无法移动
     /// - currentWeightMovementMult=0 -> legSpeedMult=0 -> 无法移动
     /// - bleedingSpeedMultiplier=0 -> bleedSpeedMult=0 -> 外出血不扣血
@@ -84,10 +87,22 @@ public static class NpcNativeSuppressor
         if (_thirstBloodPressureProp == null)
             _thirstBloodPressureProp = typeof(Body).GetProperty("thirstBloodPressure");
 
-        _currentTempMoveMultProp?.SetValue(body, 1f);
-        _currentWeightMoveMultProp?.SetValue(body, 1f);
-        _bleedingSpeedMultProp?.SetValue(body, 1f);
-        _bleedClottingSpeedProp?.SetValue(body, 0.025f);
+        float temperatureMovement = body.temperatureMovementCurve != null
+            ? body.temperatureMovementCurve.Evaluate(body.temperature)
+            : 1f;
+        float weightMovement = body.weightMovementCurve != null
+            ? body.weightMovementCurve.Evaluate(body.weightOffset)
+            : 1f;
+        _currentTempMoveMultProp?.SetValue(body, temperatureMovement);
+        _currentWeightMoveMultProp?.SetValue(body, weightMovement);
+
+        // 原生周期检查会在一秒内重算这些派生值；这里仅保证 NPC 激活后的首秒状态可用。
+        float viscosityFactor = Mathf.InverseLerp(-100f, 0f, body.bloodViscosity);
+        float clottingSpeed = 0.025f * viscosityFactor * Mathf.Clamp01(1f - body.venomCurrent / 20f);
+        float bleedingSpeed = (0.01f + (1f - viscosityFactor) * 0.01f)
+            * WorldGeneration.GetRunSettingFloat("bleedrate");
+        _bleedingSpeedMultProp?.SetValue(body, bleedingSpeed);
+        _bleedClottingSpeedProp?.SetValue(body, clottingSpeed);
         _thirstBloodPressureProp?.SetValue(body, 1f);
         body.overEncumberance = 0f;
     }
@@ -146,9 +161,33 @@ public static class NpcNativeSuppressor
 
     // ─── 完全跳过的原生方法 ───
 
+    [HarmonyPatch(typeof(Limb), "Update")]
+    public static class Limb_Update_Patch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(Limb __instance) => __instance.body == null || !IsRemoteNetworkNpc(__instance.body);
+    }
+
+    [HarmonyPatch(typeof(Body), "HandleBodyTemperature")]
+    public static class HandleBodyTemperature_Patch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(Body __instance) => !IsRemoteNetworkNpc(__instance);
+    }
+
+    [HarmonyPatch(typeof(Body), "HandleRadiationSickness")]
+    public static class HandleRadiationSickness_Patch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(Body __instance) => !IsRemoteNetworkNpc(__instance);
+    }
+
     [HarmonyPatch(typeof(Body), nameof(Body.HandleCirculation))]
     public static class HandleCirculation_Patch
     {
+        [HarmonyPrefix]
+        public static bool Prefix(Body __instance) => !IsRemoteNetworkNpc(__instance);
+
         // 放行原生HandleCirculation，让NPC享受完整的血液循环：
         // bloodOxygen/bloodPressure/heartRate/brainHealth 全部由原生系统管理。
 
@@ -162,35 +201,39 @@ public static class NpcNativeSuppressor
         }
     }
 
-    [HarmonyPatch(typeof(Body), "HandleBodyTemperature")]
-    public static class HandleBodyTemperature_Patch
-    {
-        [HarmonyPrefix]
-        public static bool Prefix(Body __instance) => !IsNpc(__instance);
-    }
-
-    [HarmonyPatch(typeof(Body), "HandleRadiationSickness")]
-    public static class HandleRadiationSickness_Patch
-    {
-        [HarmonyPrefix]
-        public static bool Prefix(Body __instance) => !IsNpc(__instance);
-    }
-
     /// <summary>
-    /// HandlePeriodicChecks管理饥饿/口渴/超重/脑损伤掉物等。
-    /// 对NPC完全跳过，但必须先设置关键移动参数：
-    /// - currentTemperatureMovementMult（默认0f -> legSpeedMult=0 -> 无法移动）
-    /// - currentWeightMovementMult
-    /// - overEncumberance
+    /// 原生周期检查负责血压、凝血、免疫、感染、栓塞、卒中、负重和装备派生值。
+    /// NPC 完整放行这些机制，但原生脑损伤特效分支会访问本地 PlayerCamera、反转输入、
+    /// 丢弃装备并启动玩家协程，因此只在该调用作用域内关闭 braindamagefx。
     /// </summary>
     [HarmonyPatch(typeof(Body), "HandlePeriodicChecks")]
     public static class HandlePeriodicChecks_Patch
     {
+
         [HarmonyPrefix]
         public static bool Prefix(Body __instance)
         {
-            if (!IsNpc(__instance)) return true;
-            EnsureMoveMults(__instance);
+            _isNpcPeriodicCheck = IsNpc(__instance);
+            return !IsRemoteNetworkNpc(__instance);
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer()
+        {
+            _isNpcPeriodicCheck = false;
+        }
+    }
+
+    [HarmonyPatch(typeof(WorldGeneration), nameof(WorldGeneration.GetRunSettingBool))]
+    public static class PeriodicRunSetting_Patch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(string key, ref bool __result)
+        {
+            if (!_isNpcPeriodicCheck || key != "braindamagefx")
+                return true;
+
+            __result = false;
             return false;
         }
     }
@@ -230,20 +273,21 @@ public static class NpcNativeSuppressor
     [HarmonyPatch(typeof(Body), "HandleBody")]
     public static class HandleBody_Patch
     {
+        [HarmonyPrefix]
+        public static bool Prefix(Body __instance) => !IsRemoteNetworkNpc(__instance);
+
         [HarmonyPostfix]
         public static void Postfix(Body __instance)
         {
-            if (!IsNpc(__instance)) return;
+            if (!IsNpc(__instance) || IsRemoteNetworkNpc(__instance)) return;
             if (!__instance.alive) return;
 
-            // ── 防止饥饿/脱水/疲劳（HandleBody会衰减这些值） ──
+            // NPC 不参与补给行为，因此只维持其无补给基线；耐力和负重必须继续由原生循环管理。
             __instance.hunger = 100f;
             __instance.thirst = 100f;
             __instance.energy = 100f;
-            __instance.stamina = Mathf.Max(__instance.stamina, 70f);
-            __instance.weightOffset = 0f;
 
-            // ── 阻止"回光返照"（TryLastStand会恢复brainHealth到75-90） ──
+            // NPC 不应触发玩家专属的回光返照恢复路径。
             __instance.triedRollingLastStand = true;
         }
     }

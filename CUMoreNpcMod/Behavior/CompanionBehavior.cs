@@ -229,8 +229,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase
         var dist = Vector2.Distance(npcPos, target.Position);
         if (dist > EngageRange) return false;
 
-        // 低血逃向玩家身后（§5.4）
-        if (NpcBody.brainHealth < FleeToPlayerHp)
+        // 战斗能力过低时逃向玩家身后（§5.4）
+        if (NpcHealthState.Capture(NpcBody).CombatFitness < FleeToPlayerHp / 100f)
         {
             var player = PlayerCamera.main?.body;
             if (player != null && player.alive)
@@ -429,7 +429,13 @@ public sealed class CompanionBehavior : NpcBehaviorBase
             {
                 try
                 {
+                    if (!NpcKrokMpCompat.IsSpawnAuthority())
+                    {
+                        CancelRescue(RescueRetryCooldown);
+                        return true;
+                    }
                     _rescueFluid.Inject(_rescueLimb, RescueInfusionMl);
+                    NpcKrokMpCompat.QueueBodyHealthSync(_rescueLimb.body);
                     Sound.Play("syringe", player.transform.position);
                     Affection++;
                 }
@@ -474,7 +480,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase
 
     private static void ApplyFirstAidProgress(Limb? limb, Item? bandage, float dose)
     {
-        if (limb == null || bandage == null || dose <= 0f || bandage.condition <= 0f) return;
+        if (limb == null || bandage == null || dose <= 0f || bandage.condition <= 0f ||
+            !NpcKrokMpCompat.IsSpawnAuthority()) return;
         try
         {
             var actualDose = Mathf.Min(dose, bandage.condition);
@@ -486,6 +493,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase
             limb.dislocationTimer -= actualDose * 20f;
             if (limb.bleedAmount > 0f && limb.bandageSlowAmount > 0f)
                 limb.bleedAmount = Mathf.Min(limb.bleedAmount, 1f);
+            NpcKrokMpCompat.QueueBodyHealthSync(limb.body);
+
         }
         catch (System.Exception ex)
         {

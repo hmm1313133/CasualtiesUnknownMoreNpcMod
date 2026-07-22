@@ -366,6 +366,7 @@ public sealed class NpcCombatHandler
     /// </summary>
     public bool TryShoot(Vector2 targetPos, float targetSpeed = 0f)
     {
+        if (!NpcKrokMpCompat.IsSpawnAuthority()) return false;
         if (_outOfAmmo) return false;
         var gun = GetHeldGun();
         if (gun == null) return false;
@@ -412,6 +413,8 @@ public sealed class NpcCombatHandler
         if (item != null)
             item.condition -= gun.conditionLossPerShot * 0.01f; // 与原生 Fire:263 一致
 
+        var targetBody = FindShotTarget(firePos, dir);
+        var damageBefore = NpcDamageBridge.CaptureNativeDamage(targetBody);
         TurretScript.Shoot(new FireInfo
         {
             pos = firePos,
@@ -424,6 +427,9 @@ public sealed class NpcCombatHandler
             forceHead = false, // §7 风险2：爆头由射线自然命中决定
             playerDamageMultiplier = GunDamageMultiplier,
         });
+
+        if (targetBody != null)
+            NpcDamageBridge.CompleteNativeDamage(_npcBody, targetBody, damageBefore, "gunshot");
 
         if (gun.fireSound != null)
             Sound.Play(gun.fireSound, firePos, twoDimensional: false, pitchShift: false);
@@ -441,6 +447,19 @@ public sealed class NpcCombatHandler
         return true;
     }
 
+    private Body? FindShotTarget(Vector2 origin, Vector2 direction)
+    {
+        foreach (var hit in Physics2D.RaycastAll(origin, direction, 200f,
+                     LayerMask.GetMask("Ground", "Body", "Limb", "Descriptor")))
+        {
+            if (hit.transform == _npcBody.transform) continue;
+            if (hit.collider != null && hit.collider.gameObject.layer == 6) break;
+            if (Utils.GetBody(hit.transform.gameObject, out var body) && body != _npcBody)
+                return body;
+        }
+        return null;
+    }
+
     /// <summary>清零换弹开始事件（行为层播完台词后调用）。</summary>
     public void ClearReloadStarted() => ReloadStarted = false;
 
@@ -452,7 +471,8 @@ public sealed class NpcCombatHandler
     /// </summary>
     public bool TryAttack(Body target)
     {
-        if (!CanAttack || target == null || !target.alive) return false;
+        if (!NpcKrokMpCompat.IsSpawnAuthority()) return false;
+        if (!CanAttack || target == null || !target.alive || !NpcHealthState.Capture(_npcBody).CanFight) return false;
 
         var dist = Vector2.Distance(_npcBody.transform.position, target.transform.position);
         if (dist > _attackRange) return false;
@@ -480,23 +500,26 @@ public sealed class NpcCombatHandler
             unarmed = true,
         };
 
-        try
+        if (!NpcKrokMpCompat.IsDedicatedServer)
         {
-            _npcBody.Attack(atk, 0);
-        }
-        catch (System.Exception ex)
-        {
-            Plugin.Log.LogWarning($"[NpcCombat] Attack anim failed: {ex.Message}");
+            try
+            {
+                _npcBody.Attack(atk, 0);
+            }
+            catch (System.Exception ex)
+            {
+                Plugin.Log.LogWarning($"[NpcCombat] Attack anim failed: {ex.Message}");
+            }
         }
 
-        // 直接对目标limb造成伤害（原生Attack不检测Body limb碰撞）
+        // NPC 攻击由服务器或单机权威端通过桥接结算一次；纯客户端不会写生命字段。
         try
         {
-            DamageTargetLimbs(target, atk);
+            NpcDamageBridge.TryApplyMeleeHit(_npcBody, target, atk);
         }
         catch (System.Exception ex)
         {
-            Plugin.Log.LogWarning($"[NpcCombat] DamageTargetLimbs failed: {ex.Message}");
+            Plugin.Log.LogWarning($"[NpcCombat] melee damage failed: {ex.Message}");
         }
 
         return true;
@@ -509,6 +532,7 @@ public sealed class NpcCombatHandler
     /// </summary>
     public bool TryAttackAnimal(BuildingEntity animal)
     {
+        if (!NpcKrokMpCompat.IsSpawnAuthority()) return false;
         if (!CanAttack || !NpcTargeting.IsAnimalAlive(animal)) return false;
 
         var dist = Vector2.Distance(_npcBody.transform.position, animal.transform.position);
@@ -536,13 +560,16 @@ public sealed class NpcCombatHandler
             unarmed = true,
         };
 
-        try
+        if (!NpcKrokMpCompat.IsDedicatedServer)
         {
-            _npcBody.Attack(atk, 0);
-        }
-        catch (System.Exception ex)
-        {
-            Plugin.Log.LogWarning($"[NpcCombat] Attack anim failed: {ex.Message}");
+            try
+            {
+                _npcBody.Attack(atk, 0);
+            }
+            catch (System.Exception ex)
+            {
+                Plugin.Log.LogWarning($"[NpcCombat] Attack anim failed: {ex.Message}");
+            }
         }
 
         try
@@ -557,40 +584,7 @@ public sealed class NpcCombatHandler
         return true;
     }
 
-    /// <summary>
-    /// 通过射线检测命中目标的limb并造成伤害。
-    /// 逻辑与NpcEntityPatches.Body_Attack_Patch一致（玩家攻击NPC的镜像实现）。
-    /// </summary>
-    private void DamageTargetLimbs(Body target, AttackInfo atk)
-    {
-        var origin = (Vector2)_npcBody.limbs[1].transform.position;
-        var dir = ((Vector2)_npcBody.targetLookPos - origin).normalized;
-        if (dir == Vector2.zero) return;
 
-        var hits = Physics2D.RaycastAll(origin, dir, atk.distance);
-        foreach (var hit in hits)
-        {
-            if (hit.transform == _npcBody.transform) continue;
-            if (!Utils.GetBody(hit.transform.gameObject, out var hitBody)) continue;
-            if (hitBody != target) continue;
-            if (!hitBody.alive) continue;
-
-            var limb = Body.LimbFromObject(hit.transform.gameObject, hit.point);
-            if (limb == null) continue;
-
-            var armor = limb.GetArmorReduction();
-            limb.DamageWearables(0.4f);
-            limb.skinHealth -= atk.damage * 0.6f / armor;
-            limb.muscleHealth -= atk.damage * 0.6f / armor;
-            limb.pain += atk.damage * 0.4f / armor;
-            limb.bleedAmount += atk.damage * 0.15f / armor;
-            hitBody.adrenaline += 50f;
-            target.Ragdoll();
-
-            Sound.Play("gore3", target.transform.position);
-            break;
-        }
-    }
 }
 
 /// <summary>

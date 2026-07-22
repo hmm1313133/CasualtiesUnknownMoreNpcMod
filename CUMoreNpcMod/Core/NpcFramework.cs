@@ -420,10 +420,16 @@ public sealed class NpcFramework
         public float spawnWeight = -1f;   // 负数=不覆盖
         public int minCount = -1;
         public int maxCount = -1;
-        public float moveSpeed = -1f;
+        public float moveSpeed = -1f; // legacy absolute speed (base 3.0)
+        public float moveSpeedMultiplier = -1f;
         public float detectionRange = -1f;
         public float attackDamage = -1f;
-        public float maxHealth = -1f;
+        public float maxHealth = -1f; // legacy reward-scale source
+        public float rewardScale = -1f;
+        public float bleedResistance = -1f;
+        public float painResistance = -1f;
+        public float brainDamageResistance = -1f;
+        public float bloodVolumeScale = -1f;
     }
 
     [Serializable]
@@ -446,6 +452,11 @@ public sealed class NpcFramework
             var wrapper = JsonUtility.FromJson<NpcCatalogOverride>(File.ReadAllText(path));
             if (wrapper?.npcs == null) return catalog;
 
+            if (wrapper.npcs.Any(x => x.moveSpeed >= 0f || x.maxHealth >= 0f))
+                _log?.LogWarning(
+                    "[NPC] JSON 使用旧字段 moveSpeed/maxHealth；请迁移为 moveSpeedMultiplier/rewardScale。" +
+                    "旧值仍兼容，换算为 moveSpeed / 3.0 与 maxHealth / 100.0。");
+
             var applied = 0;
             var result = catalog.Select(d =>
             {
@@ -463,7 +474,13 @@ public sealed class NpcFramework
                     o.moveSpeed >= 0f ? o.moveSpeed : null,
                     o.detectionRange >= 0f ? o.detectionRange : null,
                     o.attackDamage >= 0f ? o.attackDamage : null,
-                    o.maxHealth >= 0f ? (int)o.maxHealth : null);
+                    o.maxHealth >= 0f ? (int)o.maxHealth : null,
+                    o.moveSpeedMultiplier >= 0f ? o.moveSpeedMultiplier : null,
+                    o.rewardScale >= 0f ? o.rewardScale : null,
+                    o.bleedResistance >= 0f ? o.bleedResistance : null,
+                    o.painResistance >= 0f ? o.painResistance : null,
+                    o.brainDamageResistance >= 0f ? o.brainDamageResistance : null,
+                    o.bloodVolumeScale >= 0f ? o.bloodVolumeScale : null);
             }).ToList();
 
             if (applied > 0)

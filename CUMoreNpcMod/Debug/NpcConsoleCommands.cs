@@ -154,8 +154,8 @@ public static class NpcConsoleCommands
         var lines = NpcController.Instances.Select(n =>
         {
             var pos = n.Body != null ? (Vector2)n.Body.transform.position : Vector2.zero;
-            var hp = n.Body != null ? Mathf.RoundToInt(n.Body.brainHealth) : 0;
-            return $"{n.Definition.Key} hp={hp} pos=({pos.x:F0},{pos.y:F0}) alive={n.IsAlive}";
+            var fitness = Mathf.RoundToInt(NpcHealthState.Capture(n.Body).CombatFitness * 100f);
+            return $"{n.Definition.Key} fitness={fitness}% pos=({pos.x:F0},{pos.y:F0}) alive={n.IsAlive}";
         });
         Echo($"Active NPCs ({NpcController.Count}):\n" + string.Join("\n", lines));
     }

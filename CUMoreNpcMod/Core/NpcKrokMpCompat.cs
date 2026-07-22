@@ -36,6 +36,9 @@ public static class NpcKrokMpCompat
     private static PropertyInfo? _netBodyProp;         // NetBody.body
     private static FieldInfo? _allLivingPlayersField;  // NetPlayer.AllLivingPlayers
     private static FieldInfo? _netPlayerBodyField;     // NetPlayer.body
+    private static MethodInfo? _queueHealthSyncMethod; // MedicalSync.Server_QueueSendCharacterHealth(NetBody, bool)
+
+    internal static MethodInfo? ServerMeleeDamageMethod { get; private set; }
 
     /// <summary>KrokMP 程序集存在且核心类型已解析。</summary>
     public static bool Available { get; private set; }
@@ -77,6 +80,8 @@ public static class NpcKrokMpCompat
             var netType = asm.GetType("KrokoshaCasualtiesMP.Net");
             var netBodyType = asm.GetType("KrokoshaCasualtiesMP.NetBody");
             var netPlayerType = asm.GetType("KrokoshaCasualtiesMP.NetPlayer");
+            var medicalSyncType = asm.GetType("KrokoshaCasualtiesMP.MedicalSync");
+            var attackPatchType = asm.GetType("KrokoshaCasualtiesMP.Body_Attack_MultiplayerPatch");
 
             if (netType != null)
             {
@@ -104,12 +109,22 @@ public static class NpcKrokMpCompat
                 _netPlayerBodyField = netPlayerType.GetField("body", BindingFlags.Public | BindingFlags.Instance);
             }
 
+            if (medicalSyncType != null && netBodyType != null)
+                _queueHealthSyncMethod = medicalSyncType.GetMethod(
+                    "Server_QueueSendCharacterHealth", PublicStatic, null, new[] { netBodyType, typeof(bool) }, null);
+
+            ServerMeleeDamageMethod = attackPatchType?.GetMethod(
+                "DoPVPMeleeDamage", PublicStatic, null,
+                new[] { typeof(Body), typeof(Limb), typeof(AttackInfo), typeof(float), typeof(Item), typeof(Vector2).MakeByRefType() },
+                null);
+
             Available = _createNpcMethod != null && _netBodyProp != null;
             Plugin.Log.LogInfo(
                 $"[NpcKrokMpCompat] KrokMP detected. Available={Available}, " +
                 $"Net=({(_networkRunningField != null ? "running" : "-")},{(_isActiveServerMethod != null ? "auth" : "-")},{(_isWorldGeneratedMethod != null ? "worldgen" : "-")}), " +
                 $"NetBody=({(_createNpcMethod != null ? "create" : "-")},{(_destroyNpcMethod != null ? "destroy" : "-")}), " +
-                $"NetPlayer=({(_allLivingPlayersField != null ? "list" : "-")})");
+                $"NetPlayer=({(_allLivingPlayersField != null ? "list" : "-")}), " +
+                $"Damage=({(ServerMeleeDamageMethod != null ? "melee" : "-")},{(_queueHealthSyncMethod != null ? "health" : "-")})");
         }
         catch (Exception ex)
         {
@@ -233,6 +248,26 @@ public static class NpcKrokMpCompat
             Plugin.Log.LogWarning($"[NpcKrokMpCompat] CreateNewNPC failed: {ex.Message}");
             return null;
         }
+    }
+
+    /// <summary>
+    /// 将服务器端已写入的 NPC 原生生命状态同步给 KrokMP 客户端。单机或纯客户端不执行。
+    /// </summary>
+    public static void QueueNpcHealthSync(object? netBody, bool force = true)
+    {
+        if (netBody == null || !IsNetworkRunning || !IsSpawnAuthority() || _queueHealthSyncMethod == null)
+            return;
+
+        try { _queueHealthSyncMethod.Invoke(null, new object[] { netBody, force }); }
+        catch (Exception ex) { Plugin.Log.LogWarning($"[NpcKrokMpCompat] Health sync failed: {ex.Message}"); }
+    }
+
+    /// <summary>从 Body 解析其 NetBody，并在服务器端请求生命同步。</summary>
+    public static void QueueBodyHealthSync(Body? body, bool force = true)
+    {
+        if (body == null || NetBodyType == null)
+            return;
+        QueueNpcHealthSync(body.GetComponent(NetBodyType), force);
     }
 
     /// <summary>从 NetBody 对象取游戏 Body。</summary>

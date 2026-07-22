@@ -81,19 +81,20 @@ public sealed class RaiderBehavior : NpcBehaviorBase
     /// </summary>
     protected override bool ShouldFlee()
     {
-        var hp = NpcBody.brainHealth / 100f;
-        if (!_fleeDecided && hp < FleeHealthPercent)
+        var fitness = NpcHealthState.GetCombatFitness(NpcBody);
+        if (!_fleeDecided && fitness < FleeHealthPercent)
         {
             _fleeDecided = true;
             _fleeChosen = _rng.NextDouble() < (_depth >= 3 ? 0.35 : 0.7);
         }
-        if (_fleeChosen && hp < FleeHealthPercent)
+        if (_fleeChosen && fitness < FleeHealthPercent)
             return true;
 
         if (Combat.OutOfAmmo)
         {
             var player = PlayerCamera.main?.body;
-            if (player != null && player.alive && player.brainHealth > NpcBody.brainHealth * 1.3f)
+            if (player != null && player.alive &&
+                NpcHealthState.GetCombatFitness(player) > fitness * 1.3f)
                 return true;
         }
         return false;
@@ -131,8 +132,8 @@ public sealed class RaiderBehavior : NpcBehaviorBase
         }
 
         if (_surrenderRolled) return false;
-        var hp = NpcBody.brainHealth / 100f;
-        if (hp >= 0.2f) return false;
+        if (!NpcHealthState.Capture(NpcBody).ShouldSurrender) return false;
+
 
         _surrenderRolled = true;
         if (_depth >= 3 || _rng.NextDouble() >= 0.15) return false; // 深层老兵不投降

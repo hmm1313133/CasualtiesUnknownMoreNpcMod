@@ -361,7 +361,7 @@ public static class NpcEntityFactory
         body.antidepressantHappiness = 0f; // 抗抑郁药效果
 
         // ── 免疫/爪（之前遗漏） ──
-        body.curImmunityMult = 1f;       // HandlePeriodicChecks设置，NPC跳过该方法
+        body.curImmunityMult = 1f;       // 生成初值；后续由已放行的 HandlePeriodicChecks 接管
         body.clawHealth = 100f;
         body.clawRegrowTime = 0f;
 

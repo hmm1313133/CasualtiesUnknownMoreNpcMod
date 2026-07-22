@@ -1,4 +1,7 @@
+using System.Collections.Generic;
+using System.Reflection.Emit;
 using CUMoreNpcMod.Controller;
+using CUMoreNpcMod.Core;
 using CUMoreNpcMod.Util;
 using HarmonyLib;
 using UnityEngine;
@@ -36,42 +39,37 @@ public static class NpcEntityPatches
     [HarmonyPatch(typeof(Body), nameof(Body.Attack))]
     public static class Body_Attack_Patch
     {
-        [HarmonyPostfix]
-        public static void Postfix(Body __instance, AttackInfo atk)
+        [HarmonyPrefix]
+        public static void Prefix(Body __instance, out bool __state)
         {
-            if (PlayerCamera.main == null || __instance != PlayerCamera.main.body) return;
+            __state = PlayerCamera.main != null
+                && __instance == PlayerCamera.main.body
+                && __instance.conscious
+                && __instance.attackCooldown <= 0f
+                && NpcKrokMpCompat.IsSpawnAuthority();
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(Body __instance, AttackInfo atk, bool __state)
+        {
+            // 原生 Attack 未处理 NPC 肢体；统一服务负责射线阻挡、伤口和一次通知。
+            if (!__state || __instance.limbs == null || __instance.limbs.Length <= 1) return;
 
             var origin = (Vector2)__instance.limbs[1].transform.position;
             var dir = ((Vector2)__instance.targetLookPos - origin).normalized;
             if (dir == Vector2.zero) return;
-
-            var hits = Physics2D.RaycastAll(origin, dir, atk.distance);
-            foreach (var hit in hits)
+            foreach (var hit in Physics2D.RaycastAll(origin, dir, atk.distance))
             {
                 if (hit.transform == __instance.transform) continue;
-                if (!Utils.GetBody(hit.transform.gameObject, out var targetBody)) continue;
-                if (!NpcController.IsNpcBody(targetBody)) continue;
-                if (!targetBody.alive) continue;
-
-                var limb = Body.LimbFromObject(hit.transform.gameObject, hit.point);
-                if (limb == null) continue;
-
-                // 使用原生Limb.ImpactDamage - 完整的原生伤害系统
-                // Limb_ImpactDamage_Patch会抑制PlayerCamera.shaker.Shake的NRE
-                limb.ImpactDamage(atk.damage, dir);
-
-                targetBody.adrenaline += 50f;
-                targetBody.Ragdoll();
-
-                Plugin.Log.LogInfo($"[Attack] Hit NPC: limb.isHead={limb.isHead}, damage={atk.damage:F1}, brainHealth={targetBody.brainHealth:F1}, bloodVolume={targetBody.bloodVolume:F1}, internalBleeding={targetBody.internalBleeding:F1}, bleedAmount={limb.bleedAmount:F1}, skinHealth={limb.skinHealth:F1}, muscleHealth={limb.muscleHealth:F1}");
-
-                Sound.Play("gore3", targetBody.transform.position);
-
-                // 通知NPC行为系统被攻击
-                var npcCtrl = targetBody.GetComponent<NpcController>();
-                npcCtrl?.OnHit();
-
-                break;
+                if (Utils.GetBody(hit.transform.gameObject, out var targetBody))
+                {
+                    if (targetBody != __instance && NpcController.IsNpcBody(targetBody)
+                        && !NpcKrokMpCompat.IsNetworkRunning)
+                        NpcDamageBridge.TryApplyMeleeHit(__instance, targetBody, atk);
+                    return;
+                }
+                if (hit.transform.CompareTag("BlockGround") || hit.transform.GetComponent<BuildingEntity>() != null)
+                    return;
             }
         }
     }
@@ -81,6 +79,50 @@ public static class NpcEntityPatches
     /// 游戏原生的 HandlePlayerHover 对所有 tag=="Player" 的碰撞体都显示 "You"，
     /// 而 NPC 是从玩家对象克隆的，继承了 "Player" 标签。
     /// </summary>
+    [HarmonyPatch(typeof(TurretScript), nameof(TurretScript.Shoot))]
+    public static class TurretScript_Shoot_DedicatedServer_Patch
+    {
+        [HarmonyPrefix]
+        public static void Prefix(ref FireInfo info)
+        {
+            if (PlayerCamera.main == null)
+            {
+                info.doTinnitus = false;
+                return;
+            }
+
+            // GunScript.Fire 的常规玩家枪击固定 ignoreBody=true，导致原生射线跳过
+            // 所有 Body/Limb。单机下只为第一个 NPC 命中补齐一次原生等价伤害。
+            if (info.ignoreBody && !NpcKrokMpCompat.IsNetworkRunning)
+                NpcDamageBridge.TryApplySinglePlayerGunshot(info);
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var cameraBodyField = AccessTools.Field(typeof(PlayerCamera), nameof(PlayerCamera.body));
+            var cloudMethod = AccessTools.Method(typeof(Body), nameof(Body.CreateCloudSmall));
+            var safeBodyMethod = AccessTools.Method(typeof(TurretScript_Shoot_DedicatedServer_Patch), nameof(GetVisualBodySafe));
+            var safeCloudMethod = AccessTools.Method(typeof(TurretScript_Shoot_DedicatedServer_Patch), nameof(CreateCloudSmallSafe));
+            foreach (var instruction in instructions)
+            {
+                if (instruction.LoadsField(cameraBodyField))
+                    yield return new CodeInstruction(OpCodes.Call, safeBodyMethod);
+                else if (instruction.Calls(cloudMethod))
+                    yield return new CodeInstruction(OpCodes.Call, safeCloudMethod);
+                else
+                    yield return instruction;
+            }
+        }
+
+        public static Body? GetVisualBodySafe(PlayerCamera? camera) => camera != null ? camera.body : null;
+
+        public static void CreateCloudSmallSafe(Body? body, Vector2 pos, Vector2? velocity)
+        {
+            body?.CreateCloudSmall(pos, velocity);
+        }
+    }
+
     [HarmonyPatch(typeof(PlayerCamera), "HandlePlayerHover")]
     public static class PlayerCamera_HandlePlayerHover_Patch
     {
