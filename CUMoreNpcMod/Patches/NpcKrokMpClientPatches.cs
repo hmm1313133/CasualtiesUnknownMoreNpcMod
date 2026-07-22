@@ -1,5 +1,6 @@
 using System.Reflection;
 using CUMoreNpcMod.Core;
+using CUMoreNpcMod.Util;
 using HarmonyLib;
 
 namespace CUMoreNpcMod.Patches;
@@ -67,8 +68,13 @@ public static class NpcKrokMpClientPatches
         if (!NpcKrokMpCompat.IsNetworkClient)
             return;
 
-        if (!NpcNetNaming.TryParse(__0, out _, out var skinName, out var displayName))
+        if (!NpcNetNaming.TryParse(__0, out var npcKey, out var skinName, out var displayName))
             return;
+
+        var localizedKey = $"npc.{npcKey}.name";
+        var localizedName = I18n.Tr(localizedKey);
+        if (localizedName != localizedKey)
+            displayName = localizedName;
 
         var body = NpcKrokMpCompat.GetBodyFromNetBody(__instance);
         if (body == null)
@@ -99,7 +105,10 @@ public static class NpcKrokMpClientPatches
     // prefix(void DoMouseHoverTooltip(string tooltipName_text))：编码段兜底剥离（所有端生效）
     private static void TooltipPrefix(ref string __0)
     {
-        if (NpcNetNaming.TryParse(__0, out _, out _, out var displayName))
-            __0 = displayName;
+        if (NpcNetNaming.TryParse(__0, out var npcKey, out _, out var displayName))
+        {
+            var localizedName = I18n.Tr($"npc.{npcKey}.name");
+            __0 = localizedName == $"npc.{npcKey}.name" ? displayName : localizedName;
+        }
     }
 }

@@ -14,7 +14,8 @@ public static class I18n
 {
     private const string FallbackLanguage = "zh_CN";
 
-    private static readonly Dictionary<string, string> _translations = new();
+    private static readonly Dictionary<string, string> _translations = new Dictionary<string, string>();
+
     private static string _lastDetectedLang = "";
     private static string _pluginDir = "";
 
@@ -90,11 +91,24 @@ public static class I18n
             var field = typeof(Locale).GetField("currentLangName",
                 BindingFlags.Public | BindingFlags.Static);
             var name = field?.GetValue(null) as string;
-            if (!string.IsNullOrEmpty(name)) return name!;
+            if (!string.IsNullOrEmpty(name)) return NormalizeLanguage(name!);
         }
         catch { }
 
         return FallbackLanguage;
+    }
+
+    private static string NormalizeLanguage(string language)
+    {
+        var normalized = language.Trim().Replace('-', '_').ToLowerInvariant();
+        return normalized switch
+        {
+            "en" or "en_us" or "english" or "english_us" or "english_us_" => "EN",
+            "zh" or "zh_cn" or "chinese" or "chinese_simplified" or "简体中文" => "zh_CN",
+            _ when normalized.StartsWith("en_", StringComparison.Ordinal) => "EN",
+            _ when normalized.StartsWith("zh_", StringComparison.Ordinal) => "zh_CN",
+            _ => language,
+        };
     }
 
     private static bool TryLoadLanguage(string langCode)

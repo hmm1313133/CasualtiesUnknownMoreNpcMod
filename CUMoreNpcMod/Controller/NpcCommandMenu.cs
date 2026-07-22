@@ -19,7 +19,7 @@ namespace CUMoreNpcMod.Controller;
 /// - 深色半透明纯色 Image 背景（与原生控制台 ConsoleScript.cs:96 同风格）；
 /// - 挂在 GlobalDark.main.canvas 下，缩放遵循游戏约定 GlobalDark.uiScale=Screen.height/1080。
 ///
-/// 已知限制：点击按钮不拦截游戏内开火输入（设计 §3.4 接受）；KrokMP 下仅本地生效。
+/// 菜单打开期间抑制本地玩家攻击，关闭后等待攻击键释放再恢复；KrokMP 下仅本地生效。
 /// </summary>
 public static class NpcCommandMenu
 {
@@ -44,9 +44,30 @@ public static class NpcCommandMenu
     private static float _hoveredSetTime = -1f;
     private static NpcController? _menuTarget;
     private static GameObject? _panel;
+    private static bool _blockAttacksUntilRelease;
 
     /// <summary>菜单是否打开（供 hover patch 判断提示显示）</summary>
     public static bool IsOpen => _menuTarget != null;
+
+    /// <summary>菜单打开及关闭后的当前按键周期内，阻止本地玩家攻击。</summary>
+    internal static bool ShouldBlockAttacks
+    {
+        get
+        {
+            if (IsOpen)
+            {
+                _blockAttacksUntilRelease = true;
+                return true;
+            }
+
+            if (!_blockAttacksUntilRelease) return false;
+
+            var attackKey = KeyBinds.GetBind("attack");
+            if (attackKey == KeyCode.None || !Input.GetKey(attackKey))
+                _blockAttacksUntilRelease = false;
+            return _blockAttacksUntilRelease;
+        }
+    }
 
     /// <summary>由 hover patch 每帧调用（鼠标悬停在 NPC 上时）。</summary>
     public static void SetHovered(NpcController ctrl)
@@ -111,6 +132,7 @@ public static class NpcCommandMenu
     private static void Open(NpcController target)
     {
         Close();
+        I18n.Reload();
         _menuTarget = target;
 
         var gd = GlobalDark.main;
@@ -180,7 +202,7 @@ public static class NpcCommandMenu
                 items.Add((I18n.Tr("npc.menu.rally"), () => { comp.CommandRally(); Close(); }));
                 items.Add((I18n.Tr("npc.menu.firstaid"), () => { comp.CommandFirstAid(); Close(); }));
                 items.Add((I18n.Tr("npc.menu.give"), () => { comp.GiveHeldItem(); Close(); }));
-                items.Add((I18n.Tr("npc.menu.feed"), () => { comp.FeedWithHeldItem(); Close(); }));
+                //items.Add((I18n.Tr("npc.menu.feed"), () => { comp.FeedWithHeldItem(); Close(); }));
                 items.Add((I18n.Tr("npc.menu.close"), Close));
                 break;
             case RaiderBehavior { IsSurrendered: true }:

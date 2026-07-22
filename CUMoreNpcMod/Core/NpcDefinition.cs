@@ -1,6 +1,6 @@
-using System;
 using System.Collections.Generic;
-using System.Linq;
+using CUMoreNpcMod.Util;
+
 
 namespace CUMoreNpcMod.Core;
 
@@ -80,7 +80,7 @@ public sealed class NpcDefinition
         bool enabled = true)
     {
         Key = key;
-        DisplayName = displayName;
+        _fallbackDisplayName = displayName;
         Behavior = behavior;
         Faction = faction;
         SpawnWeight = spawnWeight;
@@ -95,8 +95,16 @@ public sealed class NpcDefinition
     }
 
     public string Key { get; }
-    public string DisplayName { get; }
+    public string DisplayName => ResolveDisplayName();
     public NpcBehaviorType Behavior { get; }
+
+    private string ResolveDisplayName()
+    {
+        var localized = I18n.Tr($"npc.{Key}.name");
+        return localized == $"npc.{Key}.name" ? _fallbackDisplayName : localized;
+    }
+
+    private readonly string _fallbackDisplayName;
     public NpcFaction Faction { get; }
     public int SpawnWeight { get; }
     public int MinCount { get; }

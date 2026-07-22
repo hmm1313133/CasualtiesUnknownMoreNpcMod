@@ -40,6 +40,16 @@ public sealed class CompanionBehavior : NpcBehaviorBase
     private Limb? _firstAidLimb;
     private Item? _firstAidBandage;
 
+    private const float RescueBloodVolumeThreshold = 35f;
+    private const float RescueInfusionMl = 80f;
+    private const float RescueChannelTime = 3f;
+    private const float RescueRetryCooldown = 6f;
+    private float _rescueChannel = -1f;
+    private float _rescueCooldown;
+    private WaterContainerItem? _rescueFluid;
+    private Limb? _rescueLimb;
+
+
     public CompanionBehavior(NpcDefinition def, Body npcBody) : base(def, npcBody)
     {
         AggressiveOnDetect = true;
@@ -56,6 +66,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase
     {
         if (_firstAidChannel >= 0f)
             CancelFirstAid(FirstAidInterruptedCooldown, consumeProgress: true);
+        if (_rescueChannel >= 0f)
+            CancelRescue(FirstAidInterruptedCooldown);
         IsHolding = false;
         ChangeState(NpcState.Follow);
     }
@@ -65,6 +77,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase
     {
         if (_firstAidChannel >= 0f)
             CancelFirstAid(FirstAidInterruptedCooldown, consumeProgress: true);
+        if (_rescueChannel >= 0f)
+            CancelRescue(FirstAidInterruptedCooldown);
         IsHolding = true;
         SetAnchor(NpcBody.transform.position, WanderRadius);
         HasMoveTarget = false;
@@ -78,6 +92,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase
     {
         if (_firstAidChannel >= 0f)
             CancelFirstAid(FirstAidInterruptedCooldown, consumeProgress: true);
+        if (_rescueChannel >= 0f)
+            CancelRescue(FirstAidInterruptedCooldown);
         IsHolding = false;
         var player = PlayerCamera.main?.body;
         if (player != null && player.alive)
@@ -154,7 +170,7 @@ public sealed class CompanionBehavior : NpcBehaviorBase
         ChangeState(IsHolding ? NpcState.Idle : NpcState.Follow);
     }
 
-    protected override bool KeepCrouchWhenStationary => _firstAidChannel >= 0f;
+    protected override bool KeepCrouchWhenStationary => _firstAidChannel >= 0f || _rescueChannel >= 0f;
 
     private void CancelFirstAid(float cooldown, bool consumeProgress = false)
     {
@@ -170,6 +186,17 @@ public sealed class CompanionBehavior : NpcBehaviorBase
         NpcBody.moveDir = Vector2.zero;
     }
 
+    private void CancelRescue(float cooldown)
+    {
+        _rescueChannel = -1f;
+        _rescueFluid = null;
+        _rescueLimb = null;
+        _rescueCooldown = Mathf.Max(_rescueCooldown, cooldown);
+        HasMoveTarget = false;
+        NpcBody.moveDir = Vector2.zero;
+        ReturnToDefaultBehavior();
+    }
+
     /// <summary>
     /// 受击打断急救施放（§5.2：绷带已消耗不返还）。
     /// </summary>
@@ -178,6 +205,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase
         base.OnHit();
         if (_firstAidChannel >= 0f)
             CancelFirstAid(FirstAidInterruptedCooldown, consumeProgress: true);
+        if (_rescueChannel >= 0f)
+            CancelRescue(FirstAidInterruptedCooldown);
     }
 
     // ─── 自卫近战（§5.4，战斗弱化：迎击攻击者，不主动猎杀） ───
@@ -257,16 +286,47 @@ public sealed class CompanionBehavior : NpcBehaviorBase
         return best;
     }
 
+    private static Limb? FindEmergencyBleedingLimb(Body player)
+    {
+        Limb? best = null;
+        var bestBleed = 0.02f;
+        foreach (var limb in player.limbs)
+        {
+            if (limb == null || limb.dismembered || limb.bleedAmount <= bestBleed) continue;
+            bestBleed = limb.bleedAmount;
+            best = limb;
+        }
+        return best;
+    }
+
     private Item? FindBandage()
     {
-        for (var i = 0; i < NpcBody.slots.Length; i++)
-        {
-            if (!NpcBody.HoldingItem(i)) continue;
-            var item = NpcBody.GetItem(i);
+        foreach (var item in NpcBody.GetAllItemsThorough())
             if (item != null && item.id == "bandage" && item.condition > 0f)
                 return item;
+        return null;
+    }
+
+    private WaterContainerItem? FindRescueFluid()
+    {
+        foreach (var item in NpcBody.GetAllItemsThorough())
+        {
+            if (item == null || !item.TryGetComponent<WaterContainerItem>(out var fluid) ||
+                fluid.stack == null || fluid.stack.Count != 1)
+                continue;
+            var liquid = fluid.stack[0].liquidId;
+            if ((liquid == "saline" || liquid == "ringersolution" || liquid == "blood") &&
+                fluid.AmountOf(liquid) >= RescueInfusionMl)
+                return fluid;
         }
         return null;
+    }
+
+    private bool HasEmergencySupplies(Body player)
+    {
+        if (player.totalBleedSpeed > 0.02f && FindEmergencyBleedingLimb(player) != null && FindBandage() != null)
+            return true;
+        return player.bloodVolume < RescueBloodVolumeThreshold && FindRescueFluid() != null;
     }
 
     /// <summary>急救只处理一个真实肢体伤口，并沿用原生绷带的 2.5 秒施放与效果字段。</summary>
@@ -347,6 +407,71 @@ public sealed class CompanionBehavior : NpcBehaviorBase
         return true;
     }
 
+    private bool TickEmergencyRescue(float dt, Body player)
+    {
+        if (_rescueCooldown > 0f) _rescueCooldown -= dt;
+        _catchUp.TickEmergencyCooldown(dt);
+
+        if (_rescueChannel >= 0f)
+        {
+            if (!player.alive || _rescueFluid == null || _rescueLimb == null ||
+                Vector2.Distance(NpcBody.transform.position, player.transform.position) > FirstAidApplyRange + 0.5f ||
+                TickSelfDefense())
+            {
+                CancelRescue(FirstAidInterruptedCooldown);
+                return true;
+            }
+            HasMoveTarget = false;
+            NpcBody.moveDir = Vector2.zero;
+            FaceTarget(player.transform.position);
+            _rescueChannel += dt;
+            if (_rescueChannel >= RescueChannelTime)
+            {
+                try
+                {
+                    _rescueFluid.Inject(_rescueLimb, RescueInfusionMl);
+                    Sound.Play("syringe", player.transform.position);
+                    Affection++;
+                }
+                catch (System.Exception ex)
+                {
+                    Plugin.Log.LogWarning($"[Companion] Emergency infusion failed: {ex.Message}");
+                }
+                CancelRescue(RescueRetryCooldown);
+            }
+            return true;
+        }
+
+        if (!player.alive || !player.isCriticallyDying || _rescueCooldown > 0f ||
+            !HasEmergencySupplies(player))
+            return false;
+
+        IsHolding = false;
+        ChangeState(NpcState.Follow);
+        _catchUp.TryEmergencyRescueTeleport(player);
+        var dist = Vector2.Distance(NpcBody.transform.position, player.transform.position);
+        if (dist > FirstAidApplyRange)
+        {
+            SetMoveTarget(player.transform.position);
+            return true;
+        }
+
+        if (player.totalBleedSpeed > 0.02f &&
+            FindEmergencyBleedingLimb(player) != null && FindBandage() != null)
+            return false;
+
+        var fluid = FindRescueFluid();
+        if (player.bloodVolume >= RescueBloodVolumeThreshold || fluid == null)
+            return false;
+        var limb = player.limbs.Length > 1 ? player.limbs[1] : null;
+        if (limb == null || limb.dismembered) return false;
+        _rescueFluid = fluid;
+        _rescueLimb = limb;
+        _rescueChannel = 0f;
+        Dialogue.OnEvent("firstaid");
+        return true;
+    }
+
     private static void ApplyFirstAidProgress(Limb? limb, Item? bandage, float dose)
     {
         if (limb == null || bandage == null || dose <= 0f || bandage.condition <= 0f) return;
@@ -379,9 +504,13 @@ public sealed class CompanionBehavior : NpcBehaviorBase
         }
 
         // 已开始的医疗任务先完成或由距离、死亡、威胁检查中断。
+        if (_rescueChannel >= 0f && TickEmergencyRescue(dt, player)) return;
         if (_firstAidChannel >= 0f && TickFirstAid(dt, player)) return;
 
-        // 活跃威胁优先于启动新的医疗任务。
+        // 濒死救援覆盖待命，但只在携带物资能处理当前危险时启动。
+        if (TickEmergencyRescue(dt, player)) return;
+
+        // 活跃威胁优先于启动普通医疗任务。
         if (TickSelfDefense()) return;
 
         if (TickFirstAid(dt, player)) return;

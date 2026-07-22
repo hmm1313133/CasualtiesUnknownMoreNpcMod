@@ -145,7 +145,7 @@ public sealed class NpcModConfig
             "NpcTypes", "EnableDefensiveWarden", false,
             "是否生成防御看守者（旧类型，默认关闭）。");
 
-        // ── 沙盒菜单：每类 NPC 生成参数覆盖（默认 -1=使用目录值；目录值已含 JSON 覆盖，配置项优先级更高） ──
+        // ── 设置菜单：每类 NPC 生成参数覆盖（默认 -1=使用目录值；目录值已含 JSON 覆盖，配置项优先级更高） ──
         foreach (var d in NpcCatalog.DefaultNpcs)
         {
             var k = d.Key;
@@ -177,7 +177,7 @@ public sealed class NpcModConfig
     public int GetMaxCount(string key, int catalogDefault) =>
         _maxCountOverrides.TryGetValue(key, out var e) && e.Value >= 0 ? e.Value : catalogDefault;
 
-    /// <summary>沙盒菜单用：设置权重覆盖（夹取 0-100；传 -1 恢复目录默认）。</summary>
+    /// <summary>设置菜单用：设置权重覆盖（夹取 0-100；传 -1 恢复目录默认）。</summary>
     public void SetSpawnWeightOverride(string key, int weight)
     {
         if (_spawnWeightOverrides.TryGetValue(key, out var e))
@@ -196,7 +196,7 @@ public sealed class NpcModConfig
         _ => true,
     };
 
-    /// <summary>按 key 取启用开关 ConfigEntry（沙盒菜单行内切换用；未知 key 返回 null）。</summary>
+    /// <summary>按 key 取启用开关 ConfigEntry（设置菜单行内切换用；未知 key 返回 null）。</summary>
     public ConfigEntry<bool>? GetEnableEntry(string key) => key switch
     {
         "raider" => EnableRaider,
@@ -255,7 +255,7 @@ public sealed class NpcFramework
     }
 
     public bool KrokMpDetected => _krokMpDetected;
-    // 动态解析：沙盒菜单运行时改 FeatureMode 即时生效
+    // 动态解析：设置菜单运行时改 FeatureMode 即时生效
     public NpcFeatureMode EffectiveMode => ResolveEffectiveMode();
     public IReadOnlyList<NpcDefinition> Catalog => _catalog;
     public NpcModConfig Config => _config;
@@ -359,7 +359,7 @@ public sealed class NpcFramework
 
     /// <summary>
     /// 动态启用判定：JSON 覆盖的 enabled 优先（与构造期覆盖顺序一致），否则实时读 BepInEx 配置。
-    /// 沙盒菜单运行时切换 Enable* 即时生效。
+    /// 设置菜单运行时切换 Enable* 即时生效。
     /// </summary>
     private bool IsEnabledDynamic(NpcDefinition d) =>
         _jsonEnabledOverrides.TryGetValue(d.Key, out var jsonEnabled)

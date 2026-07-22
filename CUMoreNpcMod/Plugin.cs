@@ -21,7 +21,7 @@ public sealed class Plugin : BaseUnityPlugin
 
     internal static ManualLogSource Log = null!;
 
-    /// <summary>诊断日志开关配置项（沙盒菜单行内切换用，Awake 时绑定）。</summary>
+    /// <summary>诊断日志开关配置项（设置菜单行内切换用，Awake 时绑定）。</summary>
     internal static BepInEx.Configuration.ConfigEntry<bool>? VerboseLogsEntry;
 
     private NpcFramework _framework = null!;
@@ -52,9 +52,9 @@ public sealed class Plugin : BaseUnityPlugin
             "是否输出NPC详细诊断日志（寻路/蹬墙/传送决策细节）。排查问题时开启。");
         NpcDbg.Enabled = VerboseLogsEntry.Value;
 
-        // 沙盒设置菜单（默认 F2，菜单内可改键；与 ExpieNPCMod 的 F2 冲突时改绑即可）
-        NpcSandboxMenu.Init(Config.Bind("General", "SandboxMenuKey", KeyCode.F2,
-            "打开 NPC 沙盒设置菜单的热键（游戏内菜单里也可以改）。"));
+        // 设置设置菜单（默认 F3，菜单内可改键）
+        NpcSettingMenu.Init(Config.Bind("General", "SettingMenuKey", KeyCode.F3,
+            "打开 NPC 设置设置菜单的热键（游戏内菜单里也可以改）。"));
 
         try
         {
@@ -132,7 +132,7 @@ public sealed class Plugin : BaseUnityPlugin
         _updateNotifier?.Tick();
         _debugHotkeys?.Tick();
         NpcCommandMenu.Tick();
-        NpcSandboxMenu.Tick();
+        NpcSettingMenu.Tick();
 
         // 场景加载后检测玩家Body是否存在，存在则标记世界就绪
         if (_pendingWorldReady)

@@ -15,7 +15,7 @@ using Object = UnityEngine.Object;
 namespace CUMoreNpcMod.Controller;
 
 /// <summary>
-/// NPC 沙盒设置菜单（F2，可在菜单内改键）：全屏 uGUI 像素风面板。
+/// NPC 设置设置菜单（F3，可在菜单内改键）：全屏 uGUI 像素风面板。
 /// 功能参考 ExpieNPCMod 的 ExpieSettingsUi（遮罩+居中面板+ScrollRect 滚动区+手工 y 递减布局），
 /// 视觉自研 8bit 像素风：程序化硬角边框 sprite（filterMode=Point + Sliced 九宫格）、
 /// 复古限色板、块状按钮、标题闪烁光标、硬阴影偏移。
@@ -28,7 +28,7 @@ namespace CUMoreNpcMod.Controller;
 ///
 /// 已知限制（与 Expie/命令菜单一致）：打开时不拦截游戏内开火/移动输入，不暂停游戏。
 /// </summary>
-public static class NpcSandboxMenu
+public static class NpcSettingMenu
 {
     // ─── 布局常量（1080p 参考像素，根面板按 uiScale 缩放） ───
     private const float PanelWidth = 560f;
@@ -83,7 +83,7 @@ public static class NpcSandboxMenu
     /// <summary>由 Plugin.Awake 调用，传入菜单热键配置项。</summary>
     internal static void Init(ConfigEntry<KeyCode> menuKey) => _menuKey = menuKey;
 
-    private static KeyCode MenuKey => _menuKey != null ? _menuKey.Value : KeyCode.F2;
+    private static KeyCode MenuKey => _menuKey != null ? _menuKey.Value : KeyCode.F3;
     private static string KeyLabel() => MenuKey.ToString();
 
     private static Color Hex(string hex)
@@ -163,7 +163,7 @@ public static class NpcSandboxMenu
             _listening = false;
             PlaySnd(PlayerCamera.UISoundType.Click);
             RefreshAll();
-            Plugin.Log.LogInfo($"[SandboxMenu] Menu key set to {kc}.");
+            Plugin.Log.LogInfo($"[SettingMenuMenu] Menu key set to {kc}.");
             break;
         }
     }
@@ -185,7 +185,7 @@ public static class NpcSandboxMenu
         var gd = GlobalDark.main;
         if (gd == null || gd.canvas == null || _font == null)
         {
-            Plugin.Log.LogWarning("[SandboxMenu] GlobalDark canvas/字体不可用，无法打开菜单");
+            Plugin.Log.LogWarning("[SettingMenuMenu] GlobalDark canvas/字体不可用，无法打开菜单");
             return;
         }
         if (gd.canvas.GetComponent<GraphicRaycaster>() == null)
@@ -253,7 +253,7 @@ public static class NpcSandboxMenu
         _refreshers.Clear();
 
         // 全屏遮罩（点击关闭）
-        _root = new GameObject("NpcSandboxMenu", typeof(RectTransform), typeof(Image), typeof(MaskClickHandler));
+        _root = new GameObject("NpcSettingMenu", typeof(RectTransform), typeof(Image), typeof(MaskClickHandler));
         _root.GetComponent<MaskClickHandler>().Clicked = () =>
         {
             PlaySnd(PlayerCamera.UISoundType.Close);
@@ -317,7 +317,7 @@ public static class NpcSandboxMenu
         band.rectTransform.sizeDelta = new Vector2(0f, 4f);
         band.raycastTarget = false;
 
-        var title = I18n.Tr("npc.sandbox.title");
+        var title = I18n.Tr("npc.setting.title");
         // 标题硬阴影（黑字偏移）
         var titleShadow = MakeText(headerRt, title, 30f, new Color(0f, 0f, 0f, 0.8f),
             TextAlignmentOptions.Center, FontStyles.Bold);
@@ -342,7 +342,7 @@ public static class NpcSandboxMenu
         cRt.anchoredPosition = new Vector2(titleW / 2f + 10f, -6f);
         cRt.sizeDelta = new Vector2(30f, 38f);
 
-        var sub = MakeText(headerRt, I18n.Tr("npc.sandbox.subtitle"), 15f, TextSub, TextAlignmentOptions.Center);
+        var sub = MakeText(headerRt, I18n.Tr("npc.setting.subtitle"), 15f, TextSub, TextAlignmentOptions.Center);
         var subRt = sub.rectTransform;
         subRt.anchorMin = subRt.anchorMax = new Vector2(0.5f, 1f);
         subRt.pivot = new Vector2(0.5f, 1f);
@@ -358,7 +358,7 @@ public static class NpcSandboxMenu
         _refreshers.Add(() =>
         {
             if (_closeHint != null)
-                _closeHint.text = I18n.TrFmt("npc.sandbox.close_hint", KeyLabel());
+                _closeHint.text = I18n.TrFmt("npc.setting.close_hint", KeyLabel());
         });
     }
 
@@ -473,7 +473,7 @@ public static class NpcSandboxMenu
         stRt.sizeDelta = new Vector2(PanelWidth - 60f, 18f);
 
         // 关闭按钮（琥珀描边块状）
-        var closeBtn = PixelButton(ftRt, I18n.Tr("npc.sandbox.close"), 17f, Amber, RowBg,
+        var closeBtn = PixelButton(ftRt, I18n.Tr("npc.setting.close"), 17f, Amber, RowBg,
             new Vector2(140f, 32f), () =>
             {
                 PlaySnd(PlayerCamera.UISoundType.Close);
@@ -495,39 +495,39 @@ public static class NpcSandboxMenu
         if (cfg == null || _content == null) return;
 
         // ── 全局 ──
-        SectionHeader(I18n.Tr("npc.sandbox.section.global"));
-        AddToggleRow(I18n.Tr("npc.sandbox.enable_mod"), cfg.EnableMod);
+        SectionHeader(I18n.Tr("npc.setting.section.global"));
+        AddToggleRow(I18n.Tr("npc.setting.enable_mod"), cfg.EnableMod);
         AddFeatureModeRow(cfg.FeatureMode);
-        AddIntStepperRow(I18n.Tr("npc.sandbox.max_concurrent"), cfg.MaxConcurrentNpcs, 0, 50);
-        AddFloatStepperRow(I18n.Tr("npc.sandbox.spawn_interval"), cfg.SpawnCheckIntervalSeconds, 1f, 30f, "s");
+        AddIntStepperRow(I18n.Tr("npc.setting.max_concurrent"), cfg.MaxConcurrentNpcs, 0, 50);
+        AddFloatStepperRow(I18n.Tr("npc.setting.spawn_interval"), cfg.SpawnCheckIntervalSeconds, 1f, 30f, "s");
 
         // ── 生成数量 ──
-        SectionHeader(I18n.Tr("npc.sandbox.section.spawncount"));
-        AddIntStepperRow(I18n.Tr("npc.sandbox.world_min"), cfg.WorldSpawnMinNpcs, 0, 20,
+        SectionHeader(I18n.Tr("npc.setting.section.spawncount"));
+        AddIntStepperRow(I18n.Tr("npc.setting.world_min"), cfg.WorldSpawnMinNpcs, 0, 20,
             v => { if (cfg.WorldSpawnMaxNpcs.Value < v) cfg.WorldSpawnMaxNpcs.Value = v; });
-        AddIntStepperRow(I18n.Tr("npc.sandbox.world_max"), cfg.WorldSpawnMaxNpcs, 0, 20,
+        AddIntStepperRow(I18n.Tr("npc.setting.world_max"), cfg.WorldSpawnMaxNpcs, 0, 20,
             v => { if (cfg.WorldSpawnMinNpcs.Value > v) cfg.WorldSpawnMinNpcs.Value = v; });
-        AddIntStepperRow(I18n.Tr("npc.sandbox.event_min"), cfg.EventSpawnMinNpcs, 0, 20,
+        AddIntStepperRow(I18n.Tr("npc.setting.event_min"), cfg.EventSpawnMinNpcs, 0, 20,
             v => { if (cfg.EventSpawnMaxNpcs.Value < v) cfg.EventSpawnMaxNpcs.Value = v; });
-        AddIntStepperRow(I18n.Tr("npc.sandbox.event_max"), cfg.EventSpawnMaxNpcs, 0, 20,
+        AddIntStepperRow(I18n.Tr("npc.setting.event_max"), cfg.EventSpawnMaxNpcs, 0, 20,
             v => { if (cfg.EventSpawnMinNpcs.Value > v) cfg.EventSpawnMinNpcs.Value = v; });
 
         // ── NPC 类型 ──
-        SectionHeader(I18n.Tr("npc.sandbox.section.types"));
+        SectionHeader(I18n.Tr("npc.setting.section.types"));
         AddSpawnPosRow();
         foreach (var def in NpcFrameworkApi.Catalog)
             AddNpcTypeRow(cfg, def);
 
         // ── 其他 ──
-        SectionHeader(I18n.Tr("npc.sandbox.section.misc"));
+        SectionHeader(I18n.Tr("npc.setting.section.misc"));
         AddVerboseLogsRow();
         AddKeybindRow();
 
         // ── NPC 管理（列表在最底部，高度动态） ──
-        SectionHeader(I18n.Tr("npc.sandbox.section.manage"));
+        SectionHeader(I18n.Tr("npc.setting.section.manage"));
         AddDualActionRow(
-            I18n.Tr("npc.sandbox.clear_all"), Red, () => ClearNpcs(null),
-            I18n.Tr("npc.sandbox.clear_dead"), TextDim, () => ClearNpcs(n => !n.IsAlive));
+            I18n.Tr("npc.setting.clear_all"), Red, () => ClearNpcs(null),
+            I18n.Tr("npc.setting.clear_dead"), TextDim, () => ClearNpcs(n => !n.IsAlive));
 
         _listStartY = _y;
     }
@@ -574,16 +574,16 @@ public static class NpcSandboxMenu
             };
             RefreshAll();
         });
-        RowLabel(row, I18n.Tr("npc.sandbox.feature_mode"), 16f, TextMain, 240f);
+        RowLabel(row, I18n.Tr("npc.setting.feature_mode"), 16f, TextMain, 240f);
         var val = RightStateText(row, 16f, 180f);
         _refreshers.Add(() =>
         {
             val.text = entry.Value switch
             {
-                NpcFeatureMode.Disabled => I18n.Tr("npc.sandbox.mode.disabled"),
-                NpcFeatureMode.WorldSpawnOnly => I18n.Tr("npc.sandbox.mode.world"),
-                NpcFeatureMode.EventSpawnOnly => I18n.Tr("npc.sandbox.mode.event"),
-                _ => I18n.Tr("npc.sandbox.mode.both"),
+                NpcFeatureMode.Disabled => I18n.Tr("npc.setting.mode.disabled"),
+                NpcFeatureMode.WorldSpawnOnly => I18n.Tr("npc.setting.mode.world"),
+                NpcFeatureMode.EventSpawnOnly => I18n.Tr("npc.setting.mode.event"),
+                _ => I18n.Tr("npc.setting.mode.both"),
             };
             val.color = entry.Value == NpcFeatureMode.Disabled ? Red : Green;
         });
@@ -641,11 +641,11 @@ public static class NpcSandboxMenu
             _spawnAtCursor = !_spawnAtCursor;
             RefreshAll();
         });
-        RowLabel(row, I18n.Tr("npc.sandbox.spawn_pos"), 16f, TextMain, 240f);
+        RowLabel(row, I18n.Tr("npc.setting.spawn_pos"), 16f, TextMain, 240f);
         var val = RightStateText(row, 16f, 140f);
         _refreshers.Add(() =>
         {
-            val.text = I18n.Tr(_spawnAtCursor ? "npc.sandbox.pos.cursor" : "npc.sandbox.pos.near");
+            val.text = I18n.Tr(_spawnAtCursor ? "npc.setting.pos.cursor" : "npc.setting.pos.near");
             val.color = _spawnAtCursor ? Amber : Green;
         });
     }
@@ -655,7 +655,7 @@ public static class NpcSandboxMenu
         var entry = Plugin.VerboseLogsEntry;
         if (entry != null)
         {
-            AddToggleRow(I18n.Tr("npc.sandbox.verbose_logs"), entry, v => NpcDbg.Enabled = v);
+            AddToggleRow(I18n.Tr("npc.setting.verbose_logs"), entry, v => NpcDbg.Enabled = v);
         }
         else
         {
@@ -665,7 +665,7 @@ public static class NpcSandboxMenu
                 NpcDbg.Enabled = !NpcDbg.Enabled;
                 RefreshAll();
             });
-            RowLabel(row, I18n.Tr("npc.sandbox.verbose_logs"), 16f, TextMain, 340f);
+            RowLabel(row, I18n.Tr("npc.setting.verbose_logs"), 16f, TextMain, 340f);
             var state = RightStateText(row, 18f);
             _refreshers.Add(() => SetOnOff(state, NpcDbg.Enabled));
         }
@@ -679,11 +679,11 @@ public static class NpcSandboxMenu
             _listening = true;
             RefreshAll();
         });
-        RowLabel(row, I18n.Tr("npc.sandbox.menu_key"), 16f, TextMain, 240f);
+        RowLabel(row, I18n.Tr("npc.setting.menu_key"), 16f, TextMain, 240f);
         var val = RightStateText(row, 16f, 180f);
         _refreshers.Add(() =>
         {
-            val.text = _listening ? I18n.Tr("npc.sandbox.press_key") : "[" + KeyLabel() + "]";
+            val.text = _listening ? I18n.Tr("npc.setting.press_key") : "[" + KeyLabel() + "]";
             val.color = _listening ? Amber : TextSub;
         });
     }
@@ -711,7 +711,7 @@ public static class NpcSandboxMenu
         _refreshers.Add(() =>
         {
             var n = NpcController.Instances.Count(x => x.Definition.Key == def.Key);
-            count.text = I18n.TrFmt("npc.sandbox.alive_count", n);
+            count.text = I18n.TrFmt("npc.setting.alive_count", n);
             count.color = n > 0 ? Green : TextDim;
         });
 
@@ -741,7 +741,7 @@ public static class NpcSandboxMenu
         });
 
         // 权重步进（下排左）："权重 < 10 >"
-        var wLabel = MakeText(row, I18n.Tr("npc.sandbox.weight"), 13f, TextSub, TextAlignmentOptions.MidlineLeft);
+        var wLabel = MakeText(row, I18n.Tr("npc.setting.weight"), 13f, TextSub, TextAlignmentOptions.MidlineLeft);
         var wlRt = wLabel.rectTransform;
         wlRt.anchorMin = wlRt.anchorMax = new Vector2(0f, 0f);
         wlRt.pivot = new Vector2(0f, 0f);
@@ -765,7 +765,7 @@ public static class NpcSandboxMenu
         // 生成/清除按钮（下排右）
         BottomButton(row, "+1", Amber, -144f, () => DoSpawn(def, 1));
         BottomButton(row, "+5", Amber, -80f, () => DoSpawn(def, 5));
-        BottomButton(row, I18n.Tr("npc.sandbox.clear_type"), Red, -12f, () => ClearNpcs(n => n.Definition.Key == def.Key));
+        BottomButton(row, I18n.Tr("npc.setting.clear_type"), Red, -12f, () => ClearNpcs(n => n.Definition.Key == def.Key));
     }
 
     /// <summary>底部双动作行（清除全部/清除尸体）。</summary>
@@ -814,9 +814,9 @@ public static class NpcSandboxMenu
 
         var spawned = NpcSpawnManager.SpawnOfType(def, count, pos);
         if (spawned <= 0)
-            ShowStatus(I18n.Tr("npc.sandbox.spawn_failed"), true);
+            ShowStatus(I18n.Tr("npc.setting.spawn_failed"), true);
         else
-            ShowStatus(I18n.TrFmt("npc.sandbox.spawned", spawned, def.DisplayName), false);
+            ShowStatus(I18n.TrFmt("npc.setting.spawned", spawned, def.DisplayName), false);
         RefreshAll();
         RebuildNpcList();
     }
@@ -829,7 +829,7 @@ public static class NpcSandboxMenu
             .ToList();
         foreach (var npc in matches)
             npc.DestroyNpc();
-        ShowStatus(I18n.TrFmt("npc.sandbox.removed", matches.Count), false);
+        ShowStatus(I18n.TrFmt("npc.setting.removed", matches.Count), false);
         RefreshAll();
         RebuildNpcList();
     }
@@ -853,7 +853,7 @@ public static class NpcSandboxMenu
 
         if (list.Count == 0)
         {
-            var empty = MakeText(_content, I18n.Tr("npc.sandbox.no_npcs"), 14f, TextDim,
+            var empty = MakeText(_content, I18n.Tr("npc.setting.no_npcs"), 14f, TextDim,
                 TextAlignmentOptions.Center);
             var eRt = empty.rectTransform;
             eRt.anchorMin = eRt.anchorMax = new Vector2(0.5f, 1f);
@@ -896,7 +896,7 @@ public static class NpcSandboxMenu
         var dist = player != null && npc.Body != null
             ? Mathf.RoundToInt(Vector2.Distance(npc.Body.transform.position, player.transform.position)) + "m"
             : "-";
-        var info = alive ? $"HP {hp} · {dist}" : $"{I18n.Tr("npc.sandbox.dead")} · {dist}";
+        var info = alive ? $"HP {hp} · {dist}" : $"{I18n.Tr("npc.setting.dead")} · {dist}";
         var infoTmp = MakeText(rt, info, 13f, alive ? TextSub : Red, TextAlignmentOptions.MidlineRight);
         var iRt = infoTmp.rectTransform;
         iRt.anchorMin = iRt.anchorMax = new Vector2(1f, 0.5f);
@@ -905,12 +905,12 @@ public static class NpcSandboxMenu
         iRt.sizeDelta = new Vector2(160f, 32f);
 
         var target = npc;
-        var delBtn = PixelButton(rt, I18n.Tr("npc.sandbox.delete"), 13f, Red, RedBg,
+        var delBtn = PixelButton(rt, I18n.Tr("npc.setting.delete"), 13f, Red, RedBg,
             new Vector2(52f, 22f), () =>
             {
                 PlaySnd(PlayerCamera.UISoundType.Click);
                 target.DestroyNpc();
-                ShowStatus(I18n.TrFmt("npc.sandbox.removed", 1), false);
+                ShowStatus(I18n.TrFmt("npc.setting.removed", 1), false);
                 RefreshAll();
                 RebuildNpcList();
             });
@@ -1102,13 +1102,13 @@ public static class NpcSandboxMenu
         foreach (var r in _refreshers)
         {
             try { r(); }
-            catch (Exception ex) { Plugin.Log.LogDebug($"[SandboxMenu] refresher failed: {ex.Message}"); }
+            catch (Exception ex) { Plugin.Log.LogDebug($"[SettingMenuMenu] refresher failed: {ex.Message}"); }
         }
     }
 
     private static void SetOnOff(TextMeshProUGUI state, bool on)
     {
-        state.text = I18n.Tr(on ? "npc.sandbox.on" : "npc.sandbox.off");
+        state.text = I18n.Tr(on ? "npc.setting.on" : "npc.setting.off");
         state.color = on ? Green : Red;
     }
 

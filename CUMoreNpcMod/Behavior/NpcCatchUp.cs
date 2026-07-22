@@ -40,6 +40,11 @@ public sealed class NpcCatchUp
     private const float RingMin = 10f;
     private const float RingMax = 16f;
     private const float PantDelay = 0.8f;
+    private const float EmergencyTeleportMinDist = 20f;
+    private const float EmergencyTeleportCooldown = 30f;
+    private const float EmergencyRingMin = 3f;
+    private const float EmergencyRingMax = 7f;
+
 
     // 碰撞盒（与 IsCorrectionTargetFree 同源：origColSize=(1.60,5.00) edgeRadius=0.1）
     // 枢轴约定：transform.position = 碰撞体中心，offset=0（腿部在中心下方2.5，不可偏移+2.5，否则落点腿埋地里）
@@ -53,6 +58,8 @@ public sealed class NpcCatchUp
     private float _teleportCooldown;   // ⑤ 最小间隔（兼失败重试节流）
     private float _pantTimer = -1f;    // 传送后喘气台词延迟
     private float _barkCooldown;       // 冲刺台词节流
+    private float _emergencyTeleportCooldown;
+
 
     /// <summary>
     /// NPC 是否可自主移动（§5.6 条件④）。判定字段与原生 ragdoll/起身条件同源：
@@ -67,6 +74,11 @@ public sealed class NpcCatchUp
         _npcBody = npcBody;
         _behavior = behavior;
         _dialogue = dialogue;
+    }
+
+    public void TickEmergencyCooldown(float dt)
+    {
+        if (_emergencyTeleportCooldown > 0f) _emergencyTeleportCooldown -= dt;
     }
 
     /// <summary>距离带冲刺倍率：20-45 格 ×1.6（§5.6 第一级），其余 1。</summary>
@@ -118,6 +130,58 @@ public sealed class NpcCatchUp
         DebugTools.NpcDbg.Log($"[CatchUp] teleport eval: npc={npcPos} player={playerPos} dist={dist:F1}");
         _teleportCooldown = TeleportMinInterval;
         TryTeleport(playerPos, player);
+    }
+
+    /// <summary>
+    /// 玩家濒死且伙伴持有适用物资时的有限紧急跃迁。落点始终经过站立、危害、液体、
+    /// 区域连通和碰撞盒检查；不会直接传到玩家坐标。
+    /// </summary>
+    public bool TryEmergencyRescueTeleport(Body player)
+    {
+        if (!player.alive || !player.isCriticallyDying || !IsMobile(_npcBody) ||
+            _emergencyTeleportCooldown > 0f)
+            return false;
+
+        var playerPos = (Vector2)player.transform.position;
+        if (Vector2.Distance(_npcBody.transform.position, playerPos) <= EmergencyTeleportMinDist)
+            return false;
+
+        var playerBlock = NpcPathfinder.BodyCenterToStandableBlock(playerPos);
+        Vector2? best = null;
+        var bestDist = float.MaxValue;
+        for (var i = 0; i < SampleCount * 2; i++)
+        {
+            var side = i % 2 == 0 ? -1f : 1f;
+            var candidate = playerPos + new Vector2(
+                side * UnityEngine.Random.Range(EmergencyRingMin, EmergencyRingMax),
+                UnityEngine.Random.Range(-3f, 3f));
+            if (!NpcPathfinder.TryFindStandableNear(candidate, 3, out var standable)) continue;
+            var distance = Vector2.Distance(standable, playerPos);
+            if (distance < EmergencyRingMin || distance > EmergencyRingMax + 2f) continue;
+            if (Mathf.Abs(standable.y - playerPos.y) > 3f) continue;
+            var block = NpcPathfinder.BodyCenterToStandableBlock(standable);
+            if (NpcPathfinder.GetGroundHazard(block.x, block.y - 1) != 0 ||
+                NpcPathfinder.GetLiquid(block.x, block.y) != 0 ||
+                !NpcPathfinder.IsRegionReachable(block, playerBlock) ||
+                !IsLandingBoxFree(standable))
+                continue;
+            if (distance < bestDist)
+            {
+                bestDist = distance;
+                best = standable;
+            }
+        }
+
+        _emergencyTeleportCooldown = EmergencyTeleportCooldown;
+        if (best == null) return false;
+
+        var from = (Vector2)_npcBody.transform.position;
+        _npcBody.transform.position = new Vector3(best.Value.x, best.Value.y, _npcBody.transform.position.z);
+        if (_npcBody.rb != null) _npcBody.rb.velocity = Vector2.zero;
+        _behavior.FaceTowards(playerPos);
+        _behavior.ResetPathState();
+        DebugTools.NpcDbg.Log($"[CatchUp] EMERGENCY RESCUE {from} -> {best.Value} (dist={bestDist:F1})");
+        return true;
     }
 
     /// <summary>

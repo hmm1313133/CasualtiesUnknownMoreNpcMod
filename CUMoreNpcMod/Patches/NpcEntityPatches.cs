@@ -26,6 +26,13 @@ public static class NpcEntityPatches
         }
     }
 
+    [HarmonyPatch(typeof(PlayerCamera), "HandleAttacks")]
+    public static class PlayerCamera_HandleAttacks_CommandMenu_Patch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix() => !NpcCommandMenu.ShouldBlockAttacks;
+    }
+
     [HarmonyPatch(typeof(Body), nameof(Body.Attack))]
     public static class Body_Attack_Patch
     {
