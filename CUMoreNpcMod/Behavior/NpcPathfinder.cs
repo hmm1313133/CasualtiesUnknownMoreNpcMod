@@ -44,6 +44,17 @@ public static class NpcPathfinder
     // Fix 8.8: 缓存值携带实际起终点，哈希冲突时校验，防止串路径
     private static readonly Dictionary<(int, int), CachedPath> _pathCache = new();
     private const int MaxCacheEntries = 64;
+    private const float DisabledEdgeTtl = 8f;
+    private static readonly Dictionary<DisabledEdgeKey, float> _disabledEdges = new();
+
+    private readonly struct DisabledEdgeKey
+    {
+        public readonly Vector2Int From;
+        public readonly Vector2Int To;
+        public readonly PathAction Action;
+        public DisabledEdgeKey(Vector2Int from, Vector2Int to, PathAction action)
+        { From = from; To = to; Action = action; }
+    }
 
     private sealed class CachedPath
     {
@@ -635,6 +646,26 @@ public static class NpcPathfinder
     /// </summary>
     public static bool IsRegionReachable(Vector2Int blockA, Vector2Int blockB)
         => RegionGraph.IsReachable(blockA, blockB);
+
+    /// <summary>
+    /// 传送等强可达性场景使用：路径必须实际搜索成功且末端到达请求目标，局部分段路径不算完成。
+    /// BudgetLimited 为 true 时表示本帧没有执行搜索，调用方应延后重试。
+    /// </summary>
+    public static bool HasCompletePath(Vector2 from, Vector2 to, Body body, out List<PathStep> path)
+    {
+        path = FindPath(from, to, body);
+        if (LastFindPathBudgetLimited || path.Count == 0) return false;
+        return Vector2.Distance(path[path.Count - 1].Position, to) <= 3f;
+    }
+
+    /// <summary>路径动作执行失败时临时禁用该有向边，并清除可能包含它的路径缓存。</summary>
+    public static void DisableEdgeTemporarily(Vector2 from, Vector2 to, PathAction action)
+    {
+        var key = new DisabledEdgeKey(BodyCenterToStandableBlock(from), BodyCenterToStandableBlock(to), action);
+        _disabledEdges[key] = Time.time + DisabledEdgeTtl;
+        ClearPathCacheOnly();
+        DebugTools.NpcDbg.Log($"[Path] edge disabled {action} {key.From}->{key.To} ttl={DisabledEdgeTtl:F0}s");
+    }
 
     /// <summary>世界坐标 → 方块坐标（WorldGeneration.world 转发，1:1 整数转换）。</summary>
     public static Vector2Int WorldToBlockPos(Vector2 worldPos)
@@ -1690,6 +1721,13 @@ public static class NpcPathfinder
             foreach (var edge in edges)
             {
                 if (closed.Contains(edge.Target)) continue;
+                var edgeKey = new DisabledEdgeKey(
+                    graph.Nodes[current.Pos].BlockPos, graph.Nodes[edge.Target].BlockPos, edge.Action);
+                if (_disabledEdges.TryGetValue(edgeKey, out var disabledUntil))
+                {
+                    if (disabledUntil > Time.time) continue;
+                    _disabledEdges.Remove(edgeKey);
+                }
 
                 var tentativeG = gScore[current.Pos] + edge.Cost;
                 if (!gScore.TryGetValue(edge.Target, out var existingG) || tentativeG < existingG)
@@ -2023,13 +2061,19 @@ public static class NpcPathfinder
         _pathCache[key] = new CachedPath(start, goal, new List<PathStep>(path));
     }
 
-    /// <summary>清除路径缓存（地形变化时调用）。</summary>
-    public static void ClearCache()
+    private static void ClearPathCacheOnly()
     {
         _pathCache.Clear();
         _lruNodes.Clear();
         _lruOrder.Clear();
+    }
+
+    /// <summary>清除路径缓存（地形变化时调用）。</summary>
+    public static void ClearCache()
+    {
+        ClearPathCacheOnly();
         _negCache.Clear();
+        _disabledEdges.Clear();
     }
 
     /// <summary>Fix 5.1: 标记方块变化区域为dirty，清除路径缓存。由TerrainPatch调用。
@@ -2232,6 +2276,9 @@ public sealed class NpcPathFollower
         _path = path ?? new List<PathStep>();
         _currentIndex = 0;
         _actionTimer = 0f;
+        _stuckTimer = 0f;
+        _correctionCount = 0;
+        _lastPos = _body.transform.position;
         ForceRepath = false;
         _motor.Reset();
     }
@@ -2240,6 +2287,10 @@ public sealed class NpcPathFollower
     {
         _path.Clear();
         _currentIndex = 0;
+        _actionTimer = 0f;
+        _stuckTimer = 0f;
+        _correctionCount = 0;
+        _lastPos = _body.transform.position;
         ForceRepath = false;
         _motor.Reset();
         NpcNativeSuppressor.SetCrouchRequested(_body, false);
@@ -2304,23 +2355,23 @@ public sealed class NpcPathFollower
             if (_stuckTimer >= timeout)
             {
                 DebugTools.NpcDbg.Log($"[PathFollower] stuck {timeout}s at {pos}, action={step.Action} wp={_currentIndex}/{_path.Count} target={target}");
-                TryPositionCorrection();
+                if (!TryPositionCorrection())
+                {
+                    FailCurrentAction(step, "STUCK");
+                    return false;
+                }
                 _stuckTimer = 0f;
-                AdvanceWaypoint();
-                if (IsFinished) { _body.moveDir = Vector2.zero; return false; }
-                step = _path[_currentIndex];
-                target = step.Position;
+                _actionTimer = 0f;
+                _lastPos = _body.transform.position;
+                return true;
             }
         }
         else _stuckTimer = 0f;
 
         if (_actionTimer >= MaxActionTime)
         {
-            _actionTimer = 0f;
-            AdvanceWaypoint();
-            if (IsFinished) { _body.moveDir = Vector2.zero; return false; }
-            step = _path[_currentIndex];
-            target = step.Position;
+            FailCurrentAction(step, "TIMEOUT");
+            return false;
         }
 
         _lastPos = pos;
@@ -2550,14 +2601,12 @@ public sealed class NpcPathFollower
     private static readonly float[] BackOffsets = { 1.0f, 1.5f, 2.0f };
 
     private int _correctionCount;
-    private void TryPositionCorrection()
+    private bool TryPositionCorrection()
     {
-        // Fix 6.2: 所有修正策略耗尽时请求强制重寻路
         if (_correctionCount >= MaxPositionCorrections)
         {
-            ForceRepath = true;
-            Plugin.Log.LogInfo($"[NpcPathFollower] All corrections exhausted, requesting repath at {_body.transform.position}");
-            return;
+            Plugin.Log.LogInfo($"[NpcPathFollower] All corrections exhausted at {_body.transform.position}");
+            return false;
         }
 
         var pos = (Vector2)_body.transform.position;
@@ -2566,13 +2615,13 @@ public sealed class NpcPathFollower
         // 策略1：嵌入地面 -> 梯度上移0.5/1.0/1.5格（Fix 7.5: 目的地盒体验证）
         var overlap = Physics2D.OverlapPoint(pos, mask);
         if (overlap != null && TryTeleportToFree(pos, LiftOffsets, true, "moved up"))
-            return;
+            return true;
 
         // 策略2：双墙夹住 -> 梯度上移（Fix 7.5: 目的地盒体验证）
         var right = Physics2D.Raycast(pos, Vector2.right, 0.4f, mask);
         var left = Physics2D.Raycast(pos, Vector2.left, 0.4f, mask);
         if (right && left && TryTeleportToFree(pos, LiftOffsets, true, "squeezed out"))
-            return;
+            return true;
 
         // Fix 6.2 策略3：后退脱困 - 反方向梯度后退1.0/1.5/2.0格（Fix 7.5: 目的地盒体验证）
         var moveDirX = _body.moveDir.x;
@@ -2580,11 +2629,20 @@ public sealed class NpcPathFollower
         var backOffsets = new float[BackOffsets.Length];
         for (var i = 0; i < BackOffsets.Length; i++) backOffsets[i] = BackOffsets[i] * backDir;
         if (TryTeleportToFree(pos, backOffsets, false, "backed up"))
-            return;
+            return true;
 
-        // 所有候选目的地均被阻挡 -> 标记强制重寻路
+        Plugin.Log.LogInfo($"[NpcPathFollower] All correction candidates blocked at {pos}");
+        return false;
+    }
+
+    private void FailCurrentAction(PathStep step, string reason)
+    {
+        var from = _currentIndex > 0 ? _path[_currentIndex - 1].Position : (Vector2)_body.transform.position;
+        NpcPathfinder.DisableEdgeTemporarily(from, step.Position, step.Action);
         ForceRepath = true;
-        Plugin.Log.LogInfo($"[NpcPathFollower] All correction candidates blocked, requesting repath at {pos}");
+        _body.moveDir = Vector2.zero;
+        _motor.Stop();
+        DebugTools.NpcDbg.Log($"[PathFollower] action failed reason={reason} action={step.Action} from={from} target={step.Position}");
     }
 
     private void AdvanceWaypoint()

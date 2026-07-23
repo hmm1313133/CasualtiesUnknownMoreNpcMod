@@ -51,6 +51,7 @@ public sealed class NpcMotor
     private bool _jumpAirborne;
     private int _jumpFailCount;
     private float _jumpSuppressTimer;
+    private bool _standForJump;
 
     // ─── 蹬墙状态（连续蹬墙循环：贴墙建立sliding + 节奏起跳 + 弹离回贴） ───
     private float _wallContactTimer;          // 当前连续贴墙时长
@@ -127,6 +128,7 @@ public sealed class NpcMotor
         _wallJumpAirborne = false;
         _jumpFailCount = 0;
         _jumpAirborne = false;
+        _standForJump = false;
         _wallCacheValid = false;
     }
 
@@ -159,8 +161,6 @@ public sealed class NpcMotor
 
         var targetAbove = dir.y > 1.0f;
         var targetBelow = dir.y < -1.5f;
-        // 蹲下中禁跳（低矮通道内跳跃撞天花板）；跳跃抑制期内也禁跳
-        var canJump = _body.crouchAmount <= 0.3f && _jumpSuppressTimer <= 0f;
         var groundedOrCoyote = _body.grounded || _timeSinceGrounded <= CoyoteWindow;
 
         // ── 已抓绳：目标仍在上方则继续爬，否则放绳 ──
@@ -179,9 +179,29 @@ public sealed class NpcMotor
             // 落地评估：统计上次跳跃/蹬墙的无进展次数
             EvalAirborneOutcome(pos);
 
-            // 自动蹲下（仅直扑模式；路径跟随的蹲下由Crouch路点语义管理）：
-            // 当前/前方天花板低且蹲下可通过 → 请求蹲下（吸收原MoveDirectly三段式检测）
-            if (AutoCrouch) ManageAutoCrouch(pos, horizontalDir);
+            var raisedGroundAhead = IsRaisedGroundAhead(pos, horizontalDir);
+            var obstacleAhead = ObstacleAhead(pos, horizontalDir);
+            var needsMobilityJump = obstacleAhead || (targetAbove && raisedGroundAhead);
+
+            // 直扑模式遇到抬高地形时先释放蹲姿，待碰撞体恢复站立后再尝试跳跃。
+            // 真实低顶通道仍由低天花板判定请求蹲下，不能在蹲姿碰撞体内强制起跳。
+            if (AutoCrouch)
+            {
+                if (needsMobilityJump) _standForJump = true;
+                ManageAutoCrouch(pos, horizontalDir, targetAbove, raisedGroundAhead, _standForJump);
+                if (_standForJump && _body.crouchAmount > 0.3f)
+                {
+                    _body.moveDir = Vector2.zero;
+                    _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
+                    DebugTools.NpcDbg.LogThrottled($"motor-stand-jump-{_body.GetInstanceID()}", 0.5f,
+                        $"[Motor] stand before direct jump crouch={_body.crouchAmount:F2} raised={raisedGroundAhead} obstacle={obstacleAhead}");
+                    return MotorStatus.Moving;
+                }
+                if (_standForJump && !needsMobilityJump) _standForJump = false;
+            }
+
+            // 起身流程可能在本帧改变门控，必须在自动蹲下之后计算。
+            var canJump = _body.crouchAmount <= 0.3f && _jumpSuppressTimer <= 0f;
 
             // 反应式抓绳：目标在上方高处且附近有Climbable（绳比蹬墙可靠，优先）
             if (targetAbove && dir.y > RopeGrabMinDy && TryGrabRope(pos))
@@ -208,16 +228,18 @@ public sealed class NpcMotor
             }
 
             // 障碍跳：前缘双高度探测到≥2格墙 → 跳（≤1格台阶由原生TryStepUp免费处理）
-            if (canJump && ObstacleAhead(pos, horizontalDir) && HasHeadroom(pos))
+            if (canJump && obstacleAhead && HasHeadroom(pos))
             {
                 DebugTools.NpcDbg.Log($"[Motor] ObstacleJump pos={pos} dest={_destination}");
                 DoJump(pos);
+                _standForJump = false;
             }
             // 目标正上方：接近目标正下方时上跳
             else if (canJump && targetAbove && Mathf.Abs(dir.x) <= Mathf.Max(2.5f, dir.y) && HasHeadroom(pos))
             {
                 DebugTools.NpcDbg.Log($"[Motor] UpJump pos={pos} dest={_destination}");
                 DoJump(pos);
+                _standForJump = false;
             }
 
             _body.moveDir = new Vector2(horizontalDir, 0f);
@@ -370,25 +392,55 @@ public sealed class NpcMotor
     /// 预蹲检测（吸收自原MoveDirectly）：当前位置或前方2格上半身盒被挡（与原生强制蹲下
     /// 同阈值）时请求蹲下；crouchAmount lerp速率6/s，NPC约6格/s行走，2格≈0.33s预蹲足够。
     /// </summary>
-    private void ManageAutoCrouch(Vector2 pos, float horizontalDir)
+    private void ManageAutoCrouch(Vector2 pos, float horizontalDir, bool targetAbove,
+        bool raisedGroundAhead, bool forceStand)
     {
+        if (forceStand || (targetAbove && raisedGroundAhead))
+        {
+            NpcNativeSuppressor.SetCrouchRequested(_body, false);
+            return;
+        }
+
         var mask = NpcPathfinder.GroundMask;
-        var ceilingLow = IsCrouchPassageAt(pos, mask);
+        var ceilingLow = IsLowCeilingPassageAt(pos, pos, mask);
         if (!ceilingLow)
         {
             var frontPos = pos + Vector2.right * horizontalDir * 2f;
-            ceilingLow = IsCrouchPassageAt(frontPos, mask);
+            ceilingLow = IsLowCeilingPassageAt(frontPos, pos, mask);
         }
         NpcNativeSuppressor.SetCrouchRequested(_body, ceilingLow);
     }
 
-    private static bool IsCrouchPassageAt(Vector2 pos, int mask)
+    private static bool IsLowCeilingPassageAt(Vector2 samplePos, Vector2 bodyPos, int mask)
     {
-        // 必须同时满足“站立上半身被挡”和“蹲姿下半身可容纳”。正面高墙会同时挡住
-        // 上下两个盒，因此不能被误判为低矮通道；真正3-4格净空通道只挡上半身。
-        if (Physics2D.OverlapBox(pos + UpperBoxCenter, UpperBoxSize, 0f, mask) == null)
+        // 必须同时满足“站立上半身被挡”和“蹲姿下半身可容纳”。再排除脚前地面
+        // 从下方向上抬高的情况，避免两格坡被当成从上方压下的低顶通道。
+        if (Physics2D.OverlapBox(samplePos + UpperBoxCenter, UpperBoxSize, 0f, mask) == null)
             return false;
-        return Physics2D.OverlapBox(pos + CrouchBoxCenter, CrouchBoxSize, 0f, mask) == null;
+        if (Physics2D.OverlapBox(samplePos + CrouchBoxCenter, CrouchBoxSize, 0f, mask) != null)
+            return false;
+
+        var footY = bodyPos.y - 2.5f;
+        var groundHit = Physics2D.Raycast(
+            new Vector2(samplePos.x, footY + 2.1f), Vector2.down, 2.2f, mask);
+        var rise = groundHit.collider != null ? groundHit.point.y - footY : 0f;
+        return rise < 0.6f;
+    }
+
+    /// <summary>脚前方是否存在约1至2格抬高地面，供直扑模式优先起身越障。</summary>
+    private static bool IsRaisedGroundAhead(Vector2 pos, float dirX)
+    {
+        var mask = NpcPathfinder.GroundMask;
+        var x = pos.x + dirX * 1.15f;
+        var footY = pos.y - 2.5f;
+        var hit = Physics2D.Raycast(new Vector2(x, footY + 2.2f), Vector2.down, 2.3f, mask);
+        if (hit.collider == null) return false;
+        var rise = hit.point.y - footY;
+        if (rise < 0.6f || rise > 2.4f) return false;
+
+        // 抬高面上方必须至少具备站立净空，否则它仍是高墙/真低顶，不应强制起身跳。
+        var centerOnRaisedGround = new Vector2(x, hit.point.y + 2.5f);
+        return Physics2D.OverlapBox(centerOnRaisedGround, new Vector2(1.5f, 4.8f), 0f, mask) == null;
     }
 
     /// <summary>缓存的贴墙检测：前缘外0.95起探0.5格，中心/腰下1.2格双高度任一命中即算贴墙。</summary>

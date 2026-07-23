@@ -2,7 +2,7 @@
 
 为《Casualties: Unknown Demo》添加更多 NPC 的 BepInEx 模组。NPC 使用游戏原生角色系统（克隆 Experiment 对象），具备完整的肢体物理、动画、血液循环、战斗与智能寻路。
 
-**版本：v0.4.1** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
+**版本：v0.4.2** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
 
 ## 功能特性
 

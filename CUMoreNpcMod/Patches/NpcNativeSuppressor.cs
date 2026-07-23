@@ -65,6 +65,17 @@ public static class NpcNativeSuppressor
 
     private static bool IsRemoteNetworkNpc(Body body) => IsNpc(body) && NpcKrokMpCompat.IsNetworkClient;
 
+    private static void NormalizeNpcTemperature(Body body)
+    {
+        body.temperature = 37f;
+        body.tempDiffFromNormal = 0f;
+        body.clothingTemperature = 0f;
+
+        if (_currentTempMoveMultProp == null)
+            _currentTempMoveMultProp = typeof(Body).GetProperty("currentTemperatureMovementMult");
+        _currentTempMoveMultProp?.SetValue(body, 1f);
+    }
+
     /// <summary>
     /// 在 NPC Start 时写入原生周期检查的首个派生值（均为 private set）。
     /// 首次原生 HandlePeriodicChecks 执行后，这些字段完全由原生逻辑接管。
@@ -209,7 +220,12 @@ public static class NpcNativeSuppressor
     public static class HandleBodyTemperature_Patch
     {
         [HarmonyPrefix]
-        public static bool Prefix(Body __instance) => !IsRemoteNetworkNpc(__instance);
+        public static bool Prefix(Body __instance)
+        {
+            if (!IsNpc(__instance)) return true;
+            NormalizeNpcTemperature(__instance);
+            return false;
+        }
     }
 
     [HarmonyPatch(typeof(Body), "HandleRadiationSickness")]
@@ -317,7 +333,12 @@ public static class NpcNativeSuppressor
     public static class HandleBody_Patch
     {
         [HarmonyPrefix]
-        public static bool Prefix(Body __instance) => !IsRemoteNetworkNpc(__instance);
+        public static bool Prefix(Body __instance)
+        {
+            if (!IsNpc(__instance)) return true;
+            NormalizeNpcTemperature(__instance);
+            return !IsRemoteNetworkNpc(__instance);
+        }
 
         [HarmonyPostfix]
         public static void Postfix(Body __instance)

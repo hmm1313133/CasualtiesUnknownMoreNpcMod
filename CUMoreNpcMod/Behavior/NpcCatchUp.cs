@@ -159,6 +159,7 @@ public sealed class NpcCatchUp
             var distance = Vector2.Distance(standable, playerPos);
             if (distance < EmergencyRingMin || distance > EmergencyRingMax + 2f) continue;
             if (Mathf.Abs(standable.y - playerPos.y) > 3f) continue;
+            if (standable.y < playerPos.y - 1f) continue;
             var block = NpcPathfinder.BodyCenterToStandableBlock(standable);
             if (NpcPathfinder.GetGroundHazard(block.x, block.y - 1) != 0 ||
                 NpcPathfinder.GetLiquid(block.x, block.y) != 0 ||
@@ -172,8 +173,20 @@ public sealed class NpcCatchUp
             }
         }
 
+        if (best == null)
+        {
+            _emergencyTeleportCooldown = EmergencyTeleportCooldown;
+            return false;
+        }
+        if (!HasApproachPath(best.Value, playerPos))
+        {
+            _emergencyTeleportCooldown = NpcPathfinder.LastFindPathBudgetLimited
+                ? 0.1f
+                : EmergencyTeleportCooldown;
+            DebugTools.NpcDbg.Log($"[CatchUp] emergency candidate rejected reason=NO_EXECUTABLE_PATH landing={best.Value}");
+            return false;
+        }
         _emergencyTeleportCooldown = EmergencyTeleportCooldown;
-        if (best == null) return false;
 
         var from = (Vector2)_npcBody.transform.position;
         _npcBody.transform.position = new Vector3(best.Value.x, best.Value.y, _npcBody.transform.position.z);
@@ -250,6 +263,22 @@ public sealed class NpcCatchUp
         return Physics2D.OverlapBox(pos + ColOffset, size, 0f, NpcPathfinder.GroundMask) == null;
     }
 
+    private bool HasApproachPath(Vector2 landing, Vector2 playerPos)
+    {
+        var offsets = new[] { Vector2.zero, Vector2.left * 2f, Vector2.right * 2f };
+        foreach (var offset in offsets)
+        {
+            if (!NpcPathfinder.TryFindStandableNear(playerPos + offset, 3, out var approach)) continue;
+            if (NpcPathfinder.HasCompletePath(landing, approach, _npcBody, out var path))
+            {
+                DebugTools.NpcDbg.Log($"[CatchUp] executable landing={landing} approach={approach} steps={path.Count}");
+                return true;
+            }
+            if (NpcPathfinder.LastFindPathBudgetLimited) return false;
+        }
+        return false;
+    }
+
     private void TryTeleport(Vector2 playerPos, Body player)
     {
         // 玩家移动方向（偏好落点在侧后方=来路方向，增强"一路跑来"观感）
@@ -302,8 +331,8 @@ public sealed class NpcCatchUp
                 // 实际距离下限：standable 修正可能把候选拉回玩家同层近旁（贴脸蹦出）
                 if (Vector2.Distance(standable, playerPos) < 12f) { rejDy++; continue; }
 
-                // 高差限制
-                if (Mathf.Abs(standable.y - playerPos.y) > maxDy) { rejDy++; continue; }
+                // 高差限制；普通追赶不落到玩家下方错层。确需跨层时由正常寻路完成。
+                if (Mathf.Abs(standable.y - playerPos.y) > maxDy || standable.y < playerPos.y - 1f) { rejDy++; continue; }
 
                 // 隐藏：离屏轮要求视口外；近环要求厚墙(≥2格)遮挡
                 var hidden = round == 0
@@ -338,6 +367,12 @@ public sealed class NpcCatchUp
         if (best == null)
         {
             _teleportCooldown = FailRetryInterval; // 全失败 1s 重试（玩家停下后自然可传）
+            return;
+        }
+        if (!HasApproachPath(best.Value, playerPos))
+        {
+            _teleportCooldown = NpcPathfinder.LastFindPathBudgetLimited ? 0.1f : FailRetryInterval;
+            DebugTools.NpcDbg.Log($"[CatchUp] candidate rejected reason=NO_EXECUTABLE_PATH landing={best.Value}");
             return;
         }
 
