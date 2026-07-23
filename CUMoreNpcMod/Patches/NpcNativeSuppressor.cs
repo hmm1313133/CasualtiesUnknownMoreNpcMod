@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using CUMoreNpcMod.Controller;
 using CUMoreNpcMod.Core;
 using HarmonyLib;
@@ -37,7 +38,7 @@ public static class NpcNativeSuppressor
     private static PropertyInfo? _bleedingSpeedMultProp;
     private static PropertyInfo? _bleedClottingSpeedProp;
     private static PropertyInfo? _thirstBloodPressureProp;
-    [System.ThreadStatic] private static bool _isNpcPeriodicCheck;
+    [System.ThreadStatic] private static int _npcLimbFeedbackDepth;
 
     // ─── 蹲下请求（由NpcPathFollower设置） ───
     // 路径跟随器在执行Crouch动作时将Body加入此集合，
@@ -135,6 +136,42 @@ public static class NpcNativeSuppressor
         }
     }
 
+    /// <summary>
+    /// 原生 Dislocate/BreakBone 无条件震动 PlayerCamera.main，NPC 受伤时因此会让玩家
+    /// 产生“自己也受伤”的反馈。保留 NPC 的全部伤情、疼痛和声音，只屏蔽该调用域内的震屏。
+    /// </summary>
+    [HarmonyPatch]
+    public static class Limb_LocalPlayerFeedback_Patch
+    {
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            yield return AccessTools.Method(typeof(Limb), nameof(Limb.Dislocate));
+            yield return AccessTools.Method(typeof(Limb), nameof(Limb.BreakBone));
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(Limb __instance, out bool __state)
+        {
+            __state = __instance.body != null && IsNpc(__instance.body);
+            if (__state)
+                _npcLimbFeedbackDepth++;
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state)
+                _npcLimbFeedbackDepth--;
+        }
+    }
+
+    [HarmonyPatch(typeof(Shaker), nameof(Shaker.Shake))]
+    public static class Shaker_Shake_Patch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix() => _npcLimbFeedbackDepth == 0;
+    }
+
     // ─── Stand Postfix: 修复actualMaxSpeed=0 ───
 
     /// <summary>
@@ -203,38 +240,44 @@ public static class NpcNativeSuppressor
 
     /// <summary>
     /// 原生周期检查负责血压、凝血、免疫、感染、栓塞、卒中、负重和装备派生值。
-    /// NPC 完整放行这些机制，但原生脑损伤特效分支会访问本地 PlayerCamera、反转输入、
-    /// 丢弃装备并启动玩家协程，因此只在该调用作用域内关闭 braindamagefx。
+    /// NPC 完整放行这些机制，但脑健康低于 95 时原版会直接操作 PlayerCamera.main、
+    /// 反转玩家输入、丢弃装备并启动 FlashBrain。将 braindamagefx 的读取替换为按当前
+    /// Body 判断，确保该分支只可能为本地玩家执行。
     /// </summary>
     [HarmonyPatch(typeof(Body), "HandlePeriodicChecks")]
     public static class HandlePeriodicChecks_Patch
     {
-
         [HarmonyPrefix]
-        public static bool Prefix(Body __instance)
+        public static bool Prefix(Body __instance) => !IsRemoteNetworkNpc(__instance);
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
         {
-            _isNpcPeriodicCheck = IsNpc(__instance);
-            return !IsRemoteNetworkNpc(__instance);
+            var getRunSettingBool = AccessTools.Method(
+                typeof(WorldGeneration), nameof(WorldGeneration.GetRunSettingBool));
+            var getBrainDamageFx = AccessTools.Method(
+                typeof(HandlePeriodicChecks_Patch), nameof(GetBrainDamageFx));
+
+            foreach (var instruction in instructions)
+            {
+                if (instruction.Calls(getRunSettingBool))
+                {
+                    instruction.opcode = OpCodes.Ldarg_0;
+                    instruction.operand = null;
+                    yield return instruction;
+                    yield return new CodeInstruction(OpCodes.Call, getBrainDamageFx);
+                }
+                else
+                {
+                    yield return instruction;
+                }
+            }
         }
 
-        [HarmonyFinalizer]
-        public static void Finalizer()
+        public static bool GetBrainDamageFx(string key, Body body)
         {
-            _isNpcPeriodicCheck = false;
-        }
-    }
-
-    [HarmonyPatch(typeof(WorldGeneration), nameof(WorldGeneration.GetRunSettingBool))]
-    public static class PeriodicRunSetting_Patch
-    {
-        [HarmonyPrefix]
-        public static bool Prefix(string key, ref bool __result)
-        {
-            if (!_isNpcPeriodicCheck || key != "braindamagefx")
-                return true;
-
-            __result = false;
-            return false;
+            var enabled = WorldGeneration.GetRunSettingBool(key);
+            return enabled && (key != "braindamagefx" || !IsNpc(body));
         }
     }
 

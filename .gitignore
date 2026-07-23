@@ -6,6 +6,7 @@
 # 项目解决方案与说明
 !.gitignore
 !README.md
+!寻路问题分析与改进建议.md
 !CasualtiesUnknownMoreNpcMod.sln
 
 # 构建路径配置（csproj 引用，构建/部署所需）
