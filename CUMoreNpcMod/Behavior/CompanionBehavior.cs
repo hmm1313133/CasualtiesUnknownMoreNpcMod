@@ -70,6 +70,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase
             CancelRescue(FirstAidInterruptedCooldown);
         IsHolding = false;
         ChangeState(NpcState.Follow);
+        if (GetOwnerBody() == null)
+            Plugin.Log.LogWarning($"[Companion] Follow command has no ready owner for NPC {NpcBody.GetInstanceID()}; assignment will retry while ticking.");
     }
 
     /// <summary>命令：待命——锚定当前位置（复用 Guard 锚点机制）。</summary>
@@ -95,7 +97,7 @@ public sealed class CompanionBehavior : NpcBehaviorBase
         if (_rescueChannel >= 0f)
             CancelRescue(FirstAidInterruptedCooldown);
         IsHolding = false;
-        var player = PlayerCamera.main?.body;
+        var player = GetOwnerBody();
         if (player != null && player.alive)
             SetMoveTarget(player.transform.position);
         ChangeState(NpcState.Follow);
@@ -117,12 +119,23 @@ public sealed class CompanionBehavior : NpcBehaviorBase
     /// <summary>好感度（P3：喂食/被急救积累；门槛解锁命令为后续扩展，本期仅累积记录）</summary>
     public int Affection { get; private set; }
 
+    internal void RestoreStableState(bool isHolding, int affection)
+    {
+        Affection = Mathf.Max(0, affection);
+        if (isHolding) CommandHold();
+        else CommandFollow();
+        FirstAidRequested = false;
+    }
+
+    private Body? GetOwnerBody() =>
+        global::CUMoreNpcMod.Ecology.CompanionOwnerResolver.Resolve(NpcBody);
+
     /// <summary>
     /// 玩家喂食手中食物（P3 §5.1）：食物/药品类可用，伙伴吃掉恢复肢体健康并积累好感。
     /// </summary>
     public bool FeedWithHeldItem()
     {
-        var player = PlayerCamera.main?.body;
+        var player = GetOwnerBody();
         if (player == null || !player.alive) return false;
         if (!player.HoldingItem(player.handSlot)) return false;
 
@@ -148,7 +161,7 @@ public sealed class CompanionBehavior : NpcBehaviorBase
     /// </summary>
     public bool GiveHeldItem()
     {
-        var player = PlayerCamera.main?.body;
+        var player = GetOwnerBody();
         if (player == null || !player.alive) return false;
         if (!player.HoldingItem(player.handSlot)) return false;
 
@@ -232,7 +245,7 @@ public sealed class CompanionBehavior : NpcBehaviorBase
         // 战斗能力过低时逃向玩家身后（§5.4）
         if (NpcHealthState.Capture(NpcBody).CombatFitness < FleeToPlayerHp / 100f)
         {
-            var player = PlayerCamera.main?.body;
+            var player = GetOwnerBody();
             if (player != null && player.alive)
             {
                 var awayFromThreat = ((Vector2)player.transform.position - target.Position).normalized;
@@ -505,7 +518,7 @@ public sealed class CompanionBehavior : NpcBehaviorBase
     protected override void TickDefaultState(float dt)
     {
         // Follow/Idle：跟随玩家（待命时原地驻守）
-        var player = PlayerCamera.main?.body;
+        var player = GetOwnerBody();
         if (player == null)
         {
             NpcBody.moveDir = Vector2.zero;
@@ -555,7 +568,7 @@ public sealed class CompanionBehavior : NpcBehaviorBase
     /// <summary>追击太远放弃，回到跟随。</summary>
     protected override void TickChaseShared(float dt)
     {
-        var player = PlayerCamera.main?.body;
+        var player = GetOwnerBody();
         if (player != null && Vector2.Distance(NpcBody.transform.position, player.transform.position) > ChaseGiveUpDist)
         {
             ChangeState(NpcState.Follow);

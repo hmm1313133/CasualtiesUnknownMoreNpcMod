@@ -366,6 +366,15 @@ public sealed class NpcFramework
             ? jsonEnabled
             : _config.IsNpcEnabled(d.Key);
 
+    internal bool IsNpcEnabledEffective(string key)
+    {
+        var definition = _catalog.FirstOrDefault(d => d.Key == key);
+        return definition != null && IsEnabledDynamic(definition);
+    }
+
+    internal bool TryGetJsonEnabledOverride(string key, out bool enabled) =>
+        _jsonEnabledOverrides.TryGetValue(key, out enabled);
+
     private IReadOnlyList<NpcSpawnRequest> BuildRandomSpawnList(int minNpcs, int maxNpcs, string source)
     {
         var usableCatalog = _catalog.Where(IsEnabledDynamic).ToList();
@@ -554,5 +563,15 @@ public static class NpcFrameworkApi
     internal static NpcModConfig? GetConfigInternal()
     {
         return _instance?.Config;
+    }
+
+    internal static bool IsNpcEnabledEffective(string key) =>
+        _instance?.IsNpcEnabledEffective(key) ?? false;
+
+    internal static bool TryGetJsonEnabledOverride(string key, out bool enabled)
+    {
+        if (_instance != null) return _instance.TryGetJsonEnabledOverride(key, out enabled);
+        enabled = false;
+        return false;
     }
 }

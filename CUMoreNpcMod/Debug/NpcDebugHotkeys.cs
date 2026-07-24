@@ -50,6 +50,8 @@ public sealed class NpcDebugHotkeys
         if (Input.GetKeyDown(KeyCode.F10))
         {
             NpcDbg.Enabled = !NpcDbg.Enabled;
+            if (Plugin.VerboseLogsEntry != null)
+                Plugin.VerboseLogsEntry.Value = NpcDbg.Enabled;
             _log.LogInfo($"[Debug] F10 - VerboseNpcLogs={(NpcDbg.Enabled ? "ON" : "OFF")}");
         }
     }

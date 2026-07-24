@@ -1,3 +1,4 @@
+using CUMoreNpcMod.Ecology;
 using UnityEngine;
 
 namespace CUMoreNpcMod.Behavior;
@@ -212,9 +213,7 @@ public sealed class NpcCatchUp
     private static bool IsOffScreen(Vector2 pos)
     {
         var cam = Camera.main;
-        if (cam == null) return false;
-        var vp = cam.WorldToViewportPoint(pos);
-        return !(vp.z > 0f && vp.x is >= -0.1f and <= 1.1f && vp.y is >= -0.1f and <= 1.1f);
+        return cam != null && ObservationService.IsOffScreen(pos, cam);
     }
 
     /// <summary>
@@ -223,18 +222,8 @@ public sealed class NpcCatchUp
     /// 1 格薄地板/薄墙不满足，杜绝"穿地板传到玩家正下方"式穿帮（tilemap 是复合碰撞体，
     /// 无法用碰撞体计数测厚度，双向射线是对复合碰撞体唯一可靠的近似）。
     /// </summary>
-    private static bool IsThickWallHidden(Vector2 from, Vector2 to)
-    {
-        var delta = to - from;
-        var dist = delta.magnitude;
-        if (dist < 0.5f) return false;
-        var dir = delta / dist;
-        var fwd = Physics2D.Raycast(from, dir, dist, NpcPathfinder.GroundMask);
-        if (fwd.collider == null) return false; // 无遮挡=看得见
-        var bwd = Physics2D.Raycast(to, -dir, dist, NpcPathfinder.GroundMask);
-        var thickness = dist - fwd.distance - (bwd.collider != null ? bwd.distance : 0f);
-        return thickness >= 2f;
-    }
+    private static bool IsThickWallHidden(Vector2 from, Vector2 to) =>
+        ObservationService.IsThickWallHidden(from, to);
 
     /// <summary>
     /// 玩家到视口四角的最大世界距离（开阔地落点须超出此半径才真正离屏）。
@@ -369,12 +358,8 @@ public sealed class NpcCatchUp
             _teleportCooldown = FailRetryInterval; // 全失败 1s 重试（玩家停下后自然可传）
             return;
         }
-        if (!HasApproachPath(best.Value, playerPos))
-        {
-            _teleportCooldown = NpcPathfinder.LastFindPathBudgetLimited ? 0.1f : FailRetryInterval;
-            DebugTools.NpcDbg.Log($"[CatchUp] candidate rejected reason=NO_EXECUTABLE_PATH landing={best.Value}");
-            return;
-        }
+        // 普通追赶传送用于打破远距离寻路失败，不能再以完整 A* 路径作为硬门槛。
+        // 落点此前已通过同区域、站立、危害和碰撞检查，传送后会立即重新寻路。
 
         // ── 传送后处理（§5.6） ──
         var from = (Vector2)_npcBody.transform.position;

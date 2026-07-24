@@ -17,9 +17,9 @@ internal static class WorldRegenPatch
 {
     private static void Prefix()
     {
-        global::CUMoreNpcMod.Plugin.Log.LogInfo("[WorldRegen] RegenerateWorld detected: cleaning up NPCs and pathfinder caches.");
+        global::CUMoreNpcMod.Plugin.Log.LogInfo("[WorldRegen] RegenerateWorld detected: freezing ecology and cleaning old world state.");
+        global::CUMoreNpcMod.Plugin.NotifyWorldRegenerationStarted();
         NpcSpawnManager.OnWorldUnloaded();
         NpcPathfinder.ClearAllCaches();
-        global::CUMoreNpcMod.Plugin.RearmWorldReady();
     }
 }

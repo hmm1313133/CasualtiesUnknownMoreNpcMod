@@ -4,6 +4,7 @@ using System.Linq;
 using BepInEx.Configuration;
 using CUMoreNpcMod.Core;
 using CUMoreNpcMod.DebugTools;
+using CUMoreNpcMod.Ecology;
 using CUMoreNpcMod.Util;
 using TMPro;
 using UnityEngine;
@@ -23,7 +24,8 @@ namespace CUMoreNpcMod.Controller;
 /// 挂载/字体/缩放沿用 NpcCommandMenu 已验证约定：GlobalDark.main.canvas、tooltip 像素字体、
 /// localScale=uiScale、防御性补挂 GraphicRaycaster。
 ///
-/// 设置改动直接写 BepInEx ConfigEntry（即时生效+自动落盘，NpcFramework 已动态读取）；
+/// 设置改动直接写 BepInEx ConfigEntry 并自动落盘。生态总开关和类型开关即时生效；
+/// 难度、人口、维护、回收、宽限和种子在下一次 world-ready 捕获为不可变快照。
 /// 生成/删除复用 NpcSpawnManager.SpawnOfType / NpcController.DestroyNpc（与 npcspawn/npcremove 一致）。
 ///
 /// 已知限制（与 Expie/命令菜单一致）：打开时不拦截游戏内开火/移动输入，不暂停游戏。
@@ -492,27 +494,34 @@ public static class NpcSettingMenu
         _y = -6f;
 
         var cfg = NpcFrameworkApi.GetConfigInternal();
-        if (cfg == null || _content == null) return;
+        var ecology = EcologyRuntime.Current;
+        if (cfg == null || ecology == null || _content == null) return;
+        var ecoCfg = ecology.Config;
 
-        // ── 全局 ──
-        SectionHeader(I18n.Tr("npc.setting.section.global"));
-        AddToggleRow(I18n.Tr("npc.setting.enable_mod"), cfg.EnableMod);
-        AddFeatureModeRow(cfg.FeatureMode);
-        AddIntStepperRow(I18n.Tr("npc.setting.max_concurrent"), cfg.MaxConcurrentNpcs, 0, 50);
-        AddFloatStepperRow(I18n.Tr("npc.setting.spawn_interval"), cfg.SpawnCheckIntervalSeconds, 1f, 30f, "s");
+        // ── 生态系统：只有总开关即时生效，其余值在下一层/新世界捕获 ──
+        SectionHeader(I18n.Tr("npc.setting.section.ecology"));
+        AddEcologyStatusRow(ecology);
+        AddToggleRow(I18n.Tr("npc.setting.ecology_enabled"), ecoCfg.Enabled, true);
+        AddDifficultyRow(ecoCfg.Difficulty);
+        AddIntStepperRow(I18n.Tr("npc.setting.ecology_seed"), ecoCfg.Seed, 0, 999999);
 
-        // ── 生成数量 ──
-        SectionHeader(I18n.Tr("npc.setting.section.spawncount"));
-        AddIntStepperRow(I18n.Tr("npc.setting.world_min"), cfg.WorldSpawnMinNpcs, 0, 20,
-            v => { if (cfg.WorldSpawnMaxNpcs.Value < v) cfg.WorldSpawnMaxNpcs.Value = v; });
-        AddIntStepperRow(I18n.Tr("npc.setting.world_max"), cfg.WorldSpawnMaxNpcs, 0, 20,
-            v => { if (cfg.WorldSpawnMinNpcs.Value > v) cfg.WorldSpawnMinNpcs.Value = v; });
-        AddIntStepperRow(I18n.Tr("npc.setting.event_min"), cfg.EventSpawnMinNpcs, 0, 20,
-            v => { if (cfg.EventSpawnMaxNpcs.Value < v) cfg.EventSpawnMaxNpcs.Value = v; });
-        AddIntStepperRow(I18n.Tr("npc.setting.event_max"), cfg.EventSpawnMaxNpcs, 0, 20,
-            v => { if (cfg.EventSpawnMinNpcs.Value > v) cfg.EventSpawnMinNpcs.Value = v; });
+        SectionHeader(I18n.Tr("npc.setting.section.population"));
+        AddIntStepperRow(I18n.Tr("npc.setting.base_target"), ecoCfg.CustomBaseTarget, 0, 100);
+        AddIntStepperRow(I18n.Tr("npc.setting.hard_cap"), ecoCfg.CustomHardCap, 0, 100);
+        AddNextLayerHint("npc.setting.custom_next_layer_hint");
 
-        // ── NPC 类型 ──
+        SectionHeader(I18n.Tr("npc.setting.section.maintenance"));
+        AddFloatStepperRow(I18n.Tr("npc.setting.maintenance_interval"), ecoCfg.CustomMaintenanceInterval, 1f, 600f, "s");
+        AddFloatStepperRow(I18n.Tr("npc.setting.landing_grace"), ecoCfg.CustomLandingGrace, 0f, 1800f, "s", 15f);
+        AddNextLayerHint("npc.setting.custom_next_layer_hint");
+        AddFloatStepperRow(I18n.Tr("npc.setting.maintenance_jitter"), ecoCfg.MaintenanceJitter, 0f, 0.5f, "", 0.05f, "0%");
+        AddIntStepperRow(I18n.Tr("npc.setting.batch_limit"), ecoCfg.MaintenanceBatchLimit, 1, 10);
+        AddFloatStepperRow(I18n.Tr("npc.setting.recycle_distance"), ecoCfg.RecycleDistance, 20f, 500f, "m", 10f);
+        AddFloatStepperRow(I18n.Tr("npc.setting.recycle_unobserved"), ecoCfg.RecycleUnobservedSeconds, 5f, 600f, "s", 5f);
+        AddFloatStepperRow(I18n.Tr("npc.setting.layer_grace"), ecoCfg.LayerGraceSeconds, 0f, 600f, "s", 5f);
+        AddNextLayerHint("npc.setting.next_layer_hint");
+
+        // ── NPC 类型与调试管理 ──
         SectionHeader(I18n.Tr("npc.setting.section.types"));
         AddSpawnPosRow();
         foreach (var def in NpcFrameworkApi.Catalog)
@@ -546,12 +555,15 @@ public static class NpcSettingMenu
     }
 
     /// <summary>整行可点的开关行：左侧标签，右侧 ON/OFF。</summary>
-    private static void AddToggleRow(string label, ConfigEntry<bool> entry, Action<bool>? onChanged = null)
+    private static void AddToggleRow(string label, ConfigEntry<bool> entry, bool appliesImmediately,
+        Action<bool>? onChanged = null)
     {
         var row = RowBase(36f, true, () =>
         {
             PlaySnd(PlayerCamera.UISoundType.MiniClick);
+            var previous = entry.Value;
             entry.Value = !entry.Value;
+            LogConfigChange(entry.Definition, previous, entry.Value, appliesImmediately);
             onChanged?.Invoke(entry.Value);
             RefreshAll();
         });
@@ -560,33 +572,72 @@ public static class NpcSettingMenu
         _refreshers.Add(() => SetOnOff(state, entry.Value));
     }
 
-    private static void AddFeatureModeRow(ConfigEntry<NpcFeatureMode> entry)
+    private static void AddEcologyStatusRow(EcologyRuntime ecology)
+    {
+        var row = RowBase(48f, false, null);
+        var title = RowLabel(row, I18n.Tr("npc.setting.ecology_status"), 15f, TextMain, 150f);
+        title.rectTransform.anchoredPosition = new Vector2(12f, 9f);
+        var value = MakeText(row, "", 14f, TextSub, TextAlignmentOptions.MidlineRight, FontStyles.Bold);
+        var valueRt = value.rectTransform;
+        valueRt.anchorMin = valueRt.anchorMax = new Vector2(1f, 0.5f);
+        valueRt.pivot = new Vector2(1f, 0.5f);
+        valueRt.anchoredPosition = new Vector2(-12f, 9f);
+        valueRt.sizeDelta = new Vector2(300f, 24f);
+        var detail = MakeText(row, "", 12f, TextDim, TextAlignmentOptions.MidlineRight);
+        var detailRt = detail.rectTransform;
+        detailRt.anchorMin = detailRt.anchorMax = new Vector2(1f, 0.5f);
+        detailRt.pivot = new Vector2(1f, 0.5f);
+        detailRt.anchoredPosition = new Vector2(-12f, -11f);
+        detailRt.sizeDelta = new Vector2(450f, 20f);
+        _refreshers.Add(() =>
+        {
+            var pendingDifficulty = ecology.HasActiveSnapshot && ecology.ActiveDifficulty != ecology.Config.Difficulty.Value;
+            value.text = $"{ecology.Phase} · {ecology.ActiveDifficulty}" +
+                         (pendingDifficulty ? " · " + I18n.Tr("npc.setting.pending") : "");
+            value.color = !ecology.Enabled ? Red : pendingDifficulty ? Amber : Green;
+            detail.text = I18n.TrFmt("npc.setting.ecology_detail", ecology.RaiderActual,
+                ecology.RaiderTarget, ecology.PendingSpawns, ecology.HardCap,
+                ecology.CompanionRoster.PendingCount);
+        });
+    }
+
+    private static void AddDifficultyRow(ConfigEntry<EcologyDifficulty> entry)
     {
         var row = RowBase(36f, true, () =>
         {
-            PlaySnd(PlayerCamera.UISoundType.MiniClick);
+            var previous = entry.Value;
             entry.Value = entry.Value switch
             {
-                NpcFeatureMode.Disabled => NpcFeatureMode.WorldSpawnOnly,
-                NpcFeatureMode.WorldSpawnOnly => NpcFeatureMode.EventSpawnOnly,
-                NpcFeatureMode.EventSpawnOnly => NpcFeatureMode.Both,
-                _ => NpcFeatureMode.Disabled,
+                EcologyDifficulty.Symbiosis => EcologyDifficulty.Wild,
+                EcologyDifficulty.Wild => EcologyDifficulty.HuntingGround,
+                EcologyDifficulty.HuntingGround => EcologyDifficulty.Abyss,
+                EcologyDifficulty.Abyss => EcologyDifficulty.Custom,
+                _ => EcologyDifficulty.Symbiosis
             };
+            LogConfigChange(entry.Definition, previous, entry.Value, false);
+            PlaySnd(PlayerCamera.UISoundType.MiniClick);
             RefreshAll();
         });
-        RowLabel(row, I18n.Tr("npc.setting.feature_mode"), 16f, TextMain, 240f);
-        var val = RightStateText(row, 16f, 180f);
+        RowLabel(row, I18n.Tr("npc.setting.difficulty"), 16f, TextMain, 240f);
+        var val = RightStateText(row, 16f, 190f);
         _refreshers.Add(() =>
         {
-            val.text = entry.Value switch
-            {
-                NpcFeatureMode.Disabled => I18n.Tr("npc.setting.mode.disabled"),
-                NpcFeatureMode.WorldSpawnOnly => I18n.Tr("npc.setting.mode.world"),
-                NpcFeatureMode.EventSpawnOnly => I18n.Tr("npc.setting.mode.event"),
-                _ => I18n.Tr("npc.setting.mode.both"),
-            };
-            val.color = entry.Value == NpcFeatureMode.Disabled ? Red : Green;
+            val.text = I18n.Tr("npc.setting.difficulty." + entry.Value.ToString().ToLowerInvariant());
+            val.color = entry.Value == EcologyDifficulty.Custom ? Amber : Green;
         });
+    }
+
+    private static void AddNextLayerHint(string localizationKey)
+    {
+        if (_content == null) return;
+        var text = MakeText(_content, I18n.Tr(localizationKey), 12f, TextDim,
+            TextAlignmentOptions.MidlineRight);
+        var rt = text.rectTransform;
+        rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 1f);
+        rt.pivot = new Vector2(0.5f, 1f);
+        rt.anchoredPosition = new Vector2(0f, _y);
+        rt.sizeDelta = new Vector2(ContentWidth - 8f, 20f);
+        _y -= 24f;
     }
 
     private static void AddIntStepperRow(string label, ConfigEntry<int> entry, int min, int max,
@@ -598,14 +649,18 @@ public static class NpcSettingMenu
         _refreshers.Add(() => val.text = entry.Value.ToString());
         StepperButton(row, "<", 112f, () =>
         {
+            var previous = entry.Value;
             entry.Value = Mathf.Clamp(entry.Value - 1, min, max);
+            LogConfigChange(entry.Definition, previous, entry.Value, false);
             afterSet?.Invoke(entry.Value);
             PlaySnd(PlayerCamera.UISoundType.MiniClick);
             RefreshAll();
         });
         StepperButton(row, ">", 14f, () =>
         {
+            var previous = entry.Value;
             entry.Value = Mathf.Clamp(entry.Value + 1, min, max);
+            LogConfigChange(entry.Definition, previous, entry.Value, false);
             afterSet?.Invoke(entry.Value);
             PlaySnd(PlayerCamera.UISoundType.MiniClick);
             RefreshAll();
@@ -613,21 +668,31 @@ public static class NpcSettingMenu
     }
 
     private static void AddFloatStepperRow(string label, ConfigEntry<float> entry, float min, float max,
-        string suffix)
+        string suffix, float step = 1f, string? zeroLabel = null)
     {
         var row = RowBase(36f, false, null);
         RowLabel(row, label, 16f, TextMain, 280f);
-        var val = RightStateText(row, 16f, 64f, 52f);
-        _refreshers.Add(() => val.text = Mathf.RoundToInt(entry.Value) + suffix);
-        StepperButton(row, "<", 120f, () =>
+        var val = RightStateText(row, 16f, 72f, 48f);
+        _refreshers.Add(() =>
         {
-            entry.Value = Mathf.Clamp(entry.Value - 1f, min, max);
+            if (zeroLabel != null)
+                val.text = Mathf.RoundToInt(entry.Value * 100f) + "%";
+            else
+                val.text = Mathf.RoundToInt(entry.Value) + suffix;
+        });
+        StepperButton(row, "<", 124f, () =>
+        {
+            var previous = entry.Value;
+            entry.Value = Mathf.Clamp(entry.Value - step, min, max);
+            LogConfigChange(entry.Definition, previous, entry.Value, false);
             PlaySnd(PlayerCamera.UISoundType.MiniClick);
             RefreshAll();
         });
         StepperButton(row, ">", 14f, () =>
         {
-            entry.Value = Mathf.Clamp(entry.Value + 1f, min, max);
+            var previous = entry.Value;
+            entry.Value = Mathf.Clamp(entry.Value + step, min, max);
+            LogConfigChange(entry.Definition, previous, entry.Value, false);
             PlaySnd(PlayerCamera.UISoundType.MiniClick);
             RefreshAll();
         });
@@ -655,7 +720,7 @@ public static class NpcSettingMenu
         var entry = Plugin.VerboseLogsEntry;
         if (entry != null)
         {
-            AddToggleRow(I18n.Tr("npc.setting.verbose_logs"), entry, v => NpcDbg.Enabled = v);
+            AddToggleRow(I18n.Tr("npc.setting.verbose_logs"), entry, true, v => NpcDbg.Enabled = v);
         }
         else
         {
@@ -717,11 +782,18 @@ public static class NpcSettingMenu
 
         // 启用开关（上排右）
         var enableEntry = cfg.GetEnableEntry(def.Key);
-        var toggleBtn = PixelButton(row, "", 15f, TextDim, RedBg, new Vector2(64f, 26f), () =>
+        var hasJsonOverride = NpcFrameworkApi.TryGetJsonEnabledOverride(def.Key, out var jsonEnabled);
+        var toggleBtn = PixelButton(row, "", 15f, TextDim, RedBg, new Vector2(86f, 26f), () =>
         {
-            if (enableEntry == null) return;
+            if (enableEntry == null || hasJsonOverride)
+            {
+                if (hasJsonOverride) ShowStatus(I18n.Tr("npc.setting.json_override"), true);
+                return;
+            }
             PlaySnd(PlayerCamera.UISoundType.MiniClick);
+            var previous = enableEntry.Value;
             enableEntry.Value = !enableEntry.Value;
+            LogConfigChange(enableEntry.Definition, previous, enableEntry.Value, true);
             RefreshAll();
         });
         var tbRt = (RectTransform)toggleBtn.transform;
@@ -732,35 +804,25 @@ public static class NpcSettingMenu
         var toggleImg = toggleBtn.GetComponent<Image>();
         _refreshers.Add(() =>
         {
-            var on = enableEntry == null || enableEntry.Value;
-            SetOnOff(toggleLabel, on);
-            toggleImg.color = Color.white; // 颜色走 ColorBlock，由下方 colors 覆盖常态
+            var on = hasJsonOverride ? jsonEnabled : enableEntry == null || enableEntry.Value;
+            toggleLabel.text = hasJsonOverride
+                ? "JSON " + I18n.Tr(on ? "npc.setting.on" : "npc.setting.off")
+                : I18n.Tr(on ? "npc.setting.on" : "npc.setting.off");
+            toggleLabel.color = hasJsonOverride ? Amber : on ? Green : Red;
+            toggleImg.color = Color.white;
             var cb = toggleBtn.colors;
-            cb.normalColor = on ? GreenBg : RedBg;
+            cb.normalColor = hasJsonOverride ? RowBgPress : on ? GreenBg : RedBg;
             toggleBtn.colors = cb;
         });
 
-        // 权重步进（下排左）："权重 < 10 >"
-        var wLabel = MakeText(row, I18n.Tr("npc.setting.weight"), 13f, TextSub, TextAlignmentOptions.MidlineLeft);
-        var wlRt = wLabel.rectTransform;
-        wlRt.anchorMin = wlRt.anchorMax = new Vector2(0f, 0f);
-        wlRt.pivot = new Vector2(0f, 0f);
-        wlRt.anchoredPosition = new Vector2(12f, 8f);
-        wlRt.sizeDelta = new Vector2(48f, 22f);
-
-        var wVal = MakeText(row, "", 15f, TextMain, TextAlignmentOptions.Center);
-        var wvRt = wVal.rectTransform;
-        wvRt.anchorMin = wvRt.anchorMax = new Vector2(0f, 0f);
-        wvRt.pivot = new Vector2(0f, 0f);
-        wvRt.anchoredPosition = new Vector2(92f, 8f);
-        wvRt.sizeDelta = new Vector2(42f, 22f);
-        _refreshers.Add(() =>
-            wVal.text = cfg.GetSpawnWeight(def.Key, def.SpawnWeight).ToString());
-
-        SmallStepper(row, "<", 62f, () =>
-            cfg.SetSpawnWeightOverride(def.Key, cfg.GetSpawnWeight(def.Key, def.SpawnWeight) - 1));
-        SmallStepper(row, ">", 138f, () =>
-            cfg.SetSpawnWeightOverride(def.Key, cfg.GetSpawnWeight(def.Key, def.SpawnWeight) + 1));
+        var source = MakeText(row,
+            def.Key == "raider" ? I18n.Tr("npc.setting.type.ecology") : I18n.Tr("npc.setting.type.debug"),
+            12f, TextDim, TextAlignmentOptions.MidlineLeft);
+        var sourceRt = source.rectTransform;
+        sourceRt.anchorMin = sourceRt.anchorMax = new Vector2(0f, 0f);
+        sourceRt.pivot = new Vector2(0f, 0f);
+        sourceRt.anchoredPosition = new Vector2(12f, 8f);
+        sourceRt.sizeDelta = new Vector2(180f, 22f);
 
         // 生成/清除按钮（下排右）
         BottomButton(row, "+1", Amber, -144f, () => DoSpawn(def, 1));
@@ -992,21 +1054,6 @@ public static class NpcSettingMenu
         rt.anchoredPosition = new Vector2(-rightInset, 0f);
     }
 
-    /// <summary>NPC 类型行下排的小步进按钮（左对齐，x 为行内左偏移）。</summary>
-    private static void SmallStepper(RectTransform row, string label, float x, UnityAction onClick)
-    {
-        var btn = PixelButton(row, label, 14f, TextDim, RowBgPress, new Vector2(26f, 22f), () =>
-        {
-            PlaySnd(PlayerCamera.UISoundType.MiniClick);
-            onClick();
-            RefreshAll();
-        });
-        var rt = (RectTransform)btn.transform;
-        rt.anchorMin = rt.anchorMax = new Vector2(0f, 0f);
-        rt.pivot = new Vector2(0f, 0f);
-        rt.anchoredPosition = new Vector2(x, 8f);
-    }
-
     /// <summary>NPC 类型行下排右侧按钮（rightInset 为负坐标即距右缘内缩）。</summary>
     private static void BottomButton(RectTransform row, string label, Color borderColor, float rightInset,
         UnityAction onClick)
@@ -1095,6 +1142,14 @@ public static class NpcSettingMenu
     }
 
     // ─── 刷新与反馈 ───
+
+    private static void LogConfigChange<T>(ConfigDefinition definition, T previous, T current,
+        bool appliesImmediately)
+    {
+        if (EqualityComparer<T>.Default.Equals(previous, current)) return;
+        Plugin.Log.LogInfo($"[NpcSettings] {definition.Section}.{definition.Key}: {previous} -> {current}; " +
+                           $"applies={(appliesImmediately ? "immediately" : "next-world-ready")}");
+    }
 
     private static void RefreshAll()
     {

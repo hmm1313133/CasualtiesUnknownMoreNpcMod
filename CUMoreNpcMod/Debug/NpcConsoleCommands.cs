@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using CUMoreNpcMod.Controller;
 using CUMoreNpcMod.Core;
+using CUMoreNpcMod.Ecology;
 using UnityEngine;
 
 namespace CUMoreNpcMod.DebugTools;
@@ -28,13 +29,8 @@ public static class NpcConsoleCommands
         if (_registered) return;
         try
         {
-            if (ConsoleScript.SearchExact("npcspawn") != null)
-            {
-                _registered = true;
-                return;
-            }
-
-            ConsoleScript.Commands.Add(new Command(
+            if (ConsoleScript.SearchExact("npcspawn") == null)
+                ConsoleScript.Commands.Add(new Command(
                 "npcspawn",
                 "Spawns NPCs of a given type. Run without arguments to list types. (CUMoreNpcMod)",
                 SpawnCmd,
@@ -46,25 +42,34 @@ public static class NpcConsoleCommands
                 ("int count", "Optional amount to spawn (default 1, max 20)"),
                 ("position", "Optional spawn position (default: on ground near player)")));
 
-            ConsoleScript.Commands.Add(new Command(
-                "npcremove",
-                "Removes NPCs of a given type (closest to player first). (CUMoreNpcMod)",
-                RemoveCmd,
-                new Dictionary<int, List<string>>
-                {
-                    { 0, NpcFrameworkApi.Catalog.Select(d => d.Key).Concat(new[] { "all" }).ToList() },
-                },
-                ("string type", "NPC type key, or \"all\""),
-                ("int count", "Optional max amount to remove (default: all matching)")));
+            if (ConsoleScript.SearchExact("npcremove") == null)
+                ConsoleScript.Commands.Add(new Command(
+                    "npcremove",
+                    "Removes NPCs of a given type (closest to player first). (CUMoreNpcMod)",
+                    RemoveCmd,
+                    new Dictionary<int, List<string>>
+                    {
+                        { 0, NpcFrameworkApi.Catalog.Select(d => d.Key).Concat(new[] { "all" }).ToList() },
+                    },
+                    ("string type", "NPC type key, or \"all\""),
+                    ("int count", "Optional max amount to remove (default: all matching)")));
 
-            ConsoleScript.Commands.Add(new Command(
-                "npclist",
-                "Lists all active NPCs with type, health and position. (CUMoreNpcMod)",
-                ListCmd,
-                null));
+            if (ConsoleScript.SearchExact("npclist") == null)
+                ConsoleScript.Commands.Add(new Command(
+                    "npclist",
+                    "Lists all active NPCs with type, health and position. (CUMoreNpcMod)",
+                    ListCmd,
+                    null));
+
+            if (ConsoleScript.SearchExact("ecologystatus") == null)
+                ConsoleScript.Commands.Add(new Command(
+                    "ecologystatus",
+                    "Shows NPC ecology phase, timers, population and placement diagnostics. (CUMoreNpcMod)",
+                    EcologyStatusCmd,
+                    null));
 
             _registered = true;
-            Plugin.Log.LogInfo("[NpcCmd] Console commands registered: npcspawn / npcremove / npclist");
+            Plugin.Log.LogInfo("[NpcCmd] Console commands registered: npcspawn / npcremove / npclist / ecologystatus");
         }
         catch (Exception ex)
         {
@@ -158,6 +163,31 @@ public static class NpcConsoleCommands
             return $"{n.Definition.Key} fitness={fitness}% pos=({pos.x:F0},{pos.y:F0}) alive={n.IsAlive}";
         });
         Echo($"Active NPCs ({NpcController.Count}):\n" + string.Join("\n", lines));
+    }
+
+    private static void EcologyStatusCmd(string[] args)
+    {
+        var runtime = EcologyRuntime.Current;
+        if (runtime == null)
+        {
+            Echo("Ecology runtime unavailable.");
+            return;
+        }
+
+        var authority = NpcKrokMpCompat.IsSpawnAuthority();
+        Echo(string.Format(CultureInfo.InvariantCulture,
+            "Ecology: phase={0} authority={1} layer={2}\n" +
+            "Raider: target={3} actual={4} pending={5} deficit={6}\n" +
+            "Timers: grace={7:0.0}s maintenance={8:0.0}s\n" +
+            "Limits: live={9}/{10} corpses={11} reserved={12}\n" +
+            "Placement: lastFailure={13}\n" +
+            "Companion: roster={14} entities={15} pendingRestore={16}",
+            runtime.Phase, authority, runtime.Layer,
+            runtime.RaiderTarget, runtime.RaiderActual, runtime.PendingSpawns, runtime.RaiderDeficit,
+            runtime.GraceRemainingSeconds, runtime.MaintenanceRemainingSeconds,
+            runtime.Ledger.LiveCount, runtime.HardCap, runtime.Ledger.CorpseCount, runtime.Budget.Reserved,
+            runtime.LastPlacementFailure, runtime.CompanionRoster.Count,
+            runtime.CompanionRoster.ActiveCount, runtime.CompanionRoster.PendingCount));
     }
 
     // ─── 工具 ───

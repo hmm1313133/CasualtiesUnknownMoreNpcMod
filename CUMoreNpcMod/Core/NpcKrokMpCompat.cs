@@ -12,30 +12,36 @@ namespace CUMoreNpcMod.Core;
 /// KrokMP 缺失/签名漂移时单机行为完全不受影响。
 ///
 /// 已核实的反射点（_decompiled_krokmp）：
-/// - Net.is_server/is_client/is_dedicated_server       public static 属性   (Net.cs:48-56)
-/// - Net.network_system_is_running                     public static 字段   (Net.cs:41)
-/// - Net.IsNetworkActiveAndIsServer()                  public static 方法   (Net.cs:1022)
-/// - Net.IsNetworkActiveAndIsWorldGenerated()          public static 方法   (Net.cs:1067)
+/// - Net.running/is_server/is_client/is_dedicated_server public static 属性 (Net.cs:44-56)
+/// - KrokoshaScavMultiplayer.IsNetworkActiveAndIsServer() public static 方法 (KrokoshaScavMultiplayer.cs:1022)
+/// - KrokoshaScavMultiplayer.IsNetworkActiveAndIsWorldGenerated() public static 方法 (KrokoshaScavMultiplayer.cs:1067)
 /// - NetBody.CreateNewNPC(Vector2, string)             public static 方法   (NetBody.cs:736)
 /// - NetBody.DestroyNPC(NetBody)                       public static 方法   (NetBody.cs:762)
-/// - NetBody.body                                      public 属性          (NetBody.cs:46)
+/// - NetBody.body/bodyname                             public 属性          (NetBody.cs:46/105)
 /// - NetPlayer.AllLivingPlayers                        public static 字段   (NetPlayer.cs:40)
 /// - NetPlayer.body                                    public 字段          (NetPlayer.cs:120)
 /// </summary>
 public static class NpcKrokMpCompat
 {
     private static bool _checked;
+    private static bool _authorityBindingErrorLogged;
 
-    private static FieldInfo? _networkRunningField;    // Net.network_system_is_running
+    private static PropertyInfo? _networkRunningProp;  // Net.running
+    private static FieldInfo? _legacyNetworkRunningField;
     private static PropertyInfo? _isDedicatedProp;     // Net.is_dedicated_server
-    private static MethodInfo? _isActiveServerMethod;  // Net.IsNetworkActiveAndIsServer()
-    private static MethodInfo? _isActiveClientMethod;  // Net.IsNetworkActiveAndIsClient()
-    private static MethodInfo? _isWorldGeneratedMethod;// Net.IsNetworkActiveAndIsWorldGenerated()
+    private static MethodInfo? _isActiveServerMethod;  // KrokoshaScavMultiplayer.IsNetworkActiveAndIsServer()
+    private static MethodInfo? _isActiveClientMethod;  // KrokoshaScavMultiplayer.IsNetworkActiveAndIsClient()
+    private static MethodInfo? _isWorldGeneratedMethod;// KrokoshaScavMultiplayer.IsNetworkActiveAndIsWorldGenerated()
     private static MethodInfo? _createNpcMethod;       // NetBody.CreateNewNPC(Vector2, string)
     private static MethodInfo? _destroyNpcMethod;      // NetBody.DestroyNPC(NetBody)
     private static PropertyInfo? _netBodyProp;         // NetBody.body
     private static FieldInfo? _allLivingPlayersField;  // NetPlayer.AllLivingPlayers
+    private static FieldInfo? _bodyToPlayerField;      // NetPlayer.BodyToPlayerDict
     private static FieldInfo? _netPlayerBodyField;     // NetPlayer.body
+    private static FieldInfo? _serverPlayerStateField; // NetPlayer.server_plrstate
+    private static FieldInfo? _finishedWorldgenField;  // Server_PlayerState.finished_worldgen
+    private static FieldInfo? _isLoadedInField;        // Server_PlayerState.is_loaded_in
+    private static MethodInfo? _getPersistentIdMethod; // NetPlayer.GetPersistentId()
     private static MethodInfo? _queueHealthSyncMethod; // MedicalSync.Server_QueueSendCharacterHealth(NetBody, bool)
 
     internal static MethodInfo? ServerMeleeDamageMethod { get; private set; }
@@ -48,10 +54,10 @@ public static class NpcKrokMpCompat
     /// <summary>KrokoshaCasualtiesMP.NetBody 类型（手动 Harmony 补丁用）。</summary>
     public static Type? NetBodyType { get; private set; }
 
-    /// <summary>NetBody.bodyname 字段（NetBody.cs:52，public string 字段）。</summary>
-    public static FieldInfo? BodyNameField { get; private set; }
+    /// <summary>NetBody.bodyname 属性（NetBody.cs:105）。</summary>
+    public static PropertyInfo? BodyNameProperty { get; private set; }
 
-    /// <summary>NetBody.ApplyNameAndColor(string, string)（NetBody.cs:708）。</summary>
+    /// <summary>NetBody.ApplyNameAndColor(string, Color)（NetBody.cs:708）。</summary>
     public static MethodInfo? ApplyNameMethod { get; private set; }
 
     /// <summary>NetBody.DoMouseHoverTooltip(string)（NetBody.cs:446）。</summary>
@@ -78,18 +84,25 @@ public static class NpcKrokMpCompat
             const BindingFlags PublicStatic = BindingFlags.Public | BindingFlags.Static;
 
             var netType = asm.GetType("KrokoshaCasualtiesMP.Net");
+            var multiplayerType = asm.GetType("KrokoshaCasualtiesMP.KrokoshaScavMultiplayer");
             var netBodyType = asm.GetType("KrokoshaCasualtiesMP.NetBody");
             var netPlayerType = asm.GetType("KrokoshaCasualtiesMP.NetPlayer");
+            var serverPlayerStateType = asm.GetType("KrokoshaCasualtiesMP.Server_PlayerState");
             var medicalSyncType = asm.GetType("KrokoshaCasualtiesMP.MedicalSync");
             var attackPatchType = asm.GetType("KrokoshaCasualtiesMP.Body_Attack_MultiplayerPatch");
 
             if (netType != null)
             {
-                _networkRunningField = netType.GetField("network_system_is_running", PublicStatic);
+                _networkRunningProp = netType.GetProperty("running", PublicStatic);
+                _legacyNetworkRunningField = netType.GetField("network_system_is_running", PublicStatic);
                 _isDedicatedProp = netType.GetProperty("is_dedicated_server", PublicStatic);
-                _isActiveServerMethod = netType.GetMethod("IsNetworkActiveAndIsServer", PublicStatic);
-                _isActiveClientMethod = netType.GetMethod("IsNetworkActiveAndIsClient", PublicStatic);
-                _isWorldGeneratedMethod = netType.GetMethod("IsNetworkActiveAndIsWorldGenerated", PublicStatic);
+            }
+
+            if (multiplayerType != null)
+            {
+                _isActiveServerMethod = multiplayerType.GetMethod("IsNetworkActiveAndIsServer", PublicStatic);
+                _isActiveClientMethod = multiplayerType.GetMethod("IsNetworkActiveAndIsClient", PublicStatic);
+                _isWorldGeneratedMethod = multiplayerType.GetMethod("IsNetworkActiveAndIsWorldGenerated", PublicStatic);
             }
 
             if (netBodyType != null)
@@ -98,15 +111,26 @@ public static class NpcKrokMpCompat
                 _createNpcMethod = netBodyType.GetMethod("CreateNewNPC", PublicStatic);
                 _destroyNpcMethod = netBodyType.GetMethod("DestroyNPC", PublicStatic, null, new[] { netBodyType }, null);
                 _netBodyProp = netBodyType.GetProperty("body");
-                BodyNameField = netBodyType.GetField("bodyname", BindingFlags.Public | BindingFlags.Instance);
-                ApplyNameMethod = netBodyType.GetMethod("ApplyNameAndColor", BindingFlags.Public | BindingFlags.Instance);
+                BodyNameProperty = netBodyType.GetProperty("bodyname", BindingFlags.Public | BindingFlags.Instance);
+                ApplyNameMethod = netBodyType.GetMethod(
+                    "ApplyNameAndColor", BindingFlags.Public | BindingFlags.Instance, null,
+                    new[] { typeof(string), typeof(Color) }, null);
                 TooltipMethod = netBodyType.GetMethod("DoMouseHoverTooltip", BindingFlags.Public | BindingFlags.Instance);
             }
 
             if (netPlayerType != null)
             {
                 _allLivingPlayersField = netPlayerType.GetField("AllLivingPlayers", PublicStatic);
+                _bodyToPlayerField = netPlayerType.GetField("BodyToPlayerDict", PublicStatic);
                 _netPlayerBodyField = netPlayerType.GetField("body", BindingFlags.Public | BindingFlags.Instance);
+                _serverPlayerStateField = netPlayerType.GetField("server_plrstate", BindingFlags.Public | BindingFlags.Instance);
+                _getPersistentIdMethod = netPlayerType.GetMethod("GetPersistentId", BindingFlags.Public | BindingFlags.Instance);
+            }
+
+            if (serverPlayerStateType != null)
+            {
+                _finishedWorldgenField = serverPlayerStateType.GetField("finished_worldgen", BindingFlags.Public | BindingFlags.Instance);
+                _isLoadedInField = serverPlayerStateType.GetField("is_loaded_in", BindingFlags.Public | BindingFlags.Instance);
             }
 
             if (medicalSyncType != null && netBodyType != null)
@@ -121,7 +145,7 @@ public static class NpcKrokMpCompat
             Available = _createNpcMethod != null && _netBodyProp != null;
             Plugin.Log.LogInfo(
                 $"[NpcKrokMpCompat] KrokMP detected. Available={Available}, " +
-                $"Net=({(_networkRunningField != null ? "running" : "-")},{(_isActiveServerMethod != null ? "auth" : "-")},{(_isWorldGeneratedMethod != null ? "worldgen" : "-")}), " +
+                $"Net=({(_networkRunningProp != null || _legacyNetworkRunningField != null ? "running" : "-")},{(_isActiveServerMethod != null ? "auth" : "-")},{(_isWorldGeneratedMethod != null ? "worldgen" : "-")}), " +
                 $"NetBody=({(_createNpcMethod != null ? "create" : "-")},{(_destroyNpcMethod != null ? "destroy" : "-")}), " +
                 $"NetPlayer=({(_allLivingPlayersField != null ? "list" : "-")}), " +
                 $"Damage=({(ServerMeleeDamageMethod != null ? "melee" : "-")},{(_queueHealthSyncMethod != null ? "health" : "-")})");
@@ -133,13 +157,95 @@ public static class NpcKrokMpCompat
         }
     }
 
+    public static bool TryGetPlayerPersistentId(Body? body, out string persistentId)
+    {
+        persistentId = string.Empty;
+        if (body == null) return false;
+        if (!Available || !IsNetworkRunning)
+        {
+            try
+            {
+                if (PlayerCamera.main != null && PlayerCamera.main.body == body)
+                {
+                    persistentId = "LOCAL";
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        try
+        {
+            if (_bodyToPlayerField?.GetValue(null) is not IDictionary map || !map.Contains(body)) return false;
+            var netPlayer = map[body];
+            var value = netPlayer != null ? _getPersistentIdMethod?.Invoke(netPlayer, null) as string : null;
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            persistentId = value!;
+            return true;
+        }
+        catch { return false; }
+    }
+
+    public static bool TryGetReadyPlayerBody(string persistentId, out Body? body)
+    {
+        body = null;
+        if (string.IsNullOrWhiteSpace(persistentId)) return false;
+        if (!Available || !IsNetworkRunning)
+        {
+            try
+            {
+                var local = PlayerCamera.main != null ? PlayerCamera.main.body : null;
+                if (persistentId == "LOCAL" && local != null && local.alive)
+                {
+                    body = local;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        try
+        {
+            if (_allLivingPlayersField?.GetValue(null) is not IList players) return false;
+            for (var i = 0; i < players.Count; i++)
+            {
+                var netPlayer = players[i];
+                if (netPlayer == null) continue;
+                var id = _getPersistentIdMethod?.Invoke(netPlayer, null) as string;
+                if (!string.Equals(id, persistentId, StringComparison.Ordinal)) continue;
+                var candidate = _netPlayerBodyField?.GetValue(netPlayer) as Body;
+                if (candidate == null || !candidate.alive) return false;
+                var state = _serverPlayerStateField?.GetValue(netPlayer);
+                var finished = state == null || _finishedWorldgenField == null ||
+                    (bool)(_finishedWorldgenField.GetValue(state) ?? false);
+                var loaded = state == null || _isLoadedInField == null ||
+                    (bool)(_isLoadedInField.GetValue(state) ?? false);
+                if (!finished || !loaded) return false;
+                body = candidate;
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
     /// <summary>KrokMP 网络系统正在运行（联机会话中）。</summary>
     public static bool IsNetworkRunning
     {
         get
         {
-            try { return _networkRunningField != null && (bool)(_networkRunningField.GetValue(null) ?? false); }
-            catch { return false; }
+            try
+            {
+                if (_networkRunningProp?.GetValue(null, null) is bool running) return running;
+                return _legacyNetworkRunningField?.GetValue(null) is true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"[NpcKrokMpCompat] Failed to read network state; treating as stopped: {ex.GetBaseException().Message}");
+                return false;
+            }
         }
     }
 
@@ -152,8 +258,22 @@ public static class NpcKrokMpCompat
         if (!Available || !IsNetworkRunning)
             return true;
 
-        try { return _isActiveServerMethod != null && (bool)(_isActiveServerMethod.Invoke(null, null) ?? false); }
-        catch { return false; }
+        if (_isActiveServerMethod == null)
+        {
+            if (!_authorityBindingErrorLogged)
+            {
+                _authorityBindingErrorLogged = true;
+                Plugin.Log.LogError("[NpcKrokMpCompat] Network is running but server-authority binding is missing; rejecting NPC spawn/destruction to prevent client ghosts.");
+            }
+            return false;
+        }
+
+        try { return (bool)(_isActiveServerMethod.Invoke(null, null) ?? false); }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogError($"[NpcKrokMpCompat] Server-authority check failed; rejecting NPC operation: {ex.GetBaseException().Message}");
+            return false;
+        }
     }
 
     /// <summary>当前是联机会话中的纯客户端（非服务器）。</summary>
@@ -189,6 +309,40 @@ public static class NpcKrokMpCompat
             return false;
         try { return _isWorldGeneratedMethod != null && (bool)(_isWorldGeneratedMethod.Invoke(null, null) ?? false); }
         catch { return false; }
+    }
+
+    /// <summary>取得当前进程可见的全部存活玩家 Body 快照，自动去重。</summary>
+    public static int CaptureAlivePlayerBodies(System.Collections.Generic.List<Body> output)
+    {
+        output.Clear();
+
+        try
+        {
+            var local = PlayerCamera.main != null ? PlayerCamera.main.body : null;
+            if (local != null && local.alive)
+                output.Add(local);
+        }
+        catch { /* PlayerCamera 未就绪 */ }
+
+        if (_allLivingPlayersField == null || _netPlayerBodyField == null)
+            return output.Count;
+
+        try
+        {
+            if (_allLivingPlayersField.GetValue(null) is not IList players)
+                return output.Count;
+
+            for (var i = 0; i < players.Count; i++)
+            {
+                var player = players[i];
+                if (player == null || _netPlayerBodyField.GetValue(player) is not Body body || body == null || !body.alive)
+                    continue;
+                if (!output.Contains(body)) output.Add(body);
+            }
+        }
+        catch { /* 联机状态抖动，下一 tick 重试 */ }
+
+        return output.Count;
     }
 
     /// <summary>

@@ -42,6 +42,9 @@ public abstract class NpcBehaviorBase
 
     // ─── 状态 ───
     public NpcState State { get; protected set; } = NpcState.Idle;
+    public bool IsCombatEngaged =>
+        State is NpcState.Chase or NpcState.Attack or NpcState.Investigate or NpcState.Flee ||
+        Senses.CurrentTarget != null || Senses.HasThreatMemory;
     protected float StateTimer;
     protected Vector2 AnchorPoint;
     protected float WanderRadius;

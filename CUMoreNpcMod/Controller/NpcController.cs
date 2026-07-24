@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using CUMoreNpcMod.Behavior;
 using CUMoreNpcMod.Core;
+using CUMoreNpcMod.Ecology;
 using UnityEngine;
 
 namespace CUMoreNpcMod.Controller;
@@ -23,6 +24,19 @@ public sealed class NpcController : MonoBehaviour
 
     public static IReadOnlyList<NpcController> Instances => _instances;
     public static int Count => _instances.Count;
+    public static int LiveCount => CountByAliveState(true);
+    public static int CorpseCount => CountByAliveState(false);
+
+    private static int CountByAliveState(bool alive)
+    {
+        var count = 0;
+        for (var i = 0; i < _instances.Count; i++)
+        {
+            var npc = _instances[i];
+            if (npc != null && npc.IsAlive == alive) count++;
+        }
+        return count;
+    }
 
     /// <summary>
     /// 创建NPC实例。联机（KrokMP网络运行中）走服务器权威的 NetBody.CreateNewNPC，
@@ -31,6 +45,20 @@ public sealed class NpcController : MonoBehaviour
     /// 无论哪种路径，创建后都会通过CleanBody确保Body状态干净。
     /// </summary>
     public static NpcController? Create(NpcDefinition def, Vector2 pos)
+    {
+        var depth = 0;
+        try { depth = WorldGeneration.world != null ? WorldGeneration.world.biomeDepth + 1 : 0; } catch { }
+        return Create(def, pos, NpcSpawnMetadata.CreateLegacy(def.Key, depth, Time.realtimeSinceStartup));
+    }
+
+    public static NpcController? Create(NpcDefinition def, Vector2 pos, NpcSpawnMetadata metadata) =>
+        Create(def, pos, metadata, null);
+
+    public static NpcController? Create(
+        NpcDefinition def,
+        Vector2 pos,
+        NpcSpawnMetadata metadata,
+        NpcCreateOptions? options)
     {
         // 生成权威门控：联机客户端不得生成 NPC
         if (!NpcKrokMpCompat.IsSpawnAuthority())
@@ -42,7 +70,7 @@ public sealed class NpcController : MonoBehaviour
         Plugin.Log.LogInfo($"[NpcController] Create({def.Key}) at {pos}");
 
         // 在实体创建前选定皮肤：KrokMP 路径需要把 skinName 编码进名字通道同步给客户端
-        var skinName = NpcSkinCatalog.PickSkin(def, _appearanceRng);
+        var skinName = options?.SkinName ?? NpcSkinCatalog.PickSkin(def, _appearanceRng);
 
         Body? body = null;
         object? krokNetBody = null;
@@ -61,7 +89,14 @@ public sealed class NpcController : MonoBehaviour
             fromKrokMp = body != null;
         }
 
-        // 通过NpcEntityFactory创建（干净预制体克隆）
+        // 联机会话中网络创建失败必须直接失败，禁止创建仅服务端可见的本地幽灵 NPC。
+        if (body == null && NpcKrokMpCompat.Available && NpcKrokMpCompat.IsNetworkRunning)
+        {
+            Plugin.Log.LogError($"[NpcController] Network creation failed for {def.Key}; local fallback is disabled.");
+            return null;
+        }
+
+        // 单机通过NpcEntityFactory创建（干净预制体克隆）
         if (body == null)
         {
             Plugin.Log.LogInfo("[NpcController] Creating via NpcEntityFactory...");
@@ -97,15 +132,18 @@ public sealed class NpcController : MonoBehaviour
         Plugin.Log.LogInfo($"[NpcController] Adding NpcController to Body '{body.name}', limbs={body.limbs.Length}");
         var ctrl = body.gameObject.AddComponent<NpcController>();
         ctrl.SkinName = skinName;
-        ctrl.InitInternal(def, body, krokNetBody);
+        ctrl.Metadata = metadata;
+        ctrl.InitInternal(def, body, krokNetBody, options);
         Plugin.Log.LogInfo($"[NpcController] NPC created successfully. Total instances: {_instances.Count}");
         return ctrl;
     }
 
-    public static void DestroyAll()
+    public static void DestroyAll() => DestroyAll(NpcRemovalReason.WorldReset);
+
+    public static void DestroyAll(NpcRemovalReason reason)
     {
         for (var i = _instances.Count - 1; i >= 0; i--)
-            _instances[i].DestroyNpc();
+            _instances[i].DestroyNpc(reason);
         _instances.Clear();
     }
 
@@ -119,6 +157,7 @@ public sealed class NpcController : MonoBehaviour
     public NpcDefinition Definition { get; private set; } = null!;
     public Body Body { get; private set; } = null!;
     public NpcBehaviorBase? Behavior { get; private set; }
+    public NpcSpawnMetadata Metadata { get; private set; } = null!;
 
     /// <summary>
     /// 本 NPC 应用的皮肤名（NpcSkinCatalog），null = 默认外观。
@@ -140,7 +179,7 @@ public sealed class NpcController : MonoBehaviour
     // 站立维护
     private float _standRetryTimer;
 
-    internal void InitInternal(NpcDefinition def, Body body, object? krokNetBody)
+    internal void InitInternal(NpcDefinition def, Body body, object? krokNetBody, NpcCreateOptions? options)
     {
         Definition = def;
         Body = body;
@@ -158,13 +197,29 @@ public sealed class NpcController : MonoBehaviour
         // 应用皮肤（皮肤包缺失/无匹配渲染器时回落默认干净外观）+ 随机对话音色
         if (SkinName != null && !NpcAppearance.Apply(Body, SkinName))
             SkinName = null;
-        NpcAppearance.RandomizeVoice(Body, _appearanceRng);
+        if (options?.VoiceType is int voiceType)
+            Body.charType = voiceType;
+        else
+            NpcAppearance.RandomizeVoice(Body, _appearanceRng);
 
-        // 技能随机化（围绕玩家基线 ±2 + Hostile 层深精锐化；直接写字段不触发玩家UI）
-        NpcSkills.Randomize(Body, def, _appearanceRng);
+        if (options?.Strength is int strength && options.Resistance is int resistance &&
+            options.Intelligence is int intelligence && Body.skills != null)
+        {
+            Body.skills.STR = strength;
+            Body.skills.RES = resistance;
+            Body.skills.INT = intelligence;
+            Body.skills.UpdateExpBoundaries();
+            Body.skills.expSTR = Body.skills.minSTR;
+            Body.skills.expRES = Body.skills.minRES;
+            Body.skills.expINT = Body.skills.minINT;
+        }
+        else
+        {
+            NpcSkills.Randomize(Body, def, _appearanceRng);
+        }
 
-        // 随机装备（包含攀爬爪等）
-        NpcEquipment.EquipRandom(Body, def);
+        if (options?.SkipRandomEquipment != true)
+            NpcEquipment.EquipRandom(Body, def);
 
         // 创建行为系统
         Behavior = NpcBehaviorFactory.Create(def, body);
@@ -176,6 +231,7 @@ public sealed class NpcController : MonoBehaviour
         Behavior.OnSpawn();
         _wasAlive = body.alive;
         _instances.Add(this);
+        EcologyEventBus.PublishSpawned(this);
     }
 
     /// <summary>
@@ -276,6 +332,7 @@ public sealed class NpcController : MonoBehaviour
 
     private void OnNpcDeath()
     {
+        EcologyEventBus.PublishDied(this);
         Plugin.Log.LogInfo($"NPC {Definition.Key} died at {Body.transform.position}");
         var p = GetPlayerBody();
         if (p != null && Vector2.Distance(Body.transform.position, p.transform.position) < 32f)
@@ -386,8 +443,13 @@ public sealed class NpcController : MonoBehaviour
         }
     }
 
-    public void DestroyNpc()
+    public void DestroyNpc() => DestroyNpc(_deadHandled
+        ? NpcRemovalReason.CorpseExpired
+        : NpcRemovalReason.Destroyed);
+
+    public void DestroyNpc(NpcRemovalReason reason)
     {
+        PublishRemovedOnce(reason);
         _instances.Remove(this);
         if (NpcKrokMpCompat.DestroyNetNpc(_krokNetBody))
             return;
@@ -396,8 +458,18 @@ public sealed class NpcController : MonoBehaviour
         else Destroy(gameObject);
     }
 
+    private bool _removedPublished;
+
+    private void PublishRemovedOnce(NpcRemovalReason reason)
+    {
+        if (_removedPublished || Metadata == null) return;
+        _removedPublished = true;
+        EcologyEventBus.PublishRemoved(this, reason);
+    }
+
     private void OnDestroy()
     {
+        PublishRemovedOnce(NpcRemovalReason.Destroyed);
         NpcHealthState.Forget(Body);
         _instances.Remove(this);
     }

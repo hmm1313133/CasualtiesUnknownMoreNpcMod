@@ -2,7 +2,37 @@
 
 为《Casualties: Unknown Demo》添加更多 NPC 的 BepInEx 模组。NPC 使用游戏原生角色系统（克隆 Experiment 对象），具备完整的肢体物理、动画、血液循环、战斗与智能寻路。
 
-**版本：v0.4.2** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
+**版本：v0.5.0** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
+
+## 更新日志
+
+### v0.5.0 - NPC 生态系统
+
+**新增**
+
+- **NPC 生态系统 (Ecology)**：全新服务器权威的对局生命周期运行时，替代旧的固定间隔生成检查
+  - 阶段化生命周期：Seeding → LandingGrace → Exploring → LayerTransition → LayerGrace，含 Suspended 挂起态
+  - 4 档难度预设：共生 / 荒野 / 猎场 / 深渊，另支持自定义难度
+  - 动态人口维护：Raider 目标人口随地下深度递增（1×→2.1×），随联机人数倍增（×1.3/人，上限×2），自动定时补充
+  - 远距离回收：距所有玩家超阈值且持续未被观察的 Raider 自动回收，释放人口预算
+  - 尸体管理：自动清理最旧尸体（上限 6 具）
+  - 生成预算：强制全局活体硬上限，防止过载
+
+- **同伴跨层持久化**：世界重建（下潜新层）时快照同伴状态（好感度/待命/皮肤/技能），新层就绪后自动恢复
+  - 通过联机玩家列表解析同伴归属，支持多玩家各跟各的同伴
+  - 后台逐帧恢复，不阻塞 Raider 生态
+
+- **联机多玩家支持**：获取所有在线存活玩家、按持久 ID 解析玩家、服务器权威检查增强（绑定缺失时拒绝生成，防止客户端幽灵）
+
+**改进**
+
+- 世界就绪检测改为等待世界生成完成并稳定（2 帧），避免生成中途误判就绪
+- `NpcSpawnManager` 重构：放置逻辑移至 `SpawnPlacementService`，`ActiveCount` 改用 `LiveCount`（排除尸体）
+- `ObservationService` 统一视线/离屏/厚墙遮挡判定，`NpcCatchUp` 复用
+- 设置菜单新增生态状态面板（阶段/目标/实际/待生成/层数/倒计时）
+- KrokMP 客户端补丁修复 `ApplyNameAndColor` 参数类型（string→Color）
+
+### v0.4.2 - 寻路与传送可靠性改进
 
 ## 功能特性
 

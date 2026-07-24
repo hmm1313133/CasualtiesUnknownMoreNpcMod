@@ -77,8 +77,8 @@ public static class NpcKrokMpClientPatches
         }
     }
 
-    // postfix(void ApplyNameAndColor(string bodyname, string hex_color))
-    private static void ApplyNameAndColorPostfix(object __instance, string __0, string __1)
+    // postfix(void ApplyNameAndColor(string bodyname, Color color))
+    private static void ApplyNameAndColorPostfix(object __instance, string __0, Color __1)
     {
         // 仅联机客户端：host/服务器在 Create 管线内已完整应用外观
         if (!NpcKrokMpCompat.IsNetworkClient)
@@ -105,11 +105,10 @@ public static class NpcKrokMpClientPatches
         if (skinName != null)
             NpcAppearance.Apply(body, skinName);
 
-        // 把 bodyname 还原为显示名：bodyname 是字段，直接写不会触发 ApplyNameAndColor；
+        // 直接重放一次显示名。递归 postfix 会因显示名不含编码前缀立即返回。
         // 服务器持有的仍是编码名（迟加入补发不受影响），客户端本地还原只影响本端显示。
         try
         {
-            NpcKrokMpCompat.BodyNameField?.SetValue(__instance, displayName);
             NpcKrokMpCompat.ApplyNameMethod?.Invoke(__instance, new object[] { displayName, __1 });
         }
         catch (System.Exception ex)

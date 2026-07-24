@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using BepInEx.Logging;
 using CUMoreNpcMod.Behavior;
 using CUMoreNpcMod.Core;
+using CUMoreNpcMod.Ecology;
 using UnityEngine;
 
 namespace CUMoreNpcMod.Controller;
@@ -13,10 +14,11 @@ namespace CUMoreNpcMod.Controller;
 public static class NpcSpawnManager
 {
     private static ManualLogSource? _log;
+    private static readonly List<Body> PlayerBuffer = new();
     private static float _checkTimer;
     private static bool _worldReady;
 
-    public static int ActiveCount => NpcController.Count;
+    public static int ActiveCount => NpcController.LiveCount;
     public static bool WorldReady => _worldReady;
 
     internal static void SetLog(ManualLogSource log) => _log = log;
@@ -39,6 +41,12 @@ public static class NpcSpawnManager
             return;
         }
 
+        if (NpcKrokMpCompat.CaptureAlivePlayerBodies(PlayerBuffer) == 0)
+        {
+            _log?.LogInfo("[NpcSpawnManager] World ready but no living players are online; spawning remains suspended.");
+            return;
+        }
+
         _worldReady = true;
         _log?.LogInfo("[NpcSpawnManager] World ready, performing initial NPC spawn...");
 
@@ -56,38 +64,15 @@ public static class NpcSpawnManager
             return;
         }
 
-        _log?.LogInfo($"[NpcSpawnManager] === ForceSpawn START: count={count}, FrameworkInit={NpcFrameworkApi.IsInitialized}, WorldReady={_worldReady}, CurrentNPCs={NpcController.Count} ===");
-        _worldReady = true;
-
-        if (!NpcFrameworkApi.IsInitialized)
+        var raider = FindDefinition("raider");
+        if (raider == null)
         {
-            _log?.LogWarning("[NpcSpawnManager] Framework not initialized! Attempting direct spawn...");
-            DirectSpawn(count);
-            _log?.LogInfo($"[NpcSpawnManager] === ForceSpawn END (direct fallback). NPCs={NpcController.Count} ===");
+            _log?.LogWarning("[NpcSpawnManager] ForceSpawn failed: raider definition not found.");
             return;
         }
 
-        // 尝试世界生成计划 + 事件生成计划
-        _log?.LogInfo("[NpcSpawnManager] Step 1: DoSpawn(useWorldPlan=true)...");
-        DoSpawn(useWorldPlan: true);
-        _log?.LogInfo($"[NpcSpawnManager] After world plan: NPCs={NpcController.Count}");
-
-        // 如果生成数量不够，补充事件生成
-        if (NpcController.Count < count)
-        {
-            _log?.LogInfo($"[NpcSpawnManager] Step 2: DoSpawn(useWorldPlan=false), need more (have {NpcController.Count}, want {count})...");
-            DoSpawn(useWorldPlan: false);
-            _log?.LogInfo($"[NpcSpawnManager] After event plan: NPCs={NpcController.Count}");
-        }
-
-        // 如果还是0个，直接用默认定义强制生成
-        if (NpcController.Count == 0)
-        {
-            _log?.LogWarning("[NpcSpawnManager] Framework plans yielded 0 NPCs. Doing direct fallback spawn...");
-            DirectSpawn(count);
-        }
-
-        _log?.LogInfo($"[NpcSpawnManager] === ForceSpawn END. Active NPCs: {NpcController.Count} ===");
+        var spawned = SpawnOfType(raider, Mathf.Clamp(count, 1, 20));
+        _log?.LogInfo($"[NpcSpawnManager] ForceSpawn requested={count}, spawned={spawned}.");
     }
 
     private static void DoSpawn(bool useWorldPlan)
@@ -107,18 +92,60 @@ public static class NpcSpawnManager
             return;
         }
 
-        var player = GetPlayerBody();
-        _log?.LogInfo($"[NpcSpawnManager] DoSpawn: player={(player != null ? player.transform.position.ToString() : "null")}");
-
+        var config = NpcFrameworkApi.GetConfigInternal();
+        var hardCap = config != null ? Math.Max(0, config.MaxConcurrentNpcs.Value) : int.MaxValue;
+        var reason = useWorldPlan ? SpawnReason.WorldSeed : SpawnReason.Maintenance;
         foreach (var req in plan)
-            SpawnNpcs(req, player);
+        {
+            if (NpcController.LiveCount >= hardCap) break;
+            SpawnNpcs(req, hardCap, reason);
+        }
+    }
+
+    public static bool TrySpawnEcologyNpc(
+        string npcKey,
+        PopulationLedgerKind ledger,
+        SpawnReason reason,
+        int worldGenerationId,
+        int layerId,
+        SpawnPlacementRequest placementRequest,
+        out PlacementFailure placementFailure)
+    {
+        placementFailure = PlacementFailure.None;
+        if (!NpcKrokMpCompat.IsSpawnAuthority()) return false;
+        var def = FindDefinition(npcKey);
+        if (def == null)
+        {
+            _log?.LogWarning($"[Ecology] NPC definition not found: {npcKey}");
+            return false;
+        }
+
+        var placement = SpawnPlacementService.FindAutomatic(placementRequest);
+        if (!placement.Success)
+        {
+            placementFailure = placement.Failure;
+            _log?.LogWarning($"[Ecology] Placement failed: key={npcKey}, reason={reason}, failure={placement.Failure}, attempts={placement.Attempts}");
+            return false;
+        }
+
+        var metadata = NpcSpawnMetadata.Create(
+            npcKey, ledger, reason, worldGenerationId, layerId, Time.realtimeSinceStartup);
+        var controller = NpcController.Create(def, placement.Position, metadata);
+        if (controller == null)
+        {
+            _log?.LogWarning($"[Ecology] Creation failed: key={npcKey}, reason={reason}");
+            return false;
+        }
+
+        _log?.LogInfo($"[Ecology] Spawned {npcKey}: reason={reason}, layer={layerId}, pos={placement.Position}");
+        return true;
     }
 
     /// <summary>
     /// 按类型生成NPC（控制台命令 npcspawn 用）。不受目录 Enabled 开关限制（管理命令），
     /// 但仍受生成权威门控（联机客户端拒绝，与 NpcController.Create 一致）。
-    /// explicitPos 为 null 时沿用"玩家附近 15-40 格找地面"逻辑；指定位置经 6 格半径可站立修正。
-    /// 返回实际生成数量。
+    /// explicitPos 为 null 时在玩家附近宽松寻找安全落点，不受生态预算、隐藏和区域连通限制；
+    /// 指定位置直接使用，不做落点校验。返回实际生成数量。
     /// </summary>
     public static int SpawnOfType(NpcDefinition def, int count, Vector2? explicitPos = null)
     {
@@ -128,23 +155,28 @@ public static class NpcSpawnManager
             return 0;
         }
 
-        var player = GetPlayerBody();
         var spawned = 0;
+        var manualPlacement = new SpawnPlacementRequest(
+            SpawnReason.Debug,
+            0f,
+            40f,
+            requireHidden: false,
+            requireRegion: false,
+            candidateCount: 40,
+            standableSearchRadius: 8);
         for (var i = 0; i < count; i++)
         {
-            Vector2 pos;
-            if (explicitPos.HasValue)
+            var placement = explicitPos.HasValue
+                ? SpawnPlacementResult.Found(explicitPos.Value, 0)
+                : SpawnPlacementService.FindAutomatic(manualPlacement);
+            if (!placement.Success)
             {
-                pos = NpcPathfinder.TryFindStandableNear(explicitPos.Value, 6, out var standable)
-                    ? standable
-                    : explicitPos.Value;
-            }
-            else
-            {
-                pos = GetSpawnPosition(player);
+                _log?.LogWarning($"[NpcSpawnManager] SpawnOfType placement failed: key={def.Key}, reason={placement.Failure}, attempts={placement.Attempts}");
+                continue;
             }
 
-            var ctrl = NpcController.Create(def, pos);
+            var ctrl = NpcController.Create(def, placement.Position,
+                CreateMetadata(def, SpawnReason.Debug, PopulationLedgerKind.Debug));
             if (ctrl != null) spawned++;
         }
         _log?.LogInfo($"[NpcSpawnManager] SpawnOfType({def.Key} x{count}) -> spawned {spawned}.");
@@ -156,7 +188,6 @@ public static class NpcSpawnManager
     /// </summary>
     private static void DirectSpawn(int count)
     {
-        var player = GetPlayerBody();
         var catalog = NpcFrameworkApi.Catalog;
         if (catalog.Count == 0)
         {
@@ -167,9 +198,14 @@ public static class NpcSpawnManager
         for (var i = 0; i < count; i++)
         {
             var def = catalog[UnityEngine.Random.Range(0, catalog.Count)];
-            var pos = GetSpawnPosition(player);
-            _log?.LogInfo($"[NpcSpawnManager] Direct spawning {def.Key} at {pos}...");
-            var ctrl = NpcController.Create(def, pos);
+            var placement = SpawnPlacementService.FindAutomatic(SpawnReason.Debug);
+            if (!placement.Success)
+            {
+                _log?.LogWarning($"[NpcSpawnManager] Direct spawn placement failed: key={def.Key}, reason={placement.Failure}");
+                continue;
+            }
+            _log?.LogInfo($"[NpcSpawnManager] Direct spawning {def.Key} at {placement.Position}...");
+            var ctrl = NpcController.Create(def, placement.Position, CreateMetadata(def, SpawnReason.Debug));
             if (ctrl != null)
                 _log?.LogInfo($"[NpcSpawnManager] Direct spawn OK: {def.Key}");
             else
@@ -193,45 +229,58 @@ public static class NpcSpawnManager
     /// <summary>
     /// 定期检查并补充NPC（由Plugin.Update驱动）。
     /// </summary>
-    public static void TickSpawnCheck()
+    public static void TickSpawnCheck() => TickSpawnCheckElapsed(Time.deltaTime);
+
+    public static void TickSpawnCheckElapsed(float deltaTime)
     {
-        if (!_worldReady) return;
         if (!NpcKrokMpCompat.IsSpawnAuthority()) return;
+        if (!_worldReady)
+        {
+            if (WorldGeneration.world != null && NpcKrokMpCompat.CaptureAlivePlayerBodies(PlayerBuffer) > 0)
+                OnWorldReady();
+            return;
+        }
+        if (NpcKrokMpCompat.CaptureAlivePlayerBodies(PlayerBuffer) == 0) return;
 
         var config = NpcFrameworkApi.GetConfigInternal();
         if (config == null) return;
 
-        _checkTimer += Time.deltaTime;
+        _checkTimer += Mathf.Max(0f, deltaTime);
         if (_checkTimer < config.SpawnCheckIntervalSeconds.Value) return;
         _checkTimer = 0f;
 
-        var max = config.MaxConcurrentNpcs.Value;
-        if (NpcController.Count >= max) return;
+        var max = Math.Max(0, config.MaxConcurrentNpcs.Value);
+        if (NpcController.LiveCount >= max) return;
 
         var plan = NpcFrameworkApi.BuildEventSpawns();
-        var player = GetPlayerBody();
         foreach (var req in plan)
         {
-            if (NpcController.Count >= max) break;
-            SpawnNpcs(req, player);
+            if (NpcController.LiveCount >= max) break;
+            SpawnNpcs(req, max, SpawnReason.Maintenance);
         }
     }
 
-    private static void SpawnNpcs(NpcSpawnRequest req, Body? player)
+    private static void SpawnNpcs(NpcSpawnRequest req, int hardCap, SpawnReason reason)
     {
         var def = FindDefinition(req.NpcKey);
         if (def == null) { _log?.LogWarning($"[NpcSpawnManager] SpawnNpcs: Definition not found: {req.NpcKey}"); return; }
 
-        _log?.LogInfo($"[NpcSpawnManager] SpawnNpcs: key={req.NpcKey}, count={req.Count}, def={def.Key}");
-        for (var i = 0; i < req.Count; i++)
+        _log?.LogInfo($"[NpcSpawnManager] SpawnNpcs: key={req.NpcKey}, count={req.Count}, def={def.Key}, reason={reason}");
+        for (var i = 0; i < req.Count && NpcController.LiveCount < hardCap; i++)
         {
-            var pos = GetSpawnPosition(player);
-            _log?.LogInfo($"[NpcSpawnManager] SpawnNpcs: creating #{i} at {pos}");
-            var ctrl = NpcController.Create(def, pos);
+            var placement = SpawnPlacementService.FindAutomatic(reason);
+            if (!placement.Success)
+            {
+                _log?.LogWarning($"[NpcSpawnManager] SpawnNpcs placement failed: key={def.Key}, reason={placement.Failure}, attempts={placement.Attempts}");
+                continue;
+            }
+
+            _log?.LogInfo($"[NpcSpawnManager] SpawnNpcs: creating #{i} at {placement.Position}");
+            var ctrl = NpcController.Create(def, placement.Position, CreateMetadata(def, reason));
             if (ctrl != null)
-                _log?.LogInfo($"[NpcSpawnManager] SpawnNpcs: OK {def.Key} at {pos}");
+                _log?.LogInfo($"[NpcSpawnManager] SpawnNpcs: OK {def.Key} at {placement.Position}");
             else
-                _log?.LogWarning($"[NpcSpawnManager] SpawnNpcs: FAILED {def.Key} at {pos}");
+                _log?.LogWarning($"[NpcSpawnManager] SpawnNpcs: FAILED {def.Key} at {placement.Position}");
         }
     }
 
@@ -242,73 +291,16 @@ public static class NpcSpawnManager
         return null;
     }
 
-    private static Vector2 GetSpawnPosition(Body? player)
+    private static NpcSpawnMetadata CreateMetadata(
+        NpcDefinition def,
+        SpawnReason reason,
+        PopulationLedgerKind? ledger = null)
     {
-        // 锚点：本地玩家优先；专用服务器（无本地玩家）取随机在线玩家
-        Vector2 anchor;
-        if (player != null)
-        {
-            anchor = player.transform.position;
-        }
-        else if (NpcKrokMpCompat.TryGetAnchorPlayerPos(out var onlineAnchor))
-        {
-            anchor = onlineAnchor;
-        }
-        else
-        {
-            _log?.LogWarning("[NpcSpawnManager] No anchor player available, spawning at origin area.");
-            return UnityEngine.Random.insideUnitCircle * 20f;
-        }
-
-        // 尝试多次找到一个有地面的生成位置
-        for (var attempt = 0; attempt < 8; attempt++)
-        {
-            var angle = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
-            var dist = UnityEngine.Random.Range(15f, 40f);
-            var candidate = anchor + new Vector2(Mathf.Cos(angle) * dist, Mathf.Sin(angle) * dist);
-
-            var groundPos = FindGroundPosition(candidate);
-            if (groundPos.HasValue)
-                return groundPos.Value;
-        }
-
-        // 所有尝试失败，返回最后一次随机位置
-        _log?.LogWarning("[NpcSpawnManager] Failed to find ground position after 8 attempts, using raw position.");
-        var angle2 = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
-        var dist2 = UnityEngine.Random.Range(15f, 40f);
-        return anchor + new Vector2(Mathf.Cos(angle2) * dist2, Mathf.Sin(angle2) * dist2);
+        var layer = 0;
+        try { layer = WorldGeneration.world != null ? WorldGeneration.world.biomeDepth + 1 : 0; } catch { }
+        return ledger.HasValue
+            ? NpcSpawnMetadata.Create(def.Key, ledger.Value, reason, 0, layer, Time.realtimeSinceStartup)
+            : NpcSpawnMetadata.Create(def.Key, reason, 0, layer, Time.realtimeSinceStartup);
     }
 
-    /// <summary>
-    /// 从候选位置向下射线检测，找到地面表面位置。
-    /// 如果候选位置在地下（墙内），向上搜索直到找到空气。
-    /// </summary>
-    private static Vector2? FindGroundPosition(Vector2 candidate)
-    {
-        var groundMask = LayerMask.GetMask("Ground");
-
-        // 如果候选位置在墙内，向上搜索空气
-        var startCheck = candidate;
-        for (var i = 0; i < 10; i++)
-        {
-            var col = Physics2D.OverlapPoint(startCheck, groundMask);
-            if (col == null) break;
-            startCheck += Vector2.up * 2f;
-        }
-
-        // 从空气位置向下射线找地面
-        var hit = Physics2D.Raycast(startCheck, Vector2.down, 30f, groundMask);
-        if (hit.collider != null)
-        {
-            return hit.point + Vector2.up * 1.5f; // 在地面上方1.5单位生成
-        }
-
-        return null;
-    }
-
-    private static Body? GetPlayerBody()
-    {
-        try { return PlayerCamera.main?.body; }
-        catch (Exception ex) { _log?.LogWarning($"[NpcSpawnManager] GetPlayerBody exception: {ex.Message}"); return null; }
-    }
 }

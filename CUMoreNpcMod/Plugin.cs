@@ -6,6 +6,7 @@ using CUMoreNpcMod.Behavior;
 using CUMoreNpcMod.Core;
 using CUMoreNpcMod.Controller;
 using CUMoreNpcMod.DebugTools;
+using CUMoreNpcMod.Ecology;
 using CUMoreNpcMod.Util;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -17,7 +18,7 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string ModGuid = "com.cu.morenpcmod";
     public const string ModName = "Casualties: Unknown - More NPCs Mod";
-    public const string ModVersion = "0.4.2.0";
+    public const string ModVersion = "0.5.0.0";
 
     internal static ManualLogSource Log = null!;
 
@@ -27,9 +28,13 @@ public sealed class Plugin : BaseUnityPlugin
     private NpcFramework _framework = null!;
     private NpcDebugHotkeys _debugHotkeys = null!;
     private UpdateNotifier _updateNotifier = null!;
-    private int _tickCounter;
+    private EcologyRuntime _ecology = null!;
     private bool _pendingWorldReady;
     private float _sceneLoadTimer;
+    private int _primarySceneHandle = -1;
+    private bool _requireGenerationCycle;
+    private bool _sawWorldGenerating;
+    private int _worldStableFrames;
 
     private void Awake()
     {
@@ -38,6 +43,7 @@ public sealed class Plugin : BaseUnityPlugin
 
         _framework = new NpcFramework(Config, Logger);
         _framework.Initialize();
+        _ecology = new EcologyRuntime(Logger, new EcologyConfig(Config));
 
         // 初始化KrokMP兼容层（反射收口，KrokMP缺失时单机行为不变）
         NpcKrokMpCompat.Initialize();
@@ -86,45 +92,65 @@ public sealed class Plugin : BaseUnityPlugin
         SceneManager.sceneUnloaded += OnSceneUnloaded;
     }
 
-    /// <summary>
-    /// 世界重建（RegenerateWorld 同场景不换场景）后重新武装 world-ready 检测。
-    /// 由 WorldRegenPatch 调用；Update 会等 generatingWorld=false 再触发 OnWorldReady。
-    /// </summary>
-    internal static void RearmWorldReady()
+    /// <summary>RegenerateWorld 协程开始时冻结生态，并要求观察完整生成周期后再就绪。</summary>
+    internal static void NotifyWorldRegenerationStarted()
     {
-        if (_instance != null)
-        {
-            _instance._pendingWorldReady = true;
-            _instance._sceneLoadTimer = 0f;
-        }
+        if (_instance == null) return;
+        _instance._ecology.OnWorldRegenerationStarted();
+        _instance._pendingWorldReady = true;
+        _instance._sceneLoadTimer = 0f;
+        _instance._requireGenerationCycle = true;
+        _instance._sawWorldGenerating = false;
+        _instance._worldStableFrames = 0;
     }
+
+    [Obsolete("Use NotifyWorldRegenerationStarted")]
+    internal static void RearmWorldReady() => NotifyWorldRegenerationStarted();
 
     private static Plugin? _instance;
 
     private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
     {
-        // 新场景加载时先清理旧世界状态（NPC、预制体、缓存）
+        if (mode == LoadSceneMode.Additive)
+        {
+            Log.LogInfo($"[Plugin] Additive scene loaded: {scene.name}; ecology state preserved.");
+            return;
+        }
+
+        _primarySceneHandle = scene.handle;
         NpcSpawnManager.OnWorldUnloaded();
+        _ecology.OnWorldReset();
         NpcPathfinder.ClearAllCaches();
-        // 延迟检测是否为游戏场景（有玩家Body时触发OnWorldReady）
         _pendingWorldReady = true;
         _sceneLoadTimer = 0f;
+        _requireGenerationCycle = false;
+        _sawWorldGenerating = false;
+        _worldStableFrames = 0;
         Log.LogInfo($"[Plugin] Scene loaded: {scene.name} (mode={mode}), pending world ready check.");
     }
 
     private void OnSceneUnloaded(Scene scene)
     {
-        // 场景卸载时清理所有NPC和缓存
+        if (scene.handle != _primarySceneHandle)
+        {
+            Log.LogInfo($"[Plugin] Additive scene unloaded: {scene.name}; ecology state preserved.");
+            return;
+        }
+
+        _primarySceneHandle = -1;
         NpcSpawnManager.OnWorldUnloaded();
+        _ecology.OnWorldReset();
         NpcPathfinder.ClearAllCaches();
         _pendingWorldReady = false;
-        Log.LogInfo($"[Plugin] Scene unloaded: {scene.name}, NPCs cleaned up.");
+        Log.LogInfo($"[Plugin] Primary scene unloaded: {scene.name}, NPCs cleaned up.");
     }
 
     private void OnDestroy()
     {
         SceneManager.sceneLoaded -= OnSceneLoaded;
         SceneManager.sceneUnloaded -= OnSceneUnloaded;
+        if (_ecology != null)
+            _ecology.Shutdown();
     }
 
     private void Update()
@@ -134,21 +160,38 @@ public sealed class Plugin : BaseUnityPlugin
         NpcCommandMenu.Tick();
         NpcSettingMenu.Tick();
 
-        // 场景加载后检测玩家Body是否存在，存在则标记世界就绪
         if (_pendingWorldReady)
         {
             _sceneLoadTimer += Time.deltaTime;
-            // 世界重建中（RegenerateWorld协程进行期）等待生成完成
             var worldGenerating = false;
-            try { worldGenerating = WorldGeneration.world != null && WorldGeneration.world.generatingWorld; }
+            var worldExists = false;
+            try
+            {
+                var world = WorldGeneration.world;
+                worldGenerating = world != null && world.generatingWorld;
+                worldExists = world != null && world.worldExists;
+            }
             catch { }
-            if (_sceneLoadTimer >= 1f && !worldGenerating)
+
+            if (worldGenerating)
+            {
+                _sawWorldGenerating = true;
+                _worldStableFrames = 0;
+            }
+            else if (worldExists && (!_requireGenerationCycle || _sawWorldGenerating))
+            {
+                _worldStableFrames++;
+            }
+            else
+            {
+                _worldStableFrames = 0;
+            }
+
+            if (_sceneLoadTimer >= 1f && _worldStableFrames >= 2)
             {
                 Body? playerBody = null;
                 try { playerBody = PlayerCamera.main?.body; }
-                catch { /* PlayerCamera may not be ready yet */ }
-
-                // 专用服务器无本地玩家Body：回落到KrokMP世界生成判定
+                catch { }
                 var dedicatedWorldReady = playerBody == null
                     && NpcKrokMpCompat.IsDedicatedServer
                     && NpcKrokMpCompat.IsWorldGenerated();
@@ -156,10 +199,11 @@ public sealed class Plugin : BaseUnityPlugin
                 if (playerBody != null || dedicatedWorldReady)
                 {
                     _pendingWorldReady = false;
+                    _requireGenerationCycle = false;
                     Log.LogInfo(playerBody != null
-                        ? "[Plugin] Player body detected, world ready."
-                        : "[Plugin] Dedicated server: world generated, world ready.");
-                    NpcSpawnManager.OnWorldReady();
+                        ? "[Plugin] Stable generated world and player body detected."
+                        : "[Plugin] Dedicated server stable world detected.");
+                    _ecology.OnWorldReady();
                 }
                 else if (_sceneLoadTimer > 30f && !NpcKrokMpCompat.IsDedicatedServer)
                 {
@@ -169,11 +213,7 @@ public sealed class Plugin : BaseUnityPlugin
             }
         }
 
-        _tickCounter++;
-        if (_tickCounter < 300) return;
-        _tickCounter = 0;
-
-        NpcSpawnManager.TickSpawnCheck();
+        _ecology.Tick(Time.deltaTime);
     }
 
     private void OnGUI()
