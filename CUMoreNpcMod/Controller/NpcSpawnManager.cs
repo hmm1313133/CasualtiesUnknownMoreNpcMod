@@ -176,7 +176,7 @@ public static class NpcSpawnManager
             }
 
             var ctrl = NpcController.Create(def, placement.Position,
-                CreateMetadata(def, SpawnReason.Debug, PopulationLedgerKind.Debug));
+                CreateMetadata(def, SpawnReason.Debug));
             if (ctrl != null) spawned++;
         }
         _log?.LogInfo($"[NpcSpawnManager] SpawnOfType({def.Key} x{count}) -> spawned {spawned}.");

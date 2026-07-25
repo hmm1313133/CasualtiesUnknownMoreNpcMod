@@ -143,8 +143,12 @@ public sealed class NpcController : MonoBehaviour
     public static void DestroyAll(NpcRemovalReason reason)
     {
         for (var i = _instances.Count - 1; i >= 0; i--)
-            _instances[i].DestroyNpc(reason);
-        _instances.Clear();
+        {
+            var npc = _instances[i];
+            if (EcologyRuntime.Current?.CompanionTransitions.IsCarried(npc) == true)
+                continue;
+            npc.DestroyNpc(reason);
+        }
     }
 
     public static bool IsNpcBody(Body body) => body != null && (
@@ -158,6 +162,8 @@ public sealed class NpcController : MonoBehaviour
     public Body Body { get; private set; } = null!;
     public NpcBehaviorBase? Behavior { get; private set; }
     public NpcSpawnMetadata Metadata { get; private set; } = null!;
+
+    internal void UpdateMetadataForTransition(NpcSpawnMetadata metadata) => Metadata = metadata;
 
     /// <summary>
     /// 本 NPC 应用的皮肤名（NpcSkinCatalog），null = 默认外观。

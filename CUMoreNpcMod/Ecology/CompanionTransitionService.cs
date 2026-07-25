@@ -1,4 +1,3 @@
-using System;
 using System.Collections.Generic;
 using CUMoreNpcMod.Controller;
 using CUMoreNpcMod.Core;
@@ -6,17 +5,14 @@ using UnityEngine;
 
 namespace CUMoreNpcMod.Ecology;
 
+/// <summary>伙伴跨层携带：保留原实体，使物品、装备、伤势与持续 Buff 原样延续。</summary>
 public sealed class CompanionTransitionService
 {
+    private readonly List<NpcController> _companions = new();
     private readonly CompanionRoster _roster;
     private readonly SpawnBudgetService _budget;
-    private readonly List<NpcController> _companions = new();
-    private readonly List<CompanionSnapshot> _pending = new();
-    private readonly Dictionary<Guid, float> _retryAt = new();
-    private readonly Dictionary<Guid, int> _retryCounts = new();
-    private readonly HashSet<Guid> _committedTokens = new();
-    private Guid _transitionToken;
-    private bool _worldReadyForRestore;
+    private bool _worldReady;
+    private int _restoreFailures;
 
     public CompanionTransitionService(CompanionRoster roster, SpawnBudgetService budget)
     {
@@ -24,194 +20,133 @@ public sealed class CompanionTransitionService
         _budget = budget;
     }
 
-    public int PendingCount => _roster.PendingCount;
+    public int PendingCount => _companions.Count;
+
+    public bool IsCarried(NpcController? npc) => npc != null && _companions.Contains(npc);
 
     public void BeginTransition()
     {
-        _transitionToken = Guid.NewGuid();
-        _worldReadyForRestore = false;
-        _retryAt.Clear();
-        _retryCounts.Clear();
-        var carriedPending = _roster.RetokenPending(_transitionToken);
+        Plugin.Log.LogInfo($"[CompanionTransition] Begin: existingPending={_companions.Count}, rosterPending={_roster.PendingCount}.");
+        if (!NpcKrokMpCompat.IsSpawnAuthority())
+        {
+            Plugin.Log.LogInfo("[CompanionTransition] Skipped capture: local peer is not spawn authority.");
+            return;
+        }
+
         _companions.Clear();
-        Plugin.Log.LogInfo($"[CompanionTransition] Begin token={_transitionToken}, carriedPending={carriedPending}.");
+        _worldReady = false;
+        _restoreFailures = 0;
+
         for (var i = 0; i < NpcController.Instances.Count; i++)
         {
             var npc = NpcController.Instances[i];
-            if (npc != null && npc.IsAlive && npc.Metadata.Ledger == PopulationLedgerKind.Companion)
-                _companions.Add(npc);
+            if (npc == null || !npc.IsAlive || npc.Metadata.Ledger != PopulationLedgerKind.Companion)
+                continue;
+
+            if (!CompanionOwnerResolver.TryAssignNearestOwner(npc) || !npc.Metadata.CompanionId.HasValue)
+                continue;
+
+            npc.enabled = false;
+            if (npc.Body != null)
+            {
+                npc.Body.moveDir = Vector2.zero;
+                if (npc.Body.rb != null)
+                {
+                    npc.Body.rb.velocity = Vector2.zero;
+                    npc.Body.rb.angularVelocity = 0f;
+                    npc.Body.rb.simulated = false;
+                }
+                Object.DontDestroyOnLoad(npc.Body.transform.root.gameObject);
+            }
+            _companions.Add(npc);
+            Plugin.Log.LogInfo($"[CompanionTransition] Captured entity companion={npc.Metadata.CompanionId}, owner={npc.Metadata.OwnerPlayerId}, items={npc.Body?.GetAllItemsThorough().Count ?? 0}.");
         }
 
-        for (var i = 0; i < _companions.Count; i++)
-        {
-            var companion = _companions[i];
-            var snapshot = CompanionSnapshot.Capture(companion, _transitionToken);
-            if (snapshot == null)
-            {
-                Plugin.Log.LogError($"[CompanionTransition] Snapshot failed for spawn={companion.Metadata.SpawnId}, key={companion.Definition.Key}; preserving entity until world cleanup, roster persistence is blocked.");
-                continue;
-            }
-            _roster.RegisterSnapshot(snapshot);
-            companion.DestroyNpc(NpcRemovalReason.LayerTransition);
-            Plugin.Log.LogInfo($"[CompanionTransition] Captured {snapshot.CompanionId} owner={snapshot.OwnerPlayerId} token={_transitionToken}.");
-        }
+        Plugin.Log.LogInfo($"[CompanionTransition] Capture complete: carried={_companions.Count}, rosterPending={_roster.PendingCount}.");
     }
 
     public void MarkWorldReady()
     {
-        if (_transitionToken == Guid.Empty || _committedTokens.Contains(_transitionToken))
-        {
-            Plugin.Log.LogWarning($"[CompanionTransition] Ignored duplicate/stale world-ready token={_transitionToken}.");
-            return;
-        }
-        _retryAt.Clear();
-        if (_roster.PendingCount == 0)
-        {
-            _committedTokens.Add(_transitionToken);
-            _worldReadyForRestore = false;
-            Plugin.Log.LogInfo($"[CompanionTransition] Token committed token={_transitionToken}; no companions pending.");
-            return;
-        }
-        _worldReadyForRestore = true;
-        Plugin.Log.LogInfo($"[CompanionTransition] World ready token={_transitionToken}, pending={_roster.PendingCount}.");
+        _worldReady = true;
+        Plugin.Log.LogInfo($"[CompanionTransition] World ready signaled; carried={_companions.Count}.");
     }
 
-    /// <summary>后台恢复，每帧最多尝试一个当前可恢复的队友；不会阻塞 Raider 生态。</summary>
     public void TickRestore(int worldGenerationId, int layerId, int hardCap)
     {
-        if (_roster.PendingCount == 0 || !_worldReadyForRestore || _committedTokens.Contains(_transitionToken)) return;
-        _roster.CopyPending(_pending);
-        var now = Time.realtimeSinceStartup;
+        if (!_worldReady || _companions.Count == 0) return;
+        if (!NpcKrokMpCompat.IsSpawnAuthority()) return;
 
-        for (var i = 0; i < _pending.Count; i++)
+        var available = Mathf.Max(0, hardCap - NpcController.LiveCount + _companions.Count);
+        var restoreCount = Mathf.Min(_companions.Count, available);
+        if (restoreCount <= 0) return;
+
+        for (var i = restoreCount - 1; i >= 0; i--)
         {
-            var snapshot = _pending[i];
-            if (snapshot.TransitionToken != _transitionToken)
+            var npc = _companions[i];
+            if (npc == null || npc.Body == null)
             {
-                Plugin.Log.LogError($"[CompanionTransition] Rejected stale snapshot companion={snapshot.CompanionId}, snapshotToken={snapshot.TransitionToken}, activeToken={_transitionToken}.");
-                continue;
-            }
-            if (_retryAt.TryGetValue(snapshot.CompanionId, out var retryAt) && now < retryAt) continue;
-            if (!NpcKrokMpCompat.TryGetReadyPlayerBody(snapshot.OwnerPlayerId, out var owner) || owner == null)
-            {
-                var waits = IncrementRetry(snapshot.CompanionId);
-                _retryAt[snapshot.CompanionId] = now + Mathf.Min(10f, 1f + waits);
-                if (waits == 1 || waits % 10 == 0)
-                    Plugin.Log.LogInfo($"[CompanionTransition] Waiting for owner-ready companion={snapshot.CompanionId}, owner={snapshot.OwnerPlayerId}, attempt={waits}, token={_transitionToken}.");
+                _companions.RemoveAt(i);
                 continue;
             }
 
-            TryRestoreOne(snapshot, owner, worldGenerationId, layerId, hardCap, now);
-            return;
+            if (!NpcKrokMpCompat.TryGetReadyPlayerBody(npc.Metadata.OwnerPlayerId!, out var owner))
+                continue;
+
+            var placement = SpawnPlacementService.FindNearPlayer(
+                new SpawnPlacementRequest(
+                    SpawnReason.CompanionEncounter,
+                    minDistance: 3f,
+                    maxDistance: 9f,
+                    requireHidden: false,
+                    requireRegion: true,
+                    candidateCount: 40,
+                    standableSearchRadius: 8),
+                owner!);
+            if (!placement.Success)
+            {
+                _restoreFailures++;
+                if (_restoreFailures <= 3 || _restoreFailures % 10 == 0)
+                    Plugin.Log.LogWarning($"[CompanionTransition] Placement failed: companion={npc.Metadata.CompanionId}, owner={npc.Metadata.OwnerPlayerId}, reason={placement.Failure}, failures={_restoreFailures}.");
+                continue;
+            }
+
+            var companionId = npc.Metadata.CompanionId!.Value;
+            npc.UpdateMetadataForTransition(NpcSpawnMetadata.CreateCompanion(
+                npc.Definition.Key,
+                SpawnReason.CompanionEncounter,
+                worldGenerationId,
+                layerId,
+                Time.realtimeSinceStartup,
+                companionId,
+                npc.Metadata.OwnerPlayerId!));
+
+            npc.Body.transform.position = placement.Position;
+            if (npc.Body.rb != null)
+            {
+                npc.Body.rb.position = placement.Position;
+                npc.Body.rb.velocity = Vector2.zero;
+                npc.Body.rb.angularVelocity = 0f;
+                npc.Body.rb.simulated = true;
+            }
+            npc.enabled = true;
+            npc.Behavior?.SetAnchor(placement.Position, npc.Definition.DetectionRange);
+
+            _roster.MarkRestored(companionId, npc);
+            _companions.RemoveAt(i);
+            _restoreFailures = 0;
+            Plugin.Log.LogInfo($"[CompanionTransition] Restored entity companion={companionId}, owner={npc.Metadata.OwnerPlayerId}, layer={layerId}, pos={placement.Position}, items={npc.Body.GetAllItemsThorough().Count}.");
         }
     }
 
-    private void TryRestoreOne(
-        CompanionSnapshot snapshot,
-        Body owner,
-        int worldGenerationId,
-        int layerId,
-        int hardCap,
-        float now)
+    public void Clear()
     {
-        using var reservation = _budget.Reserve(1, hardCap, protectedSlotsToIgnore: 1);
-        if (reservation.Granted == 0)
+        for (var i = _companions.Count - 1; i >= 0; i--)
         {
-            var retries = IncrementRetry(snapshot.CompanionId);
-            _retryAt[snapshot.CompanionId] = now + 2f;
-            if (retries == 1 || retries % 10 == 0)
-                Plugin.Log.LogWarning($"[CompanionTransition] Hard-cap reservation blocked companion={snapshot.CompanionId}, live={NpcController.LiveCount}, pending={_roster.PendingCount}, hardCap={hardCap}, attempt={retries}.");
-            return;
+            var npc = _companions[i];
+            if (npc != null) npc.DestroyNpc(NpcRemovalReason.WorldReset);
         }
-
-        var hiddenRequest = new SpawnPlacementRequest(
-            SpawnReason.Legacy, 8f, 18f, true, true, 20, 4);
-        var placement = SpawnPlacementService.FindNearPlayer(hiddenRequest, owner);
-        var visibleFallback = false;
-        if (!placement.Success)
-        {
-            var fallbackRequest = new SpawnPlacementRequest(
-                SpawnReason.Legacy, 12f, 18f, false, true, 12, 4);
-            placement = SpawnPlacementService.FindNearPlayer(fallbackRequest, owner);
-            visibleFallback = placement.Success;
-        }
-        if (!placement.Success)
-        {
-            reservation.ReleaseOne();
-            var retries = IncrementRetry(snapshot.CompanionId);
-            _retryAt[snapshot.CompanionId] = now + Mathf.Min(10f, 1f + retries);
-            Plugin.Log.LogWarning($"[CompanionTransition] Placement failed for {snapshot.CompanionId}: {placement.Failure}, retry={retries}.");
-            return;
-        }
-        if (visibleFallback)
-            Plugin.Log.LogWarning($"[CompanionTransition] Hidden placement unavailable for {snapshot.CompanionId}; using safe visible teammate recovery at {placement.Position}.");
-
-        var definition = FindDefinition(snapshot.NpcKey);
-        if (definition == null)
-        {
-            reservation.ReleaseOne();
-            _retryAt[snapshot.CompanionId] = now + 30f;
-            Plugin.Log.LogError($"[CompanionTransition] Definition missing: {snapshot.NpcKey}; snapshot retained.");
-            return;
-        }
-
-        var metadata = NpcSpawnMetadata.CreateCompanion(
-            snapshot.NpcKey, SpawnReason.Legacy, worldGenerationId, layerId,
-            Time.realtimeSinceStartup, snapshot.CompanionId, snapshot.OwnerPlayerId);
-        var options = new NpcCreateOptions
-        {
-            SkinName = snapshot.SkinName,
-            VoiceType = snapshot.VoiceType,
-            Strength = snapshot.Strength,
-            Resistance = snapshot.Resistance,
-            Intelligence = snapshot.Intelligence,
-            // 第一阶段尚未序列化装备；禁止重掷以避免资源复制。
-            SkipRandomEquipment = true
-        };
-        var restored = NpcController.Create(definition, placement.Position, metadata, options);
-        if (restored == null || !snapshot.ApplyTo(restored))
-        {
-            reservation.ReleaseOne();
-            if (restored != null) restored.DestroyNpc(NpcRemovalReason.LayerTransition);
-            _roster.MarkRestoreFailed(snapshot);
-            _retryAt[snapshot.CompanionId] = now + 5f;
-            Plugin.Log.LogError($"[CompanionTransition] Restore failed for {snapshot.CompanionId}; snapshot retained.");
-            return;
-        }
-
-        if (!_roster.TryCommitRestore(snapshot, restored))
-        {
-            reservation.ReleaseOne();
-            restored.DestroyNpc(NpcRemovalReason.LayerTransition);
-            Plugin.Log.LogError($"[CompanionTransition] Commit rejected companion={snapshot.CompanionId}, snapshotToken={snapshot.TransitionToken}, activeToken={_transitionToken}; restored entity removed.");
-            return;
-        }
-
-        reservation.CommitOne();
-        _retryAt.Remove(snapshot.CompanionId);
-        _retryCounts.Remove(snapshot.CompanionId);
-        if (_roster.PendingCount == 0)
-        {
-            _committedTokens.Add(_transitionToken);
-            _worldReadyForRestore = false;
-            Plugin.Log.LogInfo($"[CompanionTransition] Token committed token={_transitionToken}; all companions restored.");
-        }
-        Plugin.Log.LogInfo($"[CompanionTransition] Restored {snapshot.CompanionId} owner={snapshot.OwnerPlayerId} token={snapshot.TransitionToken} at {placement.Position}. Equipment persistence is pending; no reroll performed.");
-    }
-
-    private int IncrementRetry(Guid companionId)
-    {
-        _retryCounts.TryGetValue(companionId, out var count);
-        count++;
-        _retryCounts[companionId] = count;
-        return count;
-    }
-
-    private static NpcDefinition? FindDefinition(string key)
-    {
-        var catalog = NpcFrameworkApi.Catalog;
-        for (var i = 0; i < catalog.Count; i++)
-            if (string.Equals(catalog[i].Key, key, StringComparison.OrdinalIgnoreCase)) return catalog[i];
-        return null;
+        _companions.Clear();
+        _worldReady = false;
+        _restoreFailures = 0;
     }
 }

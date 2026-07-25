@@ -1140,7 +1140,9 @@ public static class NpcPathfinder
                     if (checkedPairs.Contains(pairKey)) continue;
                     checkedPairs.Add(pairKey);
 
+                    // 跳跃、下落和蹬墙都是有向动作，节点扫描顺序不代表移动方向。
                     TryAddEdge(graph, bitmap, i, j, body);
+                    TryAddEdge(graph, bitmap, j, i, body);
                 }
             }
         }
