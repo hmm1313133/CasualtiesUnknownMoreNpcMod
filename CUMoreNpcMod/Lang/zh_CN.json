@@ -115,6 +115,10 @@
     "npc.menu.rename": "取名",
     "npc.menu.close": "关闭",
 
+    "npc.hug_invite.title": "伙伴想抱抱你",
+    "npc.hug_invite.accept": "接受拥抱",
+    "npc.hug_invite.decline": "现在不要",
+
     "npc.rename.title": "给伙伴取个名字",
     "npc.rename.confirm": "确认",
     "npc.rename.reset": "恢复默认",

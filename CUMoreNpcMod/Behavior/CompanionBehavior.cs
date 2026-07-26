@@ -76,16 +76,26 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
 
     // ── 拥抱（§3.2A 玩家主动 / §3.2B 伙伴主动） ──
     private const float HugAffectionGate = 10f;
-    private const float HugRange = 1.5f;
-    private const float HugChannelTime = 2f;
+    // 两个 Body 的胶囊碰撞体宽度均约 1.6；低于该值时 NPC 会被物理碰撞挡住，永远无法开始动画。
+    private const float HugRange = 1.85f;
+    private const float HugChannelTime = 1.5f;
     private const float HugCooldown = 120f;
     private const float HugHappiness = 8f;             // 对标原生商人拥抱(+2.5)，伙伴更亲密
     private const float HugOfferHappiness = 12f;       // §3.2B 伙伴主动（更强的干预）
-    private const float HugOfferTriggerMood = -55f;    // §3.2B 触发线：接近自残线 -70
+    private const float HugOfferTriggerMood = -50f;    // 明显低落即邀请，不再要求先进入安慰冷却
     private const float HugDirtyRejectChance = 0.3f;   // 玩家 dirtyness>50 时被嫌弃概率
+    private const float HugInviteRange = 12f;
+    private const float HugInviteTimeout = 12f;
+    private const float HugApproachTimeout = 15f;
+    private const float HugPullStrength = 4f;
     private float _hugChannel = -1f;
     private float _hugCooldown;
+    private float _hugApproachTimer;
     private bool _hugByCompanion;                      // 本次拥抱由伙伴发起（B 路径）
+    private bool _hugPoseActive;
+    private bool _hugInvitePending;
+    private float _hugInviteTimer;
+    private float _hugInviteRetryCooldown;
 
     // ── 自残干预（§4，由 CompanionEmotionPatches.SelfHarmerIntervenePatch 设置目标） ──
     private const float InterveneRange = 1.5f;
@@ -170,11 +180,14 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
     private WaterContainerItem? _medShareFluid;
 
     /// <summary>社交任务进行中（供菜单/外部查询）。</summary>
-    public bool InSocialTask => _comfortChannel >= 0f || _hugChannel >= 0f || _interveneTarget != null ||
-                                _medShareChannel >= 0f;
+    public bool InSocialTask => _comfortChannel >= 0f || _hugChannel >= 0f || _hugInvitePending ||
+                                _interveneTarget != null || _medShareChannel >= 0f;
 
     /// <summary>拥抱冷却剩余（菜单置灰判定）。</summary>
     public float HugCooldownRemaining => Mathf.Max(0f, _hugCooldown);
+
+    /// <summary>伙伴是否正在等待玩家回应主动拥抱邀请。</summary>
+    public bool HugInvitePending => _hugInvitePending;
 
     /// <summary>濒死遗言已说（P4-3，快照持久化）。</summary>
     public bool FarewellDone => _farewellDone;
@@ -321,6 +334,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
         _ownerWasAlive = false; // 跨层恢复后重新建立死亡边沿
         _comfortChannel = -1f;
         _hugChannel = -1f;
+        _hugInvitePending = false;
+        _hugPoseActive = false;
         // P2 过渡态不跨层延续：干预/守护/守夜/健康签名全部重建
         _interveneTarget = null;
         _interveneChannel = -1f;
@@ -352,6 +367,13 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
     {
         if (_comfortCooldown > 0f) _comfortCooldown -= dt;
         if (_hugCooldown > 0f) _hugCooldown -= dt;
+        if (_hugInviteRetryCooldown > 0f) _hugInviteRetryCooldown -= dt;
+        if (_hugInvitePending && (_hugInviteTimer -= dt) <= 0f)
+        {
+            _hugInvitePending = false;
+            _hugInviteRetryCooldown = 30f;
+            global::CUMoreNpcMod.Controller.NpcCommandMenu.CloseHugInvite(this);
+        }
         if (_crisisComfortCooldown > 0f) _crisisComfortCooldown -= dt;
         if (_guardTimer > 0f) _guardTimer -= dt;
         if (_medShareCooldown > 0f) _medShareCooldown -= dt;
@@ -613,7 +635,7 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
     public bool TryHugByPlayer()
     {
         if (Emotion.IsMindwiped || _mindwipe.InProgress) return false;
-        if (Affection < HugAffectionGate || _hugCooldown > 0f || _hugChannel >= 0f) return false;
+        if (Affection < HugAffectionGate || _hugCooldown > 0f || _hugChannel >= 0f || _hugInvitePending) return false;
 
         var player = GetOwnerBody();
         if (player == null || !player.alive) return false;
@@ -629,22 +651,46 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
         return StartHug();
     }
 
-    /// <summary>
-    /// 伙伴主动拥抱（§3.2B）：玩家 totalHappiness ≤ -55（接近自残线 -70）且安慰已进冷却时
-    /// 伙伴发起拥抱——自残前的最后一道柔性拦截。+12 比安慰更强。
-    /// </summary>
+    /// <summary>玩家明显低落、无威胁且存在完整路径时，由伙伴发起邀抱。</summary>
     private bool TickHugOffer(Body player)
     {
-        if (_hugChannel >= 0f) return false; // 引导中由 TickHug 处理
-        if (Emotion.IsMindwiped || Affection < HugAffectionGate) return false;
-        if (_hugCooldown > 0f || !player.alive) return false;
-        if (player.totalHappiness > HugOfferTriggerMood) return false;
-        if (_comfortCooldown <= 0f) return false; // 安慰可用时优先安慰（§3.2B 前提）
-        if (Senses.CurrentTarget != null) return false;
-        if (Vector2.Distance(NpcBody.transform.position, player.transform.position) > ComfortTriggerRange)
-            return false;
+        if (_hugChannel >= 0f || _hugInvitePending || _hugInviteRetryCooldown > 0f) return false;
+        if (global::CUMoreNpcMod.Controller.NpcCommandMenu.IsOpen) return false;
+        if (Emotion.IsMindwiped || _mindwipe.InProgress || _hugCooldown > 0f || !player.alive) return false;
+        if (player.totalHappiness > HugOfferTriggerMood || Senses.CurrentTarget != null) return false;
 
+        var npcPos = (Vector2)NpcBody.transform.position;
+        var playerPos = (Vector2)player.transform.position;
+        if (Vector2.Distance(npcPos, playerPos) > HugInviteRange) return false;
+        if (!NpcPathfinder.CanReachDirectly(npcPos, playerPos, NpcBody) &&
+            !NpcPathfinder.HasCompletePath(npcPos, playerPos, NpcBody, out _)) return false;
+
+        _hugInvitePending = true;
+        _hugInviteTimer = HugInviteTimeout;
+        global::CUMoreNpcMod.Controller.NpcCommandMenu.OpenHugInvite(this);
+        return false;
+    }
+
+    /// <summary>玩家回应伙伴的主动拥抱邀请。</summary>
+    public bool RespondToHugInvite(bool accept)
+    {
+        if (!_hugInvitePending) return false;
+        _hugInvitePending = false;
+        _hugInviteTimer = 0f;
+        if (!accept)
+        {
+            _hugInviteRetryCooldown = 30f;
+            return true;
+        }
+
+        var player = GetOwnerBody();
+        if (player == null || !player.alive || Senses.CurrentTarget != null)
+        {
+            Plugin.Log.LogWarning("[CompanionHug] Invite accepted but hug could not start: player unavailable or threat active.");
+            return false;
+        }
         _hugByCompanion = true;
+        Plugin.Log.LogInfo($"[CompanionHug] Invite accepted; starting approach. dist={Vector2.Distance(NpcBody.transform.position, player.transform.position):F2}");
         return StartHug();
     }
 
@@ -652,14 +698,17 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
     {
         IsHolding = false;
         ChangeState(NpcState.Follow);
+        _hugApproachTimer = HugApproachTimeout;
         _hugChannel = 0f;
         return true;
     }
 
     private void CancelHug()
     {
-        if (_hugChannel < 0f) return;
+        if (_hugChannel < 0f && !_hugPoseActive) return;
+        EndHugPose();
         _hugChannel = -1f;
+        _hugByCompanion = false;
         HasMoveTarget = false;
         NpcBody.moveDir = Vector2.zero;
     }
@@ -667,40 +716,117 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
     private bool TickHug(float dt, Body player)
     {
         if (_hugChannel < 0f) return false;
-        var dist = Vector2.Distance(NpcBody.transform.position, player.transform.position);
+        var npcPos = (Vector2)NpcBody.transform.position;
+        var playerPos = (Vector2)player.transform.position;
+        var dist = Vector2.Distance(npcPos, playerPos);
 
-        // 玩家死亡，或引导中玩家离开 → 取消（不设冷却）
-        if (!player.alive || (_hugChannel > 0f && dist > HugRange + 0.5f))
+        if (!player.alive || !NpcBody.alive || Senses.CurrentTarget != null)
         {
             CancelHug();
             return true;
         }
 
-        if (dist > HugRange)
+        if (!_hugPoseActive && dist > HugRange)
         {
-            SetMoveTarget(player.transform.position);
+            _hugApproachTimer -= dt;
+            if (_hugApproachTimer <= 0f)
+            {
+                Plugin.Log.LogWarning($"[CompanionHug] Approach timed out. dist={dist:F2}, npc={npcPos}, player={playerPos}");
+                CancelHug();
+                return true;
+            }
+            SetMoveTarget(playerPos);
+            FaceTarget(playerPos);
             return true;
         }
 
+        if (!_hugPoseActive) BeginHugPose(player);
+        if (!_hugPoseActive) return true;
+
         HasMoveTarget = false;
         NpcBody.moveDir = Vector2.zero;
-        FaceTarget(player.transform.position);
+        player.moveDir = Vector2.zero;
+        if (NpcBody.rb != null) NpcBody.rb.velocity = Vector2.zero;
+        if (player.rb != null) player.rb.velocity = Vector2.zero;
+        // 避免 ArmsSwing 状态或角色重叠触发原生下蹲视觉。
+        NpcBody.Stand(true);
+        player.Stand(true);
+        NpcBody.crouching = false;
+        player.crouching = false;
+        NpcBody.crouchAmount = 0f;
+        player.crouchAmount = 0f;
+        FaceBodiesTowardsEachOther(player);
+
+        var dx = player.transform.position.x - NpcBody.transform.position.x;
+        var side = Mathf.Sign(Mathf.Abs(dx) > 0.01f ? dx : (NpcBody.isRight ? 1f : -1f));
+        // 保留约一个碰撞体宽度，不能拉到 0.7 格造成胶囊体重叠和挤压蹲姿。
+        var correction = (dx - 1.6f * side) * Mathf.Clamp01(dt * HugPullStrength) * 0.5f;
+        NpcBody.transform.position += new Vector3(correction, 0f, 0f);
+        player.transform.position -= new Vector3(correction, 0f, 0f);
+
         _hugChannel += dt;
         if (_hugChannel >= HugChannelTime)
         {
             var byCompanion = _hugByCompanion;
+            EndHugPose();
             _hugChannel = -1f;
             _hugByCompanion = false;
             _hugCooldown = HugCooldown;
-            // §3.2B 伙伴主动 +12（更强干预）/ §3.2A 玩家主动 +8
             ApplyPlayerHappiness(player, byCompanion ? HugOfferHappiness : HugHappiness);
-            ClearSelfHarmBuildup(player); // 拥抱打断自残倒计时（§3.1 同款钩子）
+            ClearSelfHarmBuildup(player);
             Emotion.Notify(EmotionEventKind.Hugged);
             GainAffection();
             Dialogue.OnEvent(byCompanion ? "hugcomfort" : "hug");
-            Sound.Play("combine", player.transform.position); // 复用原生拥抱音效
+            Sound.Play("combine", player.transform.position);
+            Plugin.Log.LogInfo($"[CompanionHug] Completed. initiator={(byCompanion ? "companion" : "player")}, happiness+={(byCompanion ? HugOfferHappiness : HugHappiness):F0}");
         }
         return true;
+    }
+
+    private void BeginHugPose(Body player)
+    {
+        if (Mathf.Abs(player.transform.position.y - NpcBody.transform.position.y) > 1.25f)
+        {
+            CancelHug();
+            return;
+        }
+        _hugPoseActive = true;
+        Plugin.Log.LogInfo($"[CompanionHug] Pose started. dist={Vector2.Distance(NpcBody.transform.position, player.transform.position):F2}");
+        FaceBodiesTowardsEachOther(player);
+        PlayHugArms(NpcBody);
+        PlayHugArms(player);
+    }
+
+    private void EndHugPose()
+    {
+        _hugPoseActive = false;
+        if (NpcBody.armsAnimator != null) NpcBody.armsAnimator.speed = 1f;
+        var player = GetOwnerBody();
+        if (player != null && player.armsAnimator != null) player.armsAnimator.speed = 1f;
+    }
+
+    private void FaceBodiesTowardsEachOther(Body player)
+    {
+        var dx = player.transform.position.x - NpcBody.transform.position.x;
+        if (Mathf.Abs(dx) < 0.01f) dx = NpcBody.isRight ? 1f : -1f;
+
+        // 不使用 FaceTarget：它带 ±1 格死区；拥抱时必须每帧精确锁定相反朝向。
+        var npcShouldFaceRight = dx > 0f;
+        if (NpcBody.isRight != npcShouldFaceRight) NpcBody.SwitchDir();
+        var playerShouldFaceRight = !npcShouldFaceRight;
+        if (player.isRight != playerShouldFaceRight) player.SwitchDir();
+        NpcBody.targetLookPos = player.transform.position;
+        player.targetLookPos = NpcBody.transform.position;
+    }
+
+    private static void PlayHugArms(Body body)
+    {
+        if (body.armsAnimator == null) return;
+        // 复用 ArmsSwing 中段形成可见的抬臂环抱；蹲姿实际由碰撞体重叠导致，现已通过 1.6 格间距修复。
+        body.armsAnimator.speed = 1f;
+        body.armsAnimator.Play("ArmsSwing", 0, 0.42f);
+        body.armsAnimator.Update(0f); // 立即采样该姿势，随后定格
+        body.armsAnimator.speed = 0f;
     }
 
     /// <summary>调试命令强制触发安慰（跳过触发条件，保留结算路径）。</summary>

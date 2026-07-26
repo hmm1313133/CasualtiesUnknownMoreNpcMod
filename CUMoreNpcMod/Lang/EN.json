@@ -115,6 +115,10 @@
     "npc.menu.rename": "Rename",
     "npc.menu.close": "Close",
 
+    "npc.hug_invite.title": "Your companion wants to hug you",
+    "npc.hug_invite.accept": "Accept Hug",
+    "npc.hug_invite.decline": "Not Now",
+
     "npc.rename.title": "Name Your Companion",
     "npc.rename.confirm": "Confirm",
     "npc.rename.reset": "Reset to Default",

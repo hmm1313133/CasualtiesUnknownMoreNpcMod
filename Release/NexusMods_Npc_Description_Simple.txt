@@ -267,111 +267,29 @@ CHANGELOG
 
 v0.6.0.0 (2026-07-26)
 ---------------------
-Companion Emotion System - a full dual-axis mood model that drives
-behavioral changes, with self-harm intervention, Mindwipe (Release),
-custom naming, and 30+ new dialogue lines.
+Companion Emotion System
 
-NEW: Companion Emotion Model (CompanionEmotion)
-- Dual-axis state: Mood (-100 to +100, starts at +20) and Trauma (0 to 100,
-  decays at 1/60 per second - slower than the player since Companions have
-  fewer coping mechanisms).
-- Companion aura: Mood slowly rises when near the player (cap +40), slowly
-  falls when far away (beyond 45 tiles, lonely).
-- Discrete emotion events with per-event cooldowns and magnitude weights:
-  witnessing owner hit (5s repeat window, halved), owner critical (120s
-  cooldown), owner self-harm, owner died, self hit, first-aid done, fed,
-  given item, hugged, first kill (once per save).
-- Mood tiers: Content (+20+) / Calm (-20..+20) / Anxious (-50..-20,
-  shorter follow distance) / Breaking (<-50, crisis entry).
-
-NEW: Crisis Progression (P2)
-- Breaking sustained 60s -> Crisis (crouching breakdown, needs comfort).
-- Crisis unattended 300s -> Despair (final stage before Mindwipe).
-- Player comforting or hugging resets the neglect timer and can pull Mood
-  back out of Breaking, exiting the entire crisis progression.
-
-NEW: Self-Harm Intervention (CompanionEmotionPatches / SelfHarmerIntervenePatch)
-- Harmony Prefix intercepts native SelfHarmer.AttemptHarm.
-- If a living Companion (not mindwiped) belonging to the player is within 25
-  tiles: cancels the self-harm attempt, sets 180s cooldown, Companion rushes
-  to physically intervene (RequestIntervention).
-- If no Companion in range: self-harm proceeds normally; all belonging
-  Companions receive an OwnerSelfHarm event (Mood -25, Trauma +30 - the
-  most feared event for a Companion).
-- Server-authority gated: only triggers on host/dedicated server (client
-  SelfHarmer runs locally and can't be patched by host).
-- No affection gate: even low-affection Companions intervene - "a living
-  person doesn't want to watch someone die."
-
-NEW: Mindwipe / Release (CompanionMindwipe)
-- A 1:1 recreation of the native MindwipeScript.WipeRoutine, adapted for
-  NPCs:
-  - Preparation (2s): Companion says last words (affection-gated: 50+ gets
-    deep version, below gets brief version; censorMood gets gentle version).
-  - Convulsion (3s): Ragdoll, shock=20, hearingLoss ramps, limbs flail
-    with random angular/linear velocity, pain ramps. censorMood mode:
-    de-intensified (standing tremor, no ragdoll, no limb flailing).
-  - Settlement: limb pain zeroed, consciousness=0, sleeping=true, hearing
-    loss=80, brainHealth+=50, INT/expINT zeroed. NPC has no recipes to
-    reset (skipped). Player-only UI (MindwipeVignette, StopSong) skipped.
-    Sound played as positional audio source (not 2D) so nearby players hear.
-  - Sleep (10s): NPC sleeps as a hollow shell, then awakens permanently
-    emotionless.
-- On settlement: Emotion.MarkMindwiped() locks Mood/Trauma to 0, all
-  emotional behaviors permanently disabled, dialogue pool switches to "...".
-- 20-tile witness range: players nearby gain +20 traumaAmount.
-- Sleep exemption: NpcNativeSuppressor normally forces sleeping=false every
-  frame; mindwiped NPCs are added to a sleep-allowed set during the Sleep
-  phase.
-- Triggered by: Despair auto-progression (30s after entering Despair), or
-  player choosing "Release" from the command menu (requires confirm).
-
-NEW: Companion Custom Naming (CompanionNameStore)
-- Command menu "Rename" opens a sub-panel with TMP_InputField (Enter to
-  confirm, Esc to cancel, returns to command menu).
-- Names stored by CompanionId in persistentDataPath/CUMoreNpcMod/
-  companion_names.json. Survives layer transitions (CompanionId is stable
-  across snapshots). Max 16 characters; '|' and control characters stripped.
-- GetDisplayName() is the single source for display name: custom name takes
-  priority, falls back to type display name. Used by hover tooltip, command
-  menu title, settings menu list, and KrokMP network name channel.
-
-NEW: Extended Medical Tasks
-- First-aid expanded from bandage-only to also handle Splint (broken bones)
-  and Disinfect (disinfectant, 10ml per dose via native useLimbAction).
-
-NEW: 30+ Dialogue Lines (EN + zh_CN)
-- Comfort, hug, hug-dirty, hug-comfort, self-harm intervention (urgent),
-  breakdown, danger wake-up, morning greeting, comforted, last words (3
-  variants), mindwiped idle "...", can't carry, stock report (bandage/drug),
-  safe confirmation, first kill, grief (owner died), late-night lonely
-  together, heart-to-heart (4 lines), farewell, comfort request.
-
-NEW: Debug Commands
-- npcemotion mood <val> / trauma <val> / affection <val>: set values.
-- npcemotion trigger <comfort|crisis|despair|intervene|mindwipe>: force
-  specific emotional behaviors for testing.
-
-IMPROVED
-- Command menu: new buttons for Hug, Comfort, Release (two-step confirm),
-  Rename. Title shows custom name when set.
-- NpcBehaviorBase: new TickExtra (per-tick hook for emotion model) and
-  OnTargetKilled (kill confirmation hook for emotional feedback) virtual
-  methods.
-- NpcController: GetDisplayName() unified display name outlet (custom name
-  priority). RenameCompanion() assigns CompanionId + owner on first call,
-  syncs via network name channel. KrokMP encoded name carries custom name
-  on rebuild.
-- NpcNativeSuppressor: sleep-allowed set for mindwipe convulsion/sleep
-  phases (HandlePhysics Postfix skips forcing sleeping=false for these
-  NPCs).
-- NpcDialogueHandler: unconscious/sleeping NPCs don't talk; mindwiped NPCs
-  switch to "..." idle pool via IdleEventOverride.
-- CompanionSnapshot: now persists emotion data (Mood, Trauma, IsMindwiped,
-  FirstKillDone, FarewellDone) and custom name. Crisis stage is NOT
-  persisted - re-derived from Mood on restore (avoids cross-layer stuck
-  states).
-- Hover tooltip uses custom name (GetDisplayName).
+- Your Companion now has feelings. Mood and Trauma shift based on what
+  happens around them - witnessing you get hurt, being fed, getting hugged,
+  killing for the first time. Stay close and they're content; abandon them
+  and they spiral.
+- When your Companion's mood crashes far enough, they break down. Hold them
+  or comfort them to pull them back. Ignore them long enough and they'll
+  reach despair.
+- When you try to hurt yourself, your Companion will rush over and stop you
+  - grabbing you, holding you, refusing to let go. If they're too far away
+  to reach you in time, the guilt will haunt them.
+- In despair, you can let your Companion go. They'll take mindwipe - saying
+  goodbye, convulsing, then sleeping. When they wake up, they're gone inside.
+  Just an empty shell that still follows you. No more words, no more
+  feelings. Just "..."
+- You can now hug your Companion. You can comfort them. You can give them
+  a name.
+- Companions can now apply splints and disinfectant, not just bandages.
+- 30+ new dialogue lines: comfort, hugs, breakdowns, last words, late-night
+  heart-to-hearts, grief, first kill, and more (EN + zh_CN).
+- New debug command: npcemotion (set mood/trauma/affection, or trigger
+  comfort/hug/crisis/despair/intervene/mindwipe).
 
 v0.5.0.0 (2026-07-25)
 ---------------------

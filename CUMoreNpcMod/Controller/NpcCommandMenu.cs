@@ -47,9 +47,11 @@ public static class NpcCommandMenu
     private static NpcController? _menuTarget;
     private static GameObject? _panel;
     private static bool _blockAttacksUntilRelease;
+    private static CompanionBehavior? _hugInviteTarget;
+    private static GameObject? _hugInvitePanel;
 
-    /// <summary>菜单是否打开（供 hover patch 判断提示显示）</summary>
-    public static bool IsOpen => _menuTarget != null;
+    /// <summary>菜单或伙伴主动拥抱确认框是否打开。</summary>
+    public static bool IsOpen => _menuTarget != null || _hugInviteTarget != null;
 
     /// <summary>菜单打开及关闭后的当前按键周期内，阻止本地玩家攻击。</summary>
     internal static bool ShouldBlockAttacks
@@ -104,6 +106,20 @@ public static class NpcCommandMenu
             return;
         }
 
+        if (_hugInviteTarget != null)
+        {
+            if (!_hugInviteTarget.HugInvitePending || !player.alive)
+            {
+                CloseHugInvite(_hugInviteTarget);
+                return;
+            }
+            if (Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter))
+                RespondHugInvite(true);
+            else if (Input.GetKeyDown(KeyCode.Escape))
+                RespondHugInvite(false);
+            return;
+        }
+
         if (_menuTarget != null)
         {
             // 目标死亡/走出范围自动关闭（§3.4）
@@ -139,6 +155,82 @@ public static class NpcCommandMenu
     }
 
     // ─── uGUI 菜单构建 ───
+
+    /// <summary>显示伙伴主动拥抱的同风格确认框；已有菜单时不抢占玩家操作。</summary>
+    public static void OpenHugInvite(CompanionBehavior companion)
+    {
+        if (companion == null || !companion.HugInvitePending) return;
+        if (_menuTarget != null || _hugInviteTarget != null)
+        {
+            companion.RespondToHugInvite(false);
+            return;
+        }
+
+        I18n.Reload();
+        var gd = GlobalDark.main;
+        var font = gd != null && gd.tooltipNameObj != null ? gd.tooltipNameObj.font : null;
+        font ??= gd != null && gd.tooltipDescObj != null ? gd.tooltipDescObj.font : null;
+        font ??= TMP_Settings.defaultFontAsset;
+        if (gd == null || gd.canvas == null || font == null)
+        {
+            companion.RespondToHugInvite(false);
+            return;
+        }
+        if (gd.canvas.GetComponent<GraphicRaycaster>() == null)
+            gd.canvas.gameObject.AddComponent<GraphicRaycaster>();
+
+        _hugInviteTarget = companion;
+        var height = Pad * 2f + TitleHeight + Gap + 2f * (ButtonHeight + Gap);
+        _hugInvitePanel = new GameObject("NpcHugInvitePanel", typeof(RectTransform), typeof(Image));
+        var rt = (RectTransform)_hugInvitePanel.transform;
+        rt.SetParent(gd.canvas.transform, false);
+        rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 0.5f);
+        rt.pivot = new Vector2(0.5f, 0.5f);
+        rt.anchoredPosition = Vector2.zero;
+        rt.sizeDelta = new Vector2(PanelWidth, height);
+        rt.localScale = Vector3.one * gd.uiScale;
+        _hugInvitePanel.GetComponent<Image>().color = PanelBg;
+
+        var title = CreateText(rt, I18n.Tr("npc.hug_invite.title"), font, 24f, TitleColor, FontStyles.Bold);
+        var titleRt = (RectTransform)title.transform;
+        titleRt.anchorMin = titleRt.anchorMax = new Vector2(0.5f, 1f);
+        titleRt.pivot = new Vector2(0.5f, 1f);
+        titleRt.anchoredPosition = new Vector2(0f, -Pad);
+        titleRt.sizeDelta = new Vector2(PanelWidth - Pad * 2f, TitleHeight);
+
+        (string label, UnityAction action)[] buttons =
+        {
+            (I18n.Tr("npc.hug_invite.accept"), () => RespondHugInvite(true)),
+            (I18n.Tr("npc.hug_invite.decline"), () => RespondHugInvite(false)),
+        };
+        for (var i = 0; i < buttons.Length; i++)
+        {
+            var btn = CreateButton(rt, buttons[i].label, font, buttons[i].action);
+            var btnRt = (RectTransform)btn.transform;
+            btnRt.anchorMin = btnRt.anchorMax = new Vector2(0.5f, 1f);
+            btnRt.pivot = new Vector2(0.5f, 1f);
+            btnRt.anchoredPosition = new Vector2(0f, -(Pad + TitleHeight + Gap + i * (ButtonHeight + Gap)));
+            btnRt.sizeDelta = new Vector2(PanelWidth - Pad * 2f, ButtonHeight);
+        }
+    }
+
+    private static void RespondHugInvite(bool accept)
+    {
+        var target = _hugInviteTarget;
+        CloseHugInvite(target);
+        target?.RespondToHugInvite(accept);
+    }
+
+    public static void CloseHugInvite(CompanionBehavior? companion)
+    {
+        if (companion != null && _hugInviteTarget != companion) return;
+        _hugInviteTarget = null;
+        if (_hugInvitePanel != null)
+        {
+            Object.Destroy(_hugInvitePanel);
+            _hugInvitePanel = null;
+        }
+    }
 
     private static void Open(NpcController target)
     {
