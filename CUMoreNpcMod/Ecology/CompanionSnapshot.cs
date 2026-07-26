@@ -16,6 +16,8 @@ public sealed class CompanionSnapshot
     public Guid TransitionToken { get; set; }
     public Guid CompanionId { get; set; }
     public string OwnerPlayerId { get; set; } = string.Empty;
+    /// <summary>玩家自定义名（重命名功能）：随快照跨层延续，ApplyTo 时写回 CompanionNameStore。</summary>
+    public string? CustomName { get; set; }
     public string NpcKey { get; set; } = "companion";
     public string? SkinName { get; set; }
     public int VoiceType { get; set; }
@@ -24,6 +26,13 @@ public sealed class CompanionSnapshot
     public int Intelligence { get; set; }
     public CompanionStableCommand Command { get; set; }
     public int Affection { get; set; }
+    // ─── 情绪持久化（情感重设计 §9.2，旧存档缺省值即情绪默认值） ───
+    public float Mood { get; set; } = 20f;
+    public float Trauma { get; set; }
+    public bool IsMindwiped { get; set; }
+    public bool FirstKillDone { get; set; }
+    /// <summary>P4-3：濒死遗言已说（一生一次，跨层延续，§2.3 遗言系统）。</summary>
+    public bool FarewellDone { get; set; }
     public BodyStateSnapshot BodyState { get; set; } = new();
     public LimbStateSnapshot[] Limbs { get; set; } = Array.Empty<LimbStateSnapshot>();
 
@@ -42,11 +51,12 @@ public sealed class CompanionSnapshot
         for (var i = 0; i < limbs.Length; i++)
             limbStates[i] = LimbStateSnapshot.Capture(limbs[i]);
 
-        return new CompanionSnapshot
+        var snapshot = new CompanionSnapshot
         {
             TransitionToken = transitionToken,
             CompanionId = companion.Metadata.CompanionId.Value,
             OwnerPlayerId = companion.Metadata.OwnerPlayerId!,
+            CustomName = CompanionNameStore.TryGet(companion.Metadata.CompanionId.Value, out var cn) ? cn : null,
             NpcKey = companion.Definition.Key,
             SkinName = companion.SkinName,
             VoiceType = body.charType,
@@ -58,6 +68,13 @@ public sealed class CompanionSnapshot
             BodyState = BodyStateSnapshot.Capture(body),
             Limbs = limbStates
         };
+        var emotion = behavior.Emotion.Capture();
+        snapshot.Mood = emotion.Mood;
+        snapshot.Trauma = emotion.Trauma;
+        snapshot.IsMindwiped = emotion.IsMindwiped;
+        snapshot.FirstKillDone = emotion.FirstKillDone;
+        snapshot.FarewellDone = behavior.FarewellDone;
+        return snapshot;
     }
 
     public bool ApplyTo(NpcController companion)
@@ -83,7 +100,24 @@ public sealed class CompanionSnapshot
         body.charType = VoiceType;
 
         if (companion.Behavior is CompanionBehavior behavior)
-            behavior.RestoreStableState(Command == CompanionStableCommand.Hold, Affection);
+        {
+            var emotion = new EmotionSnapshot
+            {
+                Mood = Mood,
+                Trauma = Trauma,
+                IsMindwiped = IsMindwiped,
+                FirstKillDone = FirstKillDone,
+            };
+            behavior.RestoreStableState(Command == CompanionStableCommand.Hold, Affection, emotion,
+                FarewellDone);
+        }
+
+        // 自定义名随快照恢复（实体携带路径名字不丢，这里是快照重建路径的兜底）
+        if (CustomName != null)
+        {
+            CompanionNameStore.Set(CompanionId, CustomName);
+            companion.SyncNetworkName();
+        }
         NpcKrokMpCompat.QueueBodyHealthSync(body, true);
         return true;
     }

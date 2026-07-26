@@ -141,7 +141,7 @@ public static class NpcEntityPatches
                 var ctrl = body.GetComponent<NpcController>();
                 if (ctrl != null)
                 {
-                    var name = ctrl.Definition.DisplayName;
+                    var name = ctrl.GetDisplayName();
                     var desc = I18n.Tr($"npc.{ctrl.Definition.Key}.desc");
 
                     // §3.4：记录悬停目标；可交互类型（Companion 命令 / 投降 Raider 搜身）追加提示

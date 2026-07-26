@@ -79,9 +79,14 @@ public sealed class NpcController : MonoBehaviour
         // 联机会话中走 KrokMP 服务器权威创建（host/专用服务器）。
         // 名字编码 NPC 元数据（CU|key|skinName|显示名）：KrokMP CharSync 会把 bodyname
         // 同步给各客户端（迟加入自动补发），客户端补丁解码后本地重放同一皮肤。
+        // 携带既有 CompanionId 重建（快照恢复）时优先编码玩家自定义名。
         if (NpcKrokMpCompat.Available && NpcKrokMpCompat.IsNetworkRunning)
         {
-            var encodedName = NpcNetNaming.Encode(def.Key, skinName, def.DisplayName);
+            var initialDisplayName = def.DisplayName;
+            if (metadata.CompanionId is Guid existingId
+                && CompanionNameStore.TryGet(existingId, out var storedName))
+                initialDisplayName = storedName;
+            var encodedName = NpcNetNaming.Encode(def.Key, skinName, initialDisplayName);
             Plugin.Log.LogInfo($"[NpcController] KrokMP network active, calling NetBody.CreateNewNPC (name='{encodedName}')...");
             krokNetBody = NpcKrokMpCompat.CreateNetNpc(pos, encodedName);
             body = NpcKrokMpCompat.GetBodyFromNetBody(krokNetBody);
@@ -173,6 +178,55 @@ public sealed class NpcController : MonoBehaviour
 
     public bool IsAlive => Body != null && Body.alive;
     internal NpcHealthSnapshot Health => NpcHealthState.Capture(Body);
+
+    // ─── 伙伴自定义名（重命名功能） ───
+
+    /// <summary>
+    /// 当前显示名：伙伴被玩家取名后优先使用自定义名（CompanionNameStore，按 CompanionId 索引），
+    /// 否则回落类型显示名。hover tooltip / 命令菜单标题 / 设置菜单列表 / 联机名字通道共用此出口。
+    /// </summary>
+    public string GetDisplayName()
+    {
+        if (Behavior is CompanionBehavior && Metadata?.CompanionId is Guid id
+            && CompanionNameStore.TryGet(id, out var custom))
+            return custom;
+        return Definition.DisplayName;
+    }
+
+    /// <summary>
+    /// 给伙伴取名/清除自定义名（name 为 null 或清洗后空白时恢复默认名）。仅伙伴有效。
+    /// 首次调用时确保归属与 CompanionId 已分配；改名后联机下经 bodyname 通道同步客户端。
+    /// </summary>
+    public bool RenameCompanion(string? name)
+    {
+        if (Behavior is not CompanionBehavior || Metadata == null) return false;
+        if (!CompanionOwnerResolver.TryAssignNearestOwner(this)) return false;
+        Metadata.CompanionId ??= Guid.NewGuid();
+
+        CompanionNameStore.Set(Metadata.CompanionId.Value, name);
+        SyncNetworkName();
+        Plugin.Log.LogInfo($"[NpcController] Companion {Metadata.CompanionId.Value} renamed to '{GetDisplayName()}'.");
+        return true;
+    }
+
+    /// <summary>
+    /// 联机下把当前显示名重新编码进 KrokMP bodyname 通道（改名后同步给各客户端，
+    /// 客户端 NpcKrokMpClientPatches 解码还原显示；KrokMP 缺失/单机/非权威端静默跳过）。
+    /// </summary>
+    internal void SyncNetworkName()
+    {
+        try
+        {
+            if (_krokNetBody == null || NpcKrokMpCompat.BodyNameProperty == null) return;
+            if (!NpcKrokMpCompat.IsNetworkRunning || !NpcKrokMpCompat.IsSpawnAuthority()) return;
+            var encoded = NpcNetNaming.Encode(Definition.Key, SkinName, GetDisplayName());
+            NpcKrokMpCompat.BodyNameProperty.SetValue(_krokNetBody, encoded);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcController] SyncNetworkName failed: {ex.Message}");
+        }
+    }
 
     private object? _krokNetBody;
     private bool _wasAlive;
@@ -311,6 +365,10 @@ public sealed class NpcController : MonoBehaviour
             {
                 _standRetryTimer = 0f;
             }
+
+            // 失去意识/倒地期间仍需推进的流程（P3：伙伴 mindwipe 演出跨越 Ragdoll/昏迷）
+            if (Behavior is IOutOfBodyTick outOfBody)
+                outOfBody.TickOutOfBody(Time.deltaTime);
 
             // 行为Tick
             if (Body.conscious && Body.standing)

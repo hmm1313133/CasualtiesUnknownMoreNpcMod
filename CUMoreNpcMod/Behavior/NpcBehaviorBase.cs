@@ -171,6 +171,13 @@ public abstract class NpcBehaviorBase
     internal void FaceTowards(Vector2 target) => FaceTarget(target);
 
     /// <summary>
+    /// 击杀确认钩子（P4-1）：本 NPC 的攻击命中后目标死亡时由行为层调用。
+    /// 动物目标死判定 health&lt;0.5f（与 NpcSenses 存活过滤一致）；NPC 目标死判定 alive==false。
+    /// 默认空实现，CompanionBehavior 覆写接入情感反馈（§6.4）。
+    /// </summary>
+    protected virtual void OnTargetKilled(Body? npcTarget, BuildingEntity? animalTarget) { }
+
+    /// <summary>
     /// 传送/状态外部重置后清理寻路状态：清失败计数与不可达驻守，立即触发 repath。
     /// 供 NpcCatchUp 离屏传送后调用（NPC_REDESIGN §5.6 传送后处理）。
     /// </summary>
@@ -186,8 +193,13 @@ public abstract class NpcBehaviorBase
     /// <summary>
     /// 每帧Tick：更新感知、战斗冷却、对话，然后执行状态逻辑。
     /// </summary>
+    /// <summary>子类扩展钩子：每帧 Tick 最前调用（Companion 情绪模型等）。</summary>
+    protected virtual void TickExtra(float dt) { }
+
     public void Tick(float dt)
     {
+        TickExtra(dt);
+
         // 应用速度倍率（状态相关）
         NpcBody.maxSpeed = _baseMaxSpeed * GetSpeedMultiplier();
 

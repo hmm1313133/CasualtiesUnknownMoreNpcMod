@@ -68,6 +68,9 @@ public sealed class NpcSenses
     private static int AnimalMask => _animalMask != -1 ? _animalMask
         : (_animalMask = LayerMask.GetMask("Descriptor", "Body", "Limb"));
 
+    /// <summary>动物/威胁扫描层掩码（供 CompanionBehavior 守夜扫描复用，§6.1）。</summary>
+    internal static int AnimalThreatMask => AnimalMask;
+
     private const float AnimalScanInterval = 0.25f;   // §7 性能：不可每帧
     private const float FriendlyThreatRadius = 8f;    // 动物距玩家/自身 ≤8格 = 威胁
     private const float HostileRetaliateRange = 3f;   // 动物近身 ≤3格 = 被攻击，反击
@@ -623,20 +626,25 @@ public sealed class NpcDialogueHandler
 
     /// <summary>
     /// 每帧更新，处理空闲对话。
+    /// P3：昏迷/睡眠中不说话；mindwipe 麻木后通过 IdleEventOverride 切换 "mindwiped_idle" 台词池。
     /// </summary>
     public void Tick(float dt)
     {
         var talker = GetTalker();
         if (talker == null) return;
+        if (!_npcBody.conscious || _npcBody.sleeping) return;
 
         _idleTalkTimer += dt;
         if (_idleTalkTimer >= _nextIdleTalkTime)
         {
             _idleTalkTimer = 0f;
             _nextIdleTalkTime = UnityEngine.Random.Range(20f, 45f);
-            Say("idle");
+            Say(IdleEventOverride ?? "idle");
         }
     }
+
+    /// <summary>空闲台词事件覆盖（P3：mindwipe 后伙伴切换为 "mindwiped_idle" 麻木台词池），null = 默认 "idle"。</summary>
+    public string? IdleEventOverride { get; set; }
 
     /// <summary>
     /// 触发事件对话。同一事件不会重复触发。
@@ -646,12 +654,42 @@ public sealed class NpcDialogueHandler
         var talker = GetTalker();
         if (talker == null) return;
 
-        // 某些事件可以重复触发（攻击、受伤、警觉、换弹、急救/追赶相关），其他事件只触发一次
-        var repeatable = eventType is "attack" or "hit" or "alert" or "reload" or "firstaid" or "needbandage" or "catchup" or "pant" or "help" or "thanks";
+        // 某些事件可以重复触发（攻击、受伤、警觉、换弹、急救/追赶/情感相关），其他事件只触发一次
+        var repeatable = eventType is "attack" or "hit" or "alert" or "reload" or "firstaid" or "needbandage" or "catchup" or "pant" or "help" or "thanks"
+            or "comfort" or "hug" or "hugdirty" or "cantcarry" or "stock_bandage" or "stock_drug"
+            // P2 情感事件（§7 白名单扩展）
+            or "hugcomfort" or "dontdie" or "dontdie2" or "breakdown" or "danger" or "morning" or "comforted"
+            // P3：mindwipe 麻木空闲池可重复（lastwords_* 保持 once-only）
+            or "mindwiped_idle"
+            // P4 外围台词（§7）：grieve 边沿节流可重复；firstkill/farewell/hearttalk_1..4 保持 once-only
+            or "grieve" or "lonely_together" or "safe" or "comfort_request";
         if (!repeatable && _spokenEvents.Contains(eventType)) return;
         _spokenEvents.Add(eventType);
 
         Say(eventType);
+    }
+
+    /// <summary>
+    /// 带格式化参数的事件对话（如库存反馈"绷带我还剩 {0} 根"）。
+    /// 每次均可触发（由调用方自行控制频率），不受一次性语义限制。
+    /// </summary>
+    public void SayFormatted(string eventType, params object[] args)
+    {
+        var talker = GetTalker();
+        if (talker == null) return;
+
+        var key = $"npc.{_npcKey}.talk.{eventType}";
+        var text = CUMoreNpcMod.Util.I18n.TrFmt(key, args);
+        if (text == key) return; // 无翻译，跳过
+
+        try
+        {
+            talker.Talk(text);
+        }
+        catch (System.Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcDialogue] Talk failed for {_npcKey}.{eventType}: {ex.Message}");
+        }
     }
 
     /// <summary>

@@ -55,6 +55,19 @@ public static class NpcNativeSuppressor
         else _crouchRequested.Remove(id);
     }
 
+    // ─── 睡眠豁免（伙伴 mindwipe 昏睡演出，P3） ───
+    // HandlePhysics Postfix 默认每帧强制 NPC sleeping=false；
+    // 昏睡阶段加入此集合以允许 sleeping=true，苏醒时移除。
+    private static readonly HashSet<int> _sleepAllowed = new();
+
+    public static void SetSleepAllowed(Body body, bool allowed)
+    {
+        if (body == null) return;
+        var id = body.GetInstanceID();
+        if (allowed) _sleepAllowed.Add(id);
+        else _sleepAllowed.Remove(id);
+    }
+
     /// <summary>
     /// 判断Body是否为NPC，用于补丁前缀判断。
     /// 检查NpcController（正式NPC）或NpcMarker（刚创建尚未挂载NpcController的Body）。
@@ -384,7 +397,9 @@ public static class NpcNativeSuppressor
                 __instance.crouching = false;
 
             __instance.forceWalk = false;
-            __instance.sleeping = false;
+            // 睡眠豁免集合中的 NPC（mindwipe 昏睡演出）不强制清醒
+            if (!_sleepAllowed.Contains(__instance.GetInstanceID()))
+                __instance.sleeping = false;
             __instance.idleTime = 0f;
         }
     }

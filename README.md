@@ -2,9 +2,38 @@
 
 为《Casualties: Unknown Demo》添加更多 NPC 的 BepInEx 模组。NPC 使用游戏原生角色系统（克隆 Experiment 对象），具备完整的肢体物理、动画、血液循环、战斗与智能寻路。
 
-**版本：v0.5.0** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
+**版本：v0.6.0** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
 
 ## 更新日志
+
+### v0.6.0 - 伙伴情感系统
+
+**新增**
+
+- **伙伴情绪模型 (CompanionEmotion)**：双量情绪轴 Mood（-100~+100）/ Trauma（0~100）驱动行为变化
+  - 陪伴光环：伙伴靠近玩家时 Mood 缓慢回升（上限 +40），远离时孤独下降
+  - 离散情绪事件：目睹玩家受击/濒死/自残/死亡、自身受击、完成急救、被喂食/给予物品/拥抱、首次击杀等，各有去抖冷却与数值权重
+  - 心情分层：Content（满足）/ Calm（平静）/ Anxious（焦虑，缩短跟随距离）/ Breaking（崩溃）
+  - 崩溃进程：Breaking 持续 60s → Crisis（蹲地崩溃），Crisis 无人理会 300s → Despair（绝望），玩家安慰/拥抱可中断恶化
+- **自残干预 (SelfHarmerIntervenePatch)**：玩家触发自残时，25 格内的存活伙伴紧急奔赴阻拦（取消本次自残、180s 冷却）；伙伴不在场则正常发生，归属伙伴遭受 Mood/Trauma 重击
+- **Mindwipe（解脱）流程 (CompanionMindwipe)**：1:1 复刻原生 WipeRoutine 抽搐演出（遗言→抽搐→昏睡→苏醒为麻木躯壳），NPC 适配（位置音源、跳过玩家专属 UI）
+  - 好感度分级遗言（≥50 深情版），censorMood 开启时去激烈化（不 Ragdoll、温和遗言）
+  - 20 格内玩家目睹伙伴自我了断 → traumaAmount +20
+  - 苏醒后 Mood/Trauma 永久锁 0，情感行为全部关闭，台词池切换为"……"
+- **伙伴自定义名 (CompanionNameStore)**：命令菜单新增"取名"选项，按 CompanionId 持久化到本地 JSON 文件（跨层不丢失，限长 16 字符）
+- **扩展医疗任务**：急救从仅绷带扩展到夹板（Splint）与消毒（Disinfect），复用原生 useLimbAction
+- **30+ 条新台词**：安慰、拥抱、自残干预、崩溃、遗言、首次击杀、守夜、深夜交心、安全确认、库存播报等中英双语台词
+- **调试命令**：`npcemotion mood|trauma|affection|trigger`（trigger: comfort/hug/crisis/despair/intervene/mindwipe）
+
+**改进**
+
+- 命令菜单新增"拥抱"/"安慰"/"解脱"（二次确认）/ "取名"按钮
+- `NpcBehaviorBase` 新增 `TickExtra` / `OnTargetKilled` 扩展钩子
+- `NpcController` 新增 `GetDisplayName` 统一出口（自定义名优先），联机名字通道同步自定义名
+- `NpcNativeSuppressor` 新增睡眠豁免集合（mindwipe 昏睡演出期间允许 sleeping=true）
+- `NpcDialogueHandler` 昏迷/睡眠中不说话，mindwiped 后切换"……"台词池
+- `CompanionSnapshot` 快照新增情绪数据（Mood/Trauma/IsMindwiped/FirstKillDone/FarewellDone）与自定义名持久化
+- 鼠标悬停 tooltip 使用自定义名
 
 ### v0.5.0 - NPC 生态系统
 
@@ -55,11 +84,13 @@
 
 ### 同伴 (Companion)
 
-- **命令菜单**：悬停 NPC 按 E 打开命令菜单（跟随/待命/集合/急救/给予物品/喂食）
-- **战场急救**：检测到玩家失血/疼痛/昏迷时自动接近施放（2.5s 引导），消耗绷带止血镇痛
+- **命令菜单**：悬停 NPC 按 E 打开命令菜单（跟随/待命/集合/急救/给予物品/喂食/拥抱/安慰/解脱/取名）
+- **战场急救**：检测到玩家失血/疼痛/昏迷时自动接近施放（2.5s 引导），消耗绷带止血镇痛，扩展夹板/消毒任务
 - **追赶传送**：距离 20-45 格冲刺追赶（×1.6 速度），超过 45 格且离屏时安全传送至玩家附近
 - **自卫战斗**：感知到威胁时近战交战（12 格限），血量低于 30% 撤至玩家身后
-- **好感度系统**：急救成功/喂食积累好感度（基础框架，后续解锁扩展）
+- **情感系统**：双量情绪模型（Mood/Trauma），陪伴光环/孤独/崩溃进程驱动行为变化；主动安慰玩家、拥抱互动、自残干预；绝望时可"解脱"（Mindwipe，永久麻木）
+- **好感度系统**：急救成功/喂食/拥抱积累好感度，解锁深情遗言、深夜交心等台词
+- **自定义命名**：给伙伴取专属名字，跨层持久化不丢失
 
 ### 寻路系统 (v2 架构)
 
@@ -106,14 +137,21 @@ CUMoreNpcMod/
 │   ├── NpcSenses.cs              # 感知系统（玩家/动物扫描 + LOS + 记忆 + 战斗处理器）
 │   ├── NpcCatchUp.cs             # 同伴追赶/离屏传送
 │   ├── RaiderBehavior.cs         # 突击者（持枪战斗/换弹/投降/撤退/动物反击）
-│   ├── CompanionBehavior.cs      # 同伴（命令/急救/喂食/追赶/自卫）
+│   ├── CompanionBehavior.cs      # 同伴（命令/急救/喂食/追赶/自卫/情感/拥抱/自残干预/Mindwipe）
+│   ├── CompanionEmotion.cs       # 伙伴情绪模型（Mood/Trauma 双量 + 崩溃进程）
+│   ├── CompanionMindwipe.cs      # Mindwipe（解脱）流程驱动器
 │   ├── PatrolBehavior.cs         # 巡逻行为
 │   ├── GuardBehavior.cs          # 守卫行为
 │   ├── WanderBehavior.cs         # 游荡行为
 │   └── DefensiveBehavior.cs      # 防御行为
+├── Ecology/                      # 生态系统
+│   ├── CompanionSnapshot.cs      # 同伴跨层快照（含情绪/自定义名持久化）
+│   ├── CompanionNameStore.cs     # 伙伴自定义名持久化存储
+│   └── ...                       # 生命周期/生成/回收
 ├── Patches/                      # Harmony 补丁
 │   ├── NpcNativeSuppressor.cs    # 原生逻辑抑制（跳过玩家专属系统，放行血液循环）
 │   ├── NpcEntityPatches.cs       # 玩家攻击命中 NPC、鼠标悬停显示名称
+│   ├── CompanionEmotionPatches.cs # 自残干预（拦截 SelfHarmer.AttemptHarm）
 │   ├── NpcSpriteSkinPatch.cs     # Sprite setter 拦截（皮肤替换）
 │   ├── ConsoleCommandsPatch.cs   # 原生控制台命令注册
 │   ├── PantSoundBarkPatch.cs     # 同伴命令集合语音过滤
@@ -251,6 +289,7 @@ dotnet build CUMoreNpcMod/CUMoreNpcMod.csproj
 | `npcspawn [type] [count] [position]` | 生成指定类型 NPC（无参列出类型，position 支持 cursor/player/random/#,#） |
 | `npcremove [type\|all] [count]` | 删除指定类型 NPC（按离玩家距离从近到远） |
 | `npclist` | 列出当前活动 NPC（类型/血量/坐标/存活） |
+| `npcemotion <sub> [args]` | 伙伴情绪调试：`mood <val>` / `trauma <val>` / `affection <val>` / `trigger <comfort\|hug\|crisis\|despair\|intervene\|mindwipe>` |
 
 ## API 扩展
 

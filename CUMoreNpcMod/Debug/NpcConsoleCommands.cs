@@ -68,8 +68,22 @@ public static class NpcConsoleCommands
                     EcologyStatusCmd,
                     null));
 
+            if (ConsoleScript.SearchExact("companion") == null)
+                ConsoleScript.Commands.Add(new Command(
+                    "companion",
+                    "Companion emotion debug: companion [mood|trauma|affection <value>] [trigger comfort|hug|crisis|despair|intervene|mindwipe]. (CUMoreNpcMod)",
+                    CompanionCmd,
+                    null));
+
+            if (ConsoleScript.SearchExact("npcrename") == null)
+                ConsoleScript.Commands.Add(new Command(
+                    "npcrename",
+                    "Renames your nearest companion: npcrename <name...> (no argument or \"clear\" resets to default). (CUMoreNpcMod)",
+                    RenameCmd,
+                    null));
+
             _registered = true;
-            Plugin.Log.LogInfo("[NpcCmd] Console commands registered: npcspawn / npcremove / npclist / ecologystatus");
+            Plugin.Log.LogInfo("[NpcCmd] Console commands registered: npcspawn / npcremove / npclist / ecologystatus / companion / npcrename");
         }
         catch (Exception ex)
         {
@@ -188,6 +202,130 @@ public static class NpcConsoleCommands
             runtime.Ledger.LiveCount, runtime.HardCap, runtime.Ledger.CorpseCount, runtime.Budget.Reserved,
             runtime.LastPlacementFailure, runtime.CompanionRoster.Count,
             runtime.CompanionRoster.ActiveCount, runtime.CompanionRoster.PendingCount));
+    }
+
+    // ─── companion（情感系统调试，情感重设计 §6） ───
+
+    private static NpcController? FindNearestCompanionController()
+    {
+        var player = PlayerCamera.main?.body;
+        NpcController? best = null;
+        var bestDist = float.MaxValue;
+        foreach (var npc in NpcController.Instances)
+        {
+            if (!npc.IsAlive || npc.Behavior is not Behavior.CompanionBehavior) continue;
+            var dist = player != null
+                ? Vector2.Distance(npc.Body.transform.position, player.transform.position)
+                : 0f;
+            if (dist < bestDist)
+            {
+                bestDist = dist;
+                best = npc;
+            }
+        }
+        return best;
+    }
+
+    private static Behavior.CompanionBehavior? FindNearestCompanion() =>
+        FindNearestCompanionController()?.Behavior as Behavior.CompanionBehavior;
+
+    // ─── npcrename（伙伴重命名，与命令菜单"取名"共用 CompanionNameStore） ───
+
+    private static void RenameCmd(string[] args)
+    {
+        var ctrl = FindNearestCompanionController()
+            ?? throw new Exception("No living companion nearby. Spawn one with: npcspawn companion");
+
+        if (args.Length < 2 || args[1].Equals("clear", StringComparison.OrdinalIgnoreCase))
+        {
+            ctrl.RenameCompanion(null);
+            Echo($"Companion name reset to default ({ctrl.Definition.DisplayName}).");
+            return;
+        }
+
+        // 名字允许含空格：拼接全部参数
+        var name = string.Join(" ", args, 1, args.Length - 1);
+        if (!ctrl.RenameCompanion(name))
+            throw new Exception("Rename failed (no alive player nearby to assign companion ownership).");
+        Echo($"Companion renamed to \"{ctrl.GetDisplayName()}\".");
+    }
+
+    private static void CompanionCmd(string[] args)
+    {
+        var comp = FindNearestCompanion()
+            ?? throw new Exception("No living companion nearby. Spawn one with: npcspawn companion");
+
+        // 无参数：状态总览
+        if (args.Length < 2)
+        {
+            var e = comp.Emotion;
+            Echo(string.Format(CultureInfo.InvariantCulture,
+                "Companion: mood={0:0.0} ({1}) trauma={2:0.0} affection={3} mindwiped={4} crisis={5} despairElapsed={6:0}s hugCd={7:0}s mindwipe={8}",
+                e.Mood, e.Tier, e.Trauma, comp.Affection, e.IsMindwiped, e.Crisis, e.DespairElapsed, comp.HugCooldownRemaining,
+                comp.MindwipeInProgress ? "in-progress" : "none"));
+            return;
+        }
+
+        var sub = args[1].ToLowerInvariant();
+        switch (sub)
+        {
+            case "mood":
+            case "trauma":
+            case "affection":
+            {
+                if (args.Length < 3 || !float.TryParse(args[2], NumberStyles.Float,
+                        CultureInfo.InvariantCulture, out var value))
+                    throw new Exception($"Expected numeric value: companion {sub} <value>");
+                if (sub == "mood") comp.Emotion.DebugSetMood(value);
+                else if (sub == "trauma") comp.Emotion.DebugSetTrauma(value);
+                else comp.DebugSetAffection((int)value);
+                Echo($"Companion {sub} set to {value:0.##}.");
+                break;
+            }
+            case "trigger":
+            {
+                if (args.Length < 3)
+                    throw new Exception("Expected: companion trigger comfort|hug|crisis|despair|intervene|mindwipe");
+                switch (args[2].ToLowerInvariant())
+                {
+                    case "comfort":
+                        comp.DebugForceComfort();
+                        Echo("Companion forced to comfort the player.");
+                        break;
+                    case "hug":
+                        comp.DebugForceHug();
+                        Echo("Companion forced to hug the player.");
+                        break;
+                    case "crisis":
+                        comp.Emotion.DebugSetCrisis(Behavior.CompanionCrisisStage.Crisis);
+                        Echo("Companion forced into Crisis (crouching breakdown).");
+                        break;
+                    case "despair":
+                        comp.Emotion.DebugSetCrisis(Behavior.CompanionCrisisStage.Despair);
+                        Echo("Companion forced into Despair.");
+                        break;
+                    case "intervene":
+                    {
+                        var p = PlayerCamera.main?.body;
+                        if (p == null || !p.alive)
+                            throw new Exception("No living local player to intervene for.");
+                        comp.DebugForceIntervention(p);
+                        Echo("Companion forced to intervene (self-harm rescue run).");
+                        break;
+                    }
+                    case "mindwipe":
+                        if (!comp.BeginVoluntaryMindwipe())
+                            throw new Exception("Mindwipe refused (already mindwiped or in progress).");
+                        Echo("Companion began mindwipe sequence (lastwords -> convulsion -> sleep).");
+                        break;
+                    default:
+                        throw new Exception($"Unknown trigger \"{args[2]}\". Available: comfort, hug, crisis, despair, intervene, mindwipe");
+                }
+                break;
+            }
+            default:
+                throw new Exception($"Unknown subcommand \"{args[1]}\". Available: mood, trauma, affection, trigger");
+        }
     }
 
     // ─── 工具 ───

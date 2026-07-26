@@ -946,7 +946,7 @@ public static class NpcSettingMenu
         row.raycastTarget = false;
 
         var alive = npc.IsAlive;
-        var name = MakeText(rt, npc.Definition.DisplayName, 15f, alive ? TextMain : TextDim,
+        var name = MakeText(rt, npc.GetDisplayName(), 15f, alive ? TextMain : TextDim,
             TextAlignmentOptions.MidlineLeft);
         var nRt = name.rectTransform;
         nRt.anchorMin = nRt.anchorMax = new Vector2(0f, 0.5f);
