@@ -114,6 +114,7 @@
     "npc.menu.loot": "搜身",
     "npc.menu.rename": "取名",
     "npc.menu.close": "关闭",
+    "npc.menu.healthview": "[{0}] 检查身体",
 
     "npc.hug_invite.title": "伙伴想抱抱你",
     "npc.hug_invite.accept": "接受拥抱",
@@ -176,6 +177,9 @@
     "npc.setting.pos.near": "玩家附近",
     "npc.setting.pos.cursor": "准星处",
     "npc.setting.verbose_logs": "诊断日志",
+    "npc.setting.healthview": "悬停查看 NPC 健康",
+    "npc.setting.healthview_uncon_only": "仅限昏迷 NPC",
+    "npc.setting.healthview_dist": "查看健康最大距离",
     "npc.setting.menu_key": "菜单热键",
     "npc.setting.press_key": "按任意键…",
     "npc.setting.weight": "权重",

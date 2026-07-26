@@ -114,6 +114,7 @@
     "npc.menu.loot": "Loot Body",
     "npc.menu.rename": "Rename",
     "npc.menu.close": "Close",
+    "npc.menu.healthview": "[{0}] Check Health",
 
     "npc.hug_invite.title": "Your companion wants to hug you",
     "npc.hug_invite.accept": "Accept Hug",
@@ -176,6 +177,9 @@
     "npc.setting.pos.near": "Near Player",
     "npc.setting.pos.cursor": "At Cursor",
     "npc.setting.verbose_logs": "Verbose Logs",
+    "npc.setting.healthview": "Hover NPC Health View",
+    "npc.setting.healthview_uncon_only": "Unconscious NPCs Only",
+    "npc.setting.healthview_dist": "Health View Max Distance",
     "npc.setting.menu_key": "Menu Hotkey",
     "npc.setting.press_key": "Press any key...",
     "npc.setting.weight": "Weight",

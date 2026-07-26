@@ -1,4 +1,4 @@
-Version: 0.6.0.0
+Version: 0.6.1.0
 Author: hmm1313133
 Mod GUID: com.cu.morenpcmod
 
@@ -8,7 +8,7 @@ Mod GUID: com.cu.morenpcmod
 
   /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\
 
-   This is an EARLY PREVIEW release (v0.6.0.0).
+   This is an EARLY PREVIEW release (v0.6.1.0).
 
    - It is a work-in-progress build, NOT a finished product.
    - You WILL encounter bugs, glitches, and rough edges.
@@ -17,8 +17,8 @@ Mod GUID: com.cu.morenpcmod
    - Performance may be inconsistent in complex terrain.
    - Save game compatibility between versions is NOT guaranteed.
 
-   If you are looking for a polished experience, please wait for
-   the stable release. Bug reports are welcome!
+   If you are looking for a polished experience, please wait for 
+   the stable release. Bug reports, feature ideas, and media/feedback are all welcome!
 
   /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\
 
@@ -130,6 +130,24 @@ Wound them badly enough and they'll try to flee or surrender. They're not
 mindless target dummies - they react to being hurt.
 
 ------------------------------------------------------------
+NPC HEALTH VIEW
+------------------------------------------------------------
+
+Hover over an NPC and press R (the wound-view key) to open their health
+panel - the same WoundView the player uses. You can drag medicine onto
+their limbs just like treating yourself: bandages, splints, disinfectant,
+tourniquets, bullet extraction, bone reset, and more.
+
+- Works on any living NPC within range (configurable, default 6m).
+- Optional "Unconscious NPCs only" mode for a more deliberate feel.
+- When hovering a viewable NPC, the tooltip shows the keybind hint.
+- Sleep/workout buttons are hidden while viewing an NPC to prevent
+  accidental self-actions.
+- Auto-closes if the NPC dies, is destroyed, or moves out of range.
+- In multiplayer (KrokMP), defers to KrokMP's own NPC health view for
+  networked bodies.
+
+------------------------------------------------------------
 SKIN PACKS
 ------------------------------------------------------------
 
@@ -184,7 +202,8 @@ CONFIGURATION
 Config file: BepInEx/config/com.cu.morenpcmod.cfg
 
 Key settings: EnableMod, FeatureMode (World/Event/Both/Off), MaxConcurrentNpcs,
-WorldSpawn min/max, EventSpawn min/max, SpawnCheckInterval, CompatibilityMode
+WorldSpawn min/max, EventSpawn min/max, SpawnCheckInterval, NpcHealthView,
+NpcHealthViewUnconsciousOnly, NpcHealthViewMaxDistance, CompatibilityMode
 (AutoSafe/ForceEnable/Disable for KrokMP), VerboseNpcLogs.
 
 Per-NPC-type entries for Enabled, SpawnWeight, MinCount, MaxCount.
@@ -205,6 +224,7 @@ HOTKEYS
 | F9   | Print NPC status                |
 | F10  | Toggle verbose logging          |
 | E    | Interact with NPC               |
+| R    | View NPC health menu (hover)    |
 | `    | Open console (game default)     |
 
 ------------------------------------------------------------
@@ -238,7 +258,7 @@ INSTALLATION
 ===========================================================
 
 1. Install BepInEx 5.x if not already installed.
-2. Download CUMoreNpcMod_v0.6.0.0.zip
+2. Download CUMoreNpcMod_v0.6.1.0.zip
 3. Extract into BepInEx/plugins/CUMoreNpcMod/
    BepInEx/
    └── plugins/
@@ -264,6 +284,24 @@ Enable Debug > VerboseNpcLogs or press F10 in-game for detailed diagnostics.
 ===========================================================
 CHANGELOG
 ===========================================================
+
+v0.6.1.0 (2026-07-26)
+---------------------
+NPC Health View - inspect and treat NPC wounds like a medic.
+
+- Hover over an NPC and press R to open their health panel (WoundView).
+  Drag medicine onto their limbs: bandages, splints, disinfectant,
+  tourniquets, bullet extraction, bone reset - everything that works on
+  the player works on NPCs.
+- Configurable max distance (default 6m), with an optional "unconscious
+  NPCs only" mode for a more deliberate feel.
+- Tooltip shows the keybind hint when hovering a viewable NPC.
+- Sleep/workout buttons hidden while viewing an NPC to prevent
+  accidental self-actions.
+- Auto-closes if the NPC dies, is destroyed, or moves out of range.
+- F3 settings menu gains three new rows under "Other": health view toggle,
+  unconscious-only toggle, and max distance stepper.
+- Multiplayer: defers to KrokMP's own NPC health view for networked bodies.
 
 v0.6.0.0 (2026-07-26)
 ---------------------

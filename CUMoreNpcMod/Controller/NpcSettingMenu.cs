@@ -529,6 +529,9 @@ public static class NpcSettingMenu
 
         // ── 其他 ──
         SectionHeader(I18n.Tr("npc.setting.section.misc"));
+        AddToggleRow(I18n.Tr("npc.setting.healthview"), Patches.NpcWoundViewPatch.EnabledEntry, true);
+        AddToggleRow(I18n.Tr("npc.setting.healthview_uncon_only"), Patches.NpcWoundViewPatch.UnconsciousOnlyEntry, true);
+        AddFloatStepperRow(I18n.Tr("npc.setting.healthview_dist"), Patches.NpcWoundViewPatch.MaxDistanceEntry, 2f, 20f, "m");
         AddVerboseLogsRow();
         AddKeybindRow();
 

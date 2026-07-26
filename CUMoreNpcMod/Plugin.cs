@@ -7,6 +7,7 @@ using CUMoreNpcMod.Core;
 using CUMoreNpcMod.Controller;
 using CUMoreNpcMod.DebugTools;
 using CUMoreNpcMod.Ecology;
+using CUMoreNpcMod.Patches;
 using CUMoreNpcMod.Util;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -18,7 +19,7 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string ModGuid = "com.cu.morenpcmod";
     public const string ModName = "Casualties: Unknown - More NPCs Mod";
-    public const string ModVersion = "0.6.0.0";
+    public const string ModVersion = "0.6.1.0";
 
     internal static ManualLogSource Log = null!;
 
@@ -57,6 +58,14 @@ public sealed class Plugin : BaseUnityPlugin
         VerboseLogsEntry = Config.Bind("Debug", "VerboseNpcLogs", true,
             "是否输出NPC详细诊断日志（寻路/蹬墙/传送决策细节）。排查问题时开启。");
         NpcDbg.Enabled = VerboseLogsEntry.Value;
+
+        // 悬停 NPC 按 R 查看其健康菜单（可对 NPC 用药）
+        NpcWoundViewPatch.EnabledEntry = Config.Bind("General", "NpcHealthView", true,
+            "悬停 NPC 按 R 查看其健康菜单，可对 NPC 使用药品。");
+        NpcWoundViewPatch.UnconsciousOnlyEntry = Config.Bind("General", "NpcHealthViewUnconsciousOnly", false,
+            "仅昏迷的 NPC 可被查看健康菜单。");
+        NpcWoundViewPatch.MaxDistanceEntry = Config.Bind("General", "NpcHealthViewMaxDistance", 6f,
+            "查看 NPC 健康菜单的最大距离。");
 
         // 设置设置菜单（默认 F3，菜单内可改键）
         NpcSettingMenu.Init(Config.Bind("General", "SettingMenuKey", KeyCode.F3,
@@ -159,6 +168,7 @@ public sealed class Plugin : BaseUnityPlugin
         _debugHotkeys?.Tick();
         NpcCommandMenu.Tick();
         NpcSettingMenu.Tick();
+        NpcWoundViewPatch.Tick();
 
         if (_pendingWorldReady)
         {

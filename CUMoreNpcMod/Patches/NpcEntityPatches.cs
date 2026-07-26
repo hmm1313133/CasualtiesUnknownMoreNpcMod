@@ -152,6 +152,13 @@ public static class NpcEntityPatches
                         desc += "\n" + I18n.Tr("npc.menu.command");
                     }
 
+                    // 可查看健康菜单时（如昏迷 NPC）追加按键提示
+                    if (NpcWoundViewPatch.CanOpenFor(__instance, body))
+                    {
+                        desc += "\n" + string.Format(I18n.Tr("npc.menu.healthview"),
+                            KeyBinds.GetBindName("woundview"));
+                    }
+
                     GlobalDark.main.SetTooltip((name, desc));
                     ___cursor = 4;
                     return false; // 跳过原生方法
