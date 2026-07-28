@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using BepInEx;
 using BepInEx.Logging;
 using HarmonyLib;
@@ -19,7 +19,7 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string ModGuid = "com.cu.morenpcmod";
     public const string ModName = "Casualties: Unknown - More NPCs Mod";
-    public const string ModVersion = "0.6.1.0";
+    public const string ModVersion = "0.7.0.0";
 
     internal static ManualLogSource Log = null!;
 
@@ -64,6 +64,8 @@ public sealed class Plugin : BaseUnityPlugin
             "悬停 NPC 按 R 查看其健康菜单，可对 NPC 使用药品。");
         NpcWoundViewPatch.UnconsciousOnlyEntry = Config.Bind("General", "NpcHealthViewUnconsciousOnly", false,
             "仅昏迷的 NPC 可被查看健康菜单。");
+        NpcWoundViewPatch.InventoryEnabledEntry = Config.Bind("General", "NpcInventoryView", true,
+            "悬停 NPC 按 Tab 打开其背包（仅单机）。");
         NpcWoundViewPatch.MaxDistanceEntry = Config.Bind("General", "NpcHealthViewMaxDistance", 6f,
             "查看 NPC 健康菜单的最大距离。");
 

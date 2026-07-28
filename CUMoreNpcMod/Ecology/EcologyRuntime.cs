@@ -112,6 +112,10 @@ public sealed class EcologyRuntime
         _unobservedSeconds.Clear();
         Budget.Reset();
 
+        // 读档恢复（save/continue）：若本次开局消费了 Mod 侧 NPC 存档，先按快照重建 NPC，
+        // 再进入正常生态流程（恢复的 Raider 经事件计入人口账本，生态只做差额补充）。
+        NpcSaveService.TryRestorePendingSave(_worldGenerationId, _layer);
+
         if (!Enabled || !NpcKrokMpCompat.IsSpawnAuthority())
         {
             _pendingSpawns = 0;

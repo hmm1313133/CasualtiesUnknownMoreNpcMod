@@ -179,6 +179,7 @@
     "npc.setting.verbose_logs": "诊断日志",
     "npc.setting.healthview": "悬停查看 NPC 健康",
     "npc.setting.healthview_uncon_only": "仅限昏迷 NPC",
+    "npc.setting.inventoryview": "悬停打开 NPC 背包",
     "npc.setting.healthview_dist": "查看健康最大距离",
     "npc.setting.menu_key": "菜单热键",
     "npc.setting.press_key": "按任意键…",

@@ -21,7 +21,9 @@ public enum SpawnReason
     CompanionEncounter,
     DeepAwakening,
     Debug,
-    Legacy
+    Legacy,
+    /// <summary>读档恢复（save/continue）：NPC 从 Mod 侧存档重建。</summary>
+    SaveRestore
 }
 
 public enum RecyclePolicy

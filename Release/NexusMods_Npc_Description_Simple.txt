@@ -1,4 +1,4 @@
-Version: 0.6.1.0
+Version: 0.7.0.0
 Author: hmm1313133
 Mod GUID: com.cu.morenpcmod
 
@@ -8,7 +8,7 @@ Mod GUID: com.cu.morenpcmod
 
   /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\
 
-   This is an EARLY PREVIEW release (v0.6.1.0).
+   This is an EARLY PREVIEW release (v0.7.0.0).
 
    - It is a work-in-progress build, NOT a finished product.
    - You WILL encounter bugs, glitches, and rough edges.
@@ -147,6 +147,25 @@ tourniquets, bullet extraction, bone reset, and more.
 - In multiplayer (KrokMP), defers to KrokMP's own NPC health view for
   networked bodies.
 
+You can also open an NPC's inventory: hover over a living NPC and press
+Tab (the toggle-inventory key) to open their radial menu. This reuses the
+game's native inventory system - slots, containers, batteries, equip/
+unequip, drop, and merge all work exactly as they do on the player. The
+NPC's body is temporarily swapped in for inventory operations only;
+player movement, combat, and camera are unaffected. Single-player only.
+
+Wound view fixes when inspecting NPCs:
+- ECG/heart monitor now displays the viewed NPC's heart rate, not the
+  player's.
+- Amputation adrenaline is applied to the NPC being amputated, not the
+  player.
+- Heartbeat and monitor sounds only play for the viewed body, not all
+  bodies in the scene.
+- Limb hover highlights use the viewed body's limb state (e.g. a
+  dismembered NPC limb is correctly unselectable).
+- The player's diagnosed infection data no longer leaks into the NPC
+  view.
+
 ------------------------------------------------------------
 SKIN PACKS
 ------------------------------------------------------------
@@ -161,6 +180,35 @@ NPCs support custom appearance via community skin packs.
 
 Sprite alignment is automatic - pivot and pixels-per-unit are copied from
 the original game sprites at runtime.
+
+------------------------------------------------------------
+NPC SAVE / LOAD
+------------------------------------------------------------
+
+Living NPCs are now saved when the game saves, and restored when you
+continue. The game's native SaveSystem only persists the player - this mod
+adds a companion save file (save.npcs.sv) that captures all living NPCs.
+
+What is saved per NPC:
+- Body and limb state: blood volume, pain, shock, blood pressure, blood
+  oxygen, internal bleeding, brain health, fractures, dislocations,
+  dismemberment - the full physiology snapshot.
+- Equipment: held items, worn items, container contents, weapon ammo
+  (magazine rounds, chamber, reserve magazines, out-of-ammo flag), item
+  condition.
+- Identity: skin, voice type, skills (STR/RES/INT).
+- Companion data: affection, mood, trauma, mindwipe state, first-kill flag,
+  custom name, hold/follow state.
+
+On load:
+- The world is re-generated (the game has no saved world seed), so saved
+  coordinates are advisory. Companions land near their owner; other NPCs
+  try their original position first, then fall back to a hidden spawn
+  point nearby.
+- Restored Raiders are counted toward ecology population; the ecology
+  system only tops up the difference.
+- Multiplayer (KrokMP): save/load is skipped entirely - the server
+  authority handles NPC state.
 
 ------------------------------------------------------------
 IN-GAME MENU (F3)
@@ -203,8 +251,8 @@ Config file: BepInEx/config/com.cu.morenpcmod.cfg
 
 Key settings: EnableMod, FeatureMode (World/Event/Both/Off), MaxConcurrentNpcs,
 WorldSpawn min/max, EventSpawn min/max, SpawnCheckInterval, NpcHealthView,
-NpcHealthViewUnconsciousOnly, NpcHealthViewMaxDistance, CompatibilityMode
-(AutoSafe/ForceEnable/Disable for KrokMP), VerboseNpcLogs.
+NpcHealthViewUnconsciousOnly, NpcInventoryView, NpcHealthViewMaxDistance,
+CompatibilityMode (AutoSafe/ForceEnable/Disable for KrokMP), VerboseNpcLogs.
 
 Per-NPC-type entries for Enabled, SpawnWeight, MinCount, MaxCount.
 
@@ -225,6 +273,7 @@ HOTKEYS
 | F10  | Toggle verbose logging          |
 | E    | Interact with NPC               |
 | R    | View NPC health menu (hover)    |
+| Tab  | Open NPC inventory (hover)      |
 | `    | Open console (game default)     |
 
 ------------------------------------------------------------
@@ -258,7 +307,7 @@ INSTALLATION
 ===========================================================
 
 1. Install BepInEx 5.x if not already installed.
-2. Download CUMoreNpcMod_v0.6.1.0.zip
+2. Download CUMoreNpcMod_v0.7.0.0.zip
 3. Extract into BepInEx/plugins/CUMoreNpcMod/
    BepInEx/
    └── plugins/
@@ -284,6 +333,50 @@ Enable Debug > VerboseNpcLogs or press F10 in-game for detailed diagnostics.
 ===========================================================
 CHANGELOG
 ===========================================================
+
+v0.7.0.0 (2026-07-29)
+---------------------
+NPC Save/Load, NPC Inventory View, and Wound View fixes.
+
+NEW: NPC Save / Load
+- Living NPCs are now saved when the game saves and restored when you
+  continue. The game's native SaveSystem only persists the player; this
+  mod adds a companion save file (save.npcs.sv) to bridge the gap.
+- Full state capture per NPC: blood/limb physiology (blood volume, pain,
+  shock, blood pressure, oxygen, internal bleeding, brain health,
+  fractures, dislocations, dismemberment), equipment (held items, worn
+  items, container contents, weapon ammo, item condition), skin, voice,
+  skills, and for Companions: affection, mood, trauma, mindwipe, first-
+  kill, custom name, hold/follow state.
+- On load, Companions land near their owner; other NPCs try their original
+  position first, then fall back to a hidden spawn point (the world is
+  re-generated on load, so coordinates are advisory).
+- Restored Raiders count toward ecology population; the ecology system
+  only tops up the difference. Hard cap is respected.
+- Multiplayer-safe: skipped entirely in KrokMP sessions.
+
+NEW: NPC Inventory View
+- Hover over a living NPC and press Tab to open their inventory (the
+  game's radial menu). Full reuse of native inventory: slots, containers,
+  batteries, equip/unequip, drop, merge - everything works as on the
+  player.
+- The NPC body is temporarily swapped in for inventory operations only;
+  player movement, combat, and camera are unaffected.
+- Single-player only. Respects the same max distance as the health view.
+- Auto-closes if the NPC is destroyed or the player moves too far.
+- F3 settings menu gains a new toggle: "Hover NPC Inventory".
+
+FIXED: Wound View when inspecting NPCs
+- ECG / heart monitor now displays the viewed NPC's heart rate instead
+  of the player's.
+- Amputation adrenaline is now applied to the NPC being amputated, not
+  the player.
+- Heartbeat and monitor sounds only play for the viewed body, not all
+  bodies in the scene.
+- Limb hover highlights now use the viewed body's limb state (a
+  dismembered NPC limb is correctly unselectable).
+- The player's diagnosed infection data no longer leaks into the NPC
+  wound view.
 
 v0.6.1.0 (2026-07-26)
 ---------------------

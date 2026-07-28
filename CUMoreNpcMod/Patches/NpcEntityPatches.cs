@@ -158,6 +158,11 @@ public static class NpcEntityPatches
                         desc += "\n" + string.Format(I18n.Tr("npc.menu.healthview"),
                             KeyBinds.GetBindName("woundview"));
                     }
+                    if (NpcWoundViewPatch.CanOpenInventoryFor(__instance, body))
+                    {
+                        desc += "\n" + string.Format(I18n.Tr("npc.menu.inventoryview"),
+                            KeyBinds.GetBindName("toggleinventory"));
+                    }
 
                     GlobalDark.main.SetTooltip((name, desc));
                     ___cursor = 4;

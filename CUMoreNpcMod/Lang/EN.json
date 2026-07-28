@@ -179,6 +179,7 @@
     "npc.setting.verbose_logs": "Verbose Logs",
     "npc.setting.healthview": "Hover NPC Health View",
     "npc.setting.healthview_uncon_only": "Unconscious NPCs Only",
+    "npc.setting.inventoryview": "Hover NPC Inventory",
     "npc.setting.healthview_dist": "Health View Max Distance",
     "npc.setting.menu_key": "Menu Hotkey",
     "npc.setting.press_key": "Press any key...",

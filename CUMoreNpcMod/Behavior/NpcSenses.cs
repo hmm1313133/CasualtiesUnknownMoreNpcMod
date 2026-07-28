@@ -300,6 +300,16 @@ public sealed class NpcCombatHandler
     /// <summary>弹尽（永久转近战）</summary>
     public bool OutOfAmmo => _outOfAmmo;
 
+    /// <summary>存档捕获：备用弹匣数 + 弹尽标记（NpcSaveService 用）。</summary>
+    internal (int ReserveMags, bool OutOfAmmo) CaptureAmmoState() => (_reserveMags, _outOfAmmo);
+
+    /// <summary>存档恢复：回写备用弹匣数与弹尽标记（NpcSaveService 用）。</summary>
+    internal void RestoreAmmoState(int reserveMags, bool outOfAmmo)
+    {
+        _reserveMags = Mathf.Max(0, reserveMags);
+        _outOfAmmo = outOfAmmo;
+    }
+
     public bool CanAttack => _cooldownTimer <= 0f;
 
     /// <summary>攻击范围（供行为层射程判定）</summary>

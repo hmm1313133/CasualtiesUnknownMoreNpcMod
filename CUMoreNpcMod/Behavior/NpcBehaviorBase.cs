@@ -112,6 +112,13 @@ public abstract class NpcBehaviorBase
 
     // ─── 公共接口 ───
 
+    /// <summary>存档捕获弹药状态（备用弹匣/弹尽标记，NpcSaveService 用）。</summary>
+    internal (int ReserveMags, bool OutOfAmmo) CaptureAmmoState() => Combat.CaptureAmmoState();
+
+    /// <summary>存档恢复弹药状态（NpcSaveService 用）。</summary>
+    internal void RestoreAmmoState(int reserveMags, bool outOfAmmo) =>
+        Combat.RestoreAmmoState(reserveMags, outOfAmmo);
+
     public void SetPathPoints(IEnumerable<Vector2> pts)
     {
         PatrolPoints = new List<Vector2>(pts);
