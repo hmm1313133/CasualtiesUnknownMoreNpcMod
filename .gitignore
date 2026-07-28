@@ -12,6 +12,10 @@
 # 构建路径配置（csproj 引用，构建/部署所需）
 !vars.targets
 
+# 打包脚本
+!scripts/
+!scripts/**
+
 # 模组源码与资产
 !CUMoreNpcMod/
 !CUMoreNpcMod/**
