@@ -19,7 +19,7 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string ModGuid = "com.cu.morenpcmod";
     public const string ModName = "Casualties: Unknown - More NPCs Mod";
-    public const string ModVersion = "0.7.0.0";
+    public const string ModVersion = "0.7.1.0";
 
     internal static ManualLogSource Log = null!;
 
@@ -54,8 +54,8 @@ public sealed class Plugin : BaseUnityPlugin
 
         _debugHotkeys = new NpcDebugHotkeys(Logger);
 
-        // 开发期详细诊断日志（F10 运行时可切换；release 前改默认 false）
-        VerboseLogsEntry = Config.Bind("Debug", "VerboseNpcLogs", true,
+        // 详细诊断日志会产生大量同步 I/O，仅在排查问题时手动开启（F10 可切换）
+        VerboseLogsEntry = Config.Bind("Debug", "VerboseNpcLogs", false,
             "是否输出NPC详细诊断日志（寻路/蹬墙/传送决策细节）。排查问题时开启。");
         NpcDbg.Enabled = VerboseLogsEntry.Value;
 

@@ -1,4 +1,4 @@
-Version: 0.7.0.0
+Version: 0.7.1.0
 Author: hmm1313133
 Mod GUID: com.cu.morenpcmod
 
@@ -8,7 +8,7 @@ Mod GUID: com.cu.morenpcmod
 
   /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\
 
-   This is an EARLY PREVIEW release (v0.7.0.0).
+   This is an EARLY PREVIEW release (v0.7.1.0).
 
    - It is a work-in-progress build, NOT a finished product.
    - You WILL encounter bugs, glitches, and rough edges.
@@ -307,7 +307,7 @@ INSTALLATION
 ===========================================================
 
 1. Install BepInEx 5.x if not already installed.
-2. Download CUMoreNpcMod_v0.7.0.0.zip
+2. Download CUMoreNpcMod_v0.7.1.0.zip
 3. Extract into BepInEx/plugins/CUMoreNpcMod/
    BepInEx/
    └── plugins/
@@ -334,6 +334,58 @@ Enable Debug > VerboseNpcLogs or press F10 in-game for detailed diagnostics.
 CHANGELOG
 ===========================================================
 
+v0.7.1.0 (2026-07-30)
+---------------------
+Pathfinding performance optimizations and kill-credit / skill-isolation fixes.
+
+IMPROVED: Pathfinding Performance
+- Chase warmup: NPCs entering chase mode now run direct movement for ~0.35s
+  (staggered per-instance) before the first full pathfind, spreading the
+  initial build cost across frames instead of spiking on alert broadcast.
+- Teleport warmup: after catch-up teleport, NPCs briefly use direct movement
+  before re-building the path graph, preventing landing-screening and full
+  A* from competing in the same frame.
+- Merged physics queries: the RegionGraph builder previously issued two
+  separate OverlapBoxAll calls (one with GroundMask for buildings, one
+  without mask for hazards). These are now combined into a single call,
+  roughly halving the physics overhead per graph build.
+- Edge dedup simplification: removed a HashSet<(int,int)> allocation in edge
+  construction; the existing j > i ordering already guarantees each pair is
+  processed once.
+- Long-distance budget gate: long-range searches now acquire the per-frame
+  budget before triggering RegionGraph chunk initialization, preventing
+  multiple NPCs from initializing chunks in the same frame.
+
+IMPROVED: Teleport Landing Search
+- Early-exit: the search now stops at the first valid landing candidate
+  instead of sampling all candidates and picking the closest, reducing
+  redundant region-reachability queries.
+- Reordered filters: the cheap landing-box-free check now runs before the
+  expensive IsRegionReachable check.
+
+FIXED: Kill Credit Attribution
+- NPC kill experience is now only awarded to the player who actually damaged
+  the NPC within the last 15 seconds, instead of any player standing nearby.
+  NPC-vs-NPC kills, environmental deaths, and passive bystanders no longer
+  grant free experience to the local player.
+
+FIXED: NPC Skill Isolation
+- Cloned NPC bodies now receive their own Skills object instead of sharing
+  the player's Skills reference, preventing NPC attacks, damage cycles, and
+  periodic checks from writing experience back to the player's skills.
+- NPC-owned Skills are registered with a suppression patch that blocks
+  AddExp calls, ensuring NPCs never gain experience from any source.
+
+FIXED: NPC Attack Side-Effects
+- NPC gunfire and melee attacks are now wrapped in an attack-context guard
+  that suppresses native side-effects: Skills.AddExp and
+  TraderScript.AnimalHit are skipped when an NPC is the attacker, preventing
+  unintended experience gain and animal-flee triggers.
+
+CHANGED
+- VerboseNpcLogs config default changed from true to false (release
+  cleanup; can still be toggled in-game with F10).
+
 v0.7.0.0 (2026-07-29)
 ---------------------
 NPC Save/Load, NPC Inventory View, and Wound View fixes.
@@ -342,17 +394,9 @@ NEW: NPC Save / Load
 - Living NPCs are now saved when the game saves and restored when you
   continue. The game's native SaveSystem only persists the player; this
   mod adds a companion save file (save.npcs.sv) to bridge the gap.
-- Full state capture per NPC: blood/limb physiology (blood volume, pain,
-  shock, blood pressure, oxygen, internal bleeding, brain health,
-  fractures, dislocations, dismemberment), equipment (held items, worn
-  items, container contents, weapon ammo, item condition), skin, voice,
-  skills, and for Companions: affection, mood, trauma, mindwipe, first-
-  kill, custom name, hold/follow state.
 - On load, Companions land near their owner; other NPCs try their original
   position first, then fall back to a hidden spawn point (the world is
   re-generated on load, so coordinates are advisory).
-- Restored Raiders count toward ecology population; the ecology system
-  only tops up the difference. Hard cap is respected.
 - Multiplayer-safe: skipped entirely in KrokMP sessions.
 
 NEW: NPC Inventory View

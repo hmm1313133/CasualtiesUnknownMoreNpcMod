@@ -185,9 +185,9 @@ namespace CUMoreNpcMod.Core
 
         private static void CompleteAuthoritativeHit(Body? attacker, Body target, string source)
         {
-            target.GetComponent<NpcController>()?.OnHit();
-            NpcKrokMpCompat.QueueBodyHealthSync(target);
             var attackerId = attacker != null ? attacker.GetInstanceID() : 0;
+            target.GetComponent<NpcController>()?.OnHit(attackerId);
+            NpcKrokMpCompat.QueueBodyHealthSync(target);
             NpcDbg.LogThrottled($"damage-{attackerId}-{target.GetInstanceID()}-{source}", 0.1f,
                 $"[DamageBridge] {source} attacker={attackerId} target={target.GetInstanceID()} " +
                 $"network={NpcKrokMpCompat.IsNetworkRunning} authority={NpcKrokMpCompat.IsSpawnAuthority()}");

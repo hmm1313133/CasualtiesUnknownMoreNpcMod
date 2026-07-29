@@ -428,18 +428,26 @@ public sealed class NpcCombatHandler
 
         var targetBody = FindShotTarget(firePos, dir);
         var damageBefore = NpcDamageBridge.CaptureNativeDamage(targetBody);
-        TurretScript.Shoot(new FireInfo
+        Patches.NpcNativeSuppressor.BeginNpcAttack();
+        try
         {
-            pos = firePos,
-            dir = dir,
-            ignoreTrans = _npcBody.transform,
-            ignoreBody = false,
-            doTinnitus = false,
-            structureDamage = gun.structureDamage,
-            animalDamage = gun.animalDamage,
-            forceHead = false, // §7 风险2：爆头由射线自然命中决定
-            playerDamageMultiplier = GunDamageMultiplier,
-        });
+            TurretScript.Shoot(new FireInfo
+            {
+                pos = firePos,
+                dir = dir,
+                ignoreTrans = _npcBody.transform,
+                ignoreBody = false,
+                doTinnitus = false,
+                structureDamage = gun.structureDamage,
+                animalDamage = gun.animalDamage,
+                forceHead = false, // §7 风险2：爆头由射线自然命中决定
+                playerDamageMultiplier = GunDamageMultiplier,
+            });
+        }
+        finally
+        {
+            Patches.NpcNativeSuppressor.EndNpcAttack();
+        }
 
         if (targetBody != null)
             NpcDamageBridge.CompleteNativeDamage(_npcBody, targetBody, damageBefore, "gunshot");
@@ -585,6 +593,7 @@ public sealed class NpcCombatHandler
             }
         }
 
+        Patches.NpcNativeSuppressor.BeginNpcAttack();
         try
         {
             NpcTargeting.DamageAnimal(animal, _attackDamage, (Vector2)animal.transform.position);
@@ -592,6 +601,10 @@ public sealed class NpcCombatHandler
         catch (System.Exception ex)
         {
             Plugin.Log.LogWarning($"[NpcCombat] DamageAnimal failed: {ex.Message}");
+        }
+        finally
+        {
+            Patches.NpcNativeSuppressor.EndNpcAttack();
         }
 
         return true;

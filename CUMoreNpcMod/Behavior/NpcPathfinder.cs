@@ -561,6 +561,13 @@ public static class NpcPathfinder
 
         if (dist > MaxScanRadius)
         {
+            // 预算覆盖首次 RegionGraph 分块初始化，避免多个 NPC 在门控前同时产生尖峰。
+            if (!TryAcquireBudget())
+            {
+                LastFindPathBudgetLimited = true;
+                return new List<PathStep>();
+            }
+
             // 全局不可达即时判定：空气都不连通=物理隔绝，无需浪费局部建图
             if (!RegionGraph.IsReachable(startBlock, goalBlock))
                 return Fail("region-unreachable");
@@ -595,8 +602,8 @@ public static class NpcPathfinder
         if (!isPartialPath && TryGetCached(cacheKey, startBlock, actualGoalBlock, out var cached))
             return new List<PathStep>(cached);
 
-        // v2架构: 帧预算——每帧至多1个NPC执行完整建图+A*，其余下帧重试
-        if (!TryAcquireBudget())
+        // 长距离搜索已经申请预算；短距离仅在确认未命中缓存后申请。
+        if (dist <= MaxScanRadius && !TryAcquireBudget())
         {
             LastFindPathBudgetLimited = true;
             return new List<PathStep>();
@@ -859,14 +866,17 @@ public static class NpcPathfinder
                 }
             }
 
-            // Fix 4.6: 扫描 BuildingEntity 动态障碍物（有Ground层Collider2D但不在worldBlocks中）
+            // 一次无 mask 扫描同时处理动态障碍和实体危害，避免每次建图做两次大范围 Physics 查询。
             var center = world.BlockToWorldPos(new Vector2Int((minX + maxX) / 2, (minY + maxY) / 2));
             var size = new Vector2(_width, _height);
-            var colliders = Physics2D.OverlapBoxAll(center, size, 0f, GroundMask);
+            var colliders = Physics2D.OverlapBoxAll(center, size, 0f);
             foreach (var col in colliders)
             {
                 if (col == null) continue;
-                if (!col.TryGetComponent<BuildingEntity>(out _)) continue;
+                var isBuilding = ((1 << col.gameObject.layer) & GroundMask) != 0 &&
+                                 col.TryGetComponent<BuildingEntity>(out _);
+                var isHazard = IsHazardEntity(col);
+                if (!isBuilding && !isHazard) continue;
 
                 var b = col.bounds;
                 var bMin = world.WorldToBlockPos(b.min);
@@ -879,31 +889,9 @@ public static class NpcPathfinder
                         var lx = bx - _minX;
                         var ly = by - _minY;
                         if (lx < 0 || lx >= _width || ly < 0 || ly >= _height) continue;
-                        _solid[lx * _height + ly] = true;
-                    }
-                }
-            }
-
-            // Fix 8.4: 实体危害扫描。多为Trigger碰撞体且不一定在Ground层，
-            // 用无mask OverlapBoxAll，按危害组件类型筛选，标记危险格进入代价函数。
-            var allCols = Physics2D.OverlapBoxAll(center, size, 0f);
-            foreach (var col in allCols)
-            {
-                if (col == null) continue;
-                if (!IsHazardEntity(col)) continue;
-
-                var b = col.bounds;
-                var bMin = world.WorldToBlockPos(b.min);
-                var bMax = world.WorldToBlockPos(b.max);
-
-                for (var bx = bMin.x; bx <= bMax.x; bx++)
-                {
-                    for (var by = bMin.y; by <= bMax.y; by++)
-                    {
-                        var lx = bx - _minX;
-                        var ly = by - _minY;
-                        if (lx < 0 || lx >= _width || ly < 0 || ly >= _height) continue;
-                        _entityHazard[lx * _height + ly] = true;
+                        var index = lx * _height + ly;
+                        if (isBuilding) _solid[index] = true;
+                        if (isHazard) _entityHazard[index] = true;
                     }
                 }
             }
@@ -1122,9 +1110,8 @@ public static class NpcPathfinder
             list.Add(i);
         }
 
-        // 对每个节点，只检查x±MaxEdgeDistance范围内的节点
-        var checkedPairs = new HashSet<(int, int)>();
-
+        // 对每个节点，只检查x±MaxEdgeDistance范围内的节点。
+        // 每个节点只属于一个 x 桶，j <= i 已足以保证节点对只处理一次。
         for (var i = 0; i < graph.Nodes.Count; i++)
         {
             var ax = graph.Nodes[i].BlockPos.x;
@@ -1136,9 +1123,6 @@ public static class NpcPathfinder
                 foreach (var j in neighbors)
                 {
                     if (j <= i) continue; // 避免重复对
-                    var pairKey = (i, j);
-                    if (checkedPairs.Contains(pairKey)) continue;
-                    checkedPairs.Add(pairKey);
 
                     // 跳跃、下落和蹬墙都是有向动作，节点扫描顺序不代表移动方向。
                     TryAddEdge(graph, bitmap, i, j, body);

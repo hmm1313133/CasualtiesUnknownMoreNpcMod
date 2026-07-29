@@ -120,6 +120,11 @@ public static class NpcEntityFactory
 
         Plugin.Log.LogInfo($"[NpcEntityFactory] CleanBody: col.size={body.col.size}, col.offset={body.col.offset}, col.edgeRadius={body.col.edgeRadius}");
 
+        // Body 是从玩家对象克隆而来；Skills 是普通引用对象，必须显式替换，
+        // 否则 NPC 的攻击、受伤和周期检查可能把经验写回玩家技能。
+        body.skills = new Skills();
+        Patches.NpcNativeSuppressor.RegisterNpcSkills(body.skills);
+
         // 1. 销毁所有手持物品（直接Destroy而非DropItem，避免在世界中生成掉落物）
         StripInventory(body);
 

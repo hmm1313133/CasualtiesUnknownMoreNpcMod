@@ -21,6 +21,7 @@ public sealed class NpcController : MonoBehaviour
     // ─── 静态 ───
     private static readonly List<NpcController> _instances = new();
     private static readonly System.Random _appearanceRng = new();
+    private const float KillCreditWindow = 15f;
 
     public static IReadOnlyList<NpcController> Instances => _instances;
     public static int Count => _instances.Count;
@@ -231,6 +232,8 @@ public sealed class NpcController : MonoBehaviour
     private object? _krokNetBody;
     private bool _wasAlive;
     private bool _deadHandled;
+    private int _lastAttackerInstanceId;
+    private float _lastHitTime = float.NegativeInfinity;
     private float _cleanupTimer;
     private float _healthSyncTimer;
     private const float CorpseCleanupDelay = 30f;
@@ -324,8 +327,13 @@ public sealed class NpcController : MonoBehaviour
     /// <summary>
     /// 通知行为系统受到攻击。伤害与死亡状态由原生 Limb/Body 维护。
     /// </summary>
-    public void OnHit()
+    public void OnHit(int attackerInstanceId = 0)
     {
+        if (attackerInstanceId != 0)
+        {
+            _lastAttackerInstanceId = attackerInstanceId;
+            _lastHitTime = Time.time;
+        }
         Behavior?.OnHit();
     }
 
@@ -398,10 +406,14 @@ public sealed class NpcController : MonoBehaviour
     {
         EcologyEventBus.PublishDied(this);
         Plugin.Log.LogInfo($"NPC {Definition.Key} died at {Body.transform.position}");
-        var p = GetPlayerBody();
-        if (p != null && Vector2.Distance(Body.transform.position, p.transform.position) < 32f)
-            p.skills.AddExp(1, Definition.RewardScale);
 
+        // 只奖励最近确实伤害过该 NPC 的本地玩家。NPC 互殴、环境伤害、
+        // 远程玩家和仅仅站在附近都不会被归因到本地玩家。
+        var player = GetPlayerBody();
+        if (player != null
+            && _lastAttackerInstanceId == player.GetInstanceID()
+            && Time.time - _lastHitTime <= KillCreditWindow)
+            player.skills.AddExp(1, Definition.RewardScale);
 
         DropAllLoot();
     }

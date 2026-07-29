@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using CUMoreNpcMod.Controller;
 using CUMoreNpcMod.Core;
 using HarmonyLib;
@@ -39,6 +40,25 @@ public static class NpcNativeSuppressor
     private static PropertyInfo? _bleedClottingSpeedProp;
     private static PropertyInfo? _thirstBloodPressureProp;
     [System.ThreadStatic] private static int _npcLimbFeedbackDepth;
+    [System.ThreadStatic] private static int _npcAttackDepth;
+    private static readonly ConditionalWeakTable<Skills, object> NpcSkills = new();
+    private static readonly object NpcSkillsMarker = new();
+
+    /// <summary>登记克隆 NPC 独立持有的技能对象，阻止其经验变更。</summary>
+    public static void RegisterNpcSkills(Skills skills)
+    {
+        if (skills == null) return;
+        NpcSkills.Remove(skills);
+        NpcSkills.Add(skills, NpcSkillsMarker);
+    }
+
+    /// <summary>标记缺少攻击者参数的原生攻击调用属于 NPC。</summary>
+    public static void BeginNpcAttack() => _npcAttackDepth++;
+
+    public static void EndNpcAttack()
+    {
+        if (_npcAttackDepth > 0) _npcAttackDepth--;
+    }
 
     // ─── 蹲下请求（由NpcPathFollower设置） ───
     // 路径跟随器在执行Crouch动作时将Body加入此集合，
@@ -77,6 +97,40 @@ public static class NpcNativeSuppressor
         body.GetComponent<NpcEntityFactory.NpcMarker>() != null);
 
     private static bool IsRemoteNetworkNpc(Body body) => IsNpc(body) && NpcKrokMpCompat.IsNetworkClient;
+
+    // Body.Attack 同时负责动画、射线和原版玩家成长/社交副作用。
+    // 保留攻击本体，在调用域内仅抑制没有攻击者参数的全局副作用。
+    [HarmonyPatch(typeof(Body), nameof(Body.Attack))]
+    public static class Body_Attack_Context_Patch
+    {
+        [HarmonyPrefix]
+        public static void Prefix(Body __instance, out bool __state)
+        {
+            __state = IsNpc(__instance);
+            if (__state) BeginNpcAttack();
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state) EndNpcAttack();
+        }
+    }
+
+    [HarmonyPatch(typeof(Skills), nameof(Skills.AddExp))]
+    public static class Skills_AddExp_Patch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(Skills __instance) =>
+            _npcAttackDepth == 0 && !NpcSkills.TryGetValue(__instance, out _);
+    }
+
+    [HarmonyPatch(typeof(TraderScript), nameof(TraderScript.AnimalHit))]
+    public static class TraderScript_AnimalHit_Patch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix() => _npcAttackDepth == 0;
+    }
 
     private static void NormalizeNpcTemperature(Body body)
     {

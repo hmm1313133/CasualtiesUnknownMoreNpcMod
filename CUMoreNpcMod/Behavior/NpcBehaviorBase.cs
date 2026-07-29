@@ -69,7 +69,10 @@ public abstract class NpcBehaviorBase
     protected bool ReturnToAnchor = true;
 
     private float _repathTimer;
+    private float _pathSearchNotBefore;
     private const float RepathInterval = 1.5f;
+    private const float ChasePathWarmup = 0.35f;
+    private const float TeleportPathWarmup = 0.2f;
     private bool _wasAggro;
 
     // ─── CanReachDirectly节流（避免每帧调用Physics2D） ───
@@ -185,15 +188,15 @@ public abstract class NpcBehaviorBase
     protected virtual void OnTargetKilled(Body? npcTarget, BuildingEntity? animalTarget) { }
 
     /// <summary>
-    /// 传送/状态外部重置后清理寻路状态：清失败计数与不可达驻守，立即触发 repath。
-    /// 供 NpcCatchUp 离屏传送后调用（NPC_REDESIGN §5.6 传送后处理）。
+    /// 传送后清理寻路状态，并短暂直达移动后再建图，避免落点筛选和完整寻路挤在同一帧。
     /// </summary>
     internal void ResetPathState()
     {
         _pathFailCount = 0;
         _execFailCount = 0;
         _targetUnreachable = false;
-        _repathTimer = RepathInterval; // 下帧立即寻路
+        _repathTimer = RepathInterval;
+        _pathSearchNotBefore = Time.time + TeleportPathWarmup;
         PathFollower.Clear();
     }
 
@@ -457,6 +460,12 @@ public abstract class NpcBehaviorBase
         State = newState;
         StateTimer = 0f;
         HasMoveTarget = false;
+        if (newState == NpcState.Chase)
+        {
+            // 先给直达模式一次确认机会；按实例错开警报扩散后多个 Raider 的首次建图。
+            var stagger = (NpcBody.GetInstanceID() & 3) * 0.04f;
+            _pathSearchNotBefore = Time.time + ChasePathWarmup + stagger;
+        }
         PathFollower.Clear();
         // v2架构: 状态切换时重置寻路/直扑/不可达状态
         _targetUnreachable = false;
@@ -596,7 +605,7 @@ public abstract class NpcBehaviorBase
             else _modeDesireCount = 0;
         }
 
-        if (_directMode)
+        if (_directMode || Time.time < _pathSearchNotBefore)
         {
             PathFollower.DriveDirect(target, dt);
             return;

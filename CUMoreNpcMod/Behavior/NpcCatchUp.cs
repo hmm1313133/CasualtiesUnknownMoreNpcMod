@@ -150,7 +150,7 @@ public sealed class NpcCatchUp
         var playerBlock = NpcPathfinder.BodyCenterToStandableBlock(playerPos);
         Vector2? best = null;
         var bestDist = float.MaxValue;
-        for (var i = 0; i < SampleCount * 2; i++)
+        for (var i = 0; i < SampleCount * 2 && best == null; i++)
         {
             var side = i % 2 == 0 ? -1f : 1f;
             var candidate = playerPos + new Vector2(
@@ -164,14 +164,11 @@ public sealed class NpcCatchUp
             var block = NpcPathfinder.BodyCenterToStandableBlock(standable);
             if (NpcPathfinder.GetGroundHazard(block.x, block.y - 1) != 0 ||
                 NpcPathfinder.GetLiquid(block.x, block.y) != 0 ||
-                !NpcPathfinder.IsRegionReachable(block, playerBlock) ||
-                !IsLandingBoxFree(standable))
+                !IsLandingBoxFree(standable) ||
+                !NpcPathfinder.IsRegionReachable(block, playerBlock))
                 continue;
-            if (distance < bestDist)
-            {
-                bestDist = distance;
-                best = standable;
-            }
+            bestDist = distance;
+            best = standable;
         }
 
         if (best == null)
@@ -303,7 +300,7 @@ public sealed class NpcCatchUp
             // 诊断：各过滤阶段的拒绝计数
             var rejStand = 0; var rejDy = 0; var rejHidden = 0; var rejHazard = 0; var rejRegion = 0; var rejBox = 0;
 
-            for (var i = 0; i < SampleCount; i++)
+            for (var i = 0; i < SampleCount && best == null; i++)
             {
                 // 水平带采样：圆周随机在44格半径配合|dy|<=12会先天淘汰约3/4候选。
                 // 传送目标是从视野左右外侧跑入，故独立采样水平距离和受控高差。
@@ -334,11 +331,9 @@ public sealed class NpcCatchUp
                 if (NpcPathfinder.GetGroundHazard(block.x, block.y - 1) != 0) { rejHazard++; continue; }
                 if (NpcPathfinder.GetLiquid(block.x, block.y) != 0) { rejHazard++; continue; }
 
-                // 区域连通（空气不连通=物理隔绝=必然不可达）
-                if (!NpcPathfinder.IsRegionReachable(block, playerBlock)) { rejRegion++; continue; }
-
-                // 防嵌墙
+                // 先做廉价防嵌墙检查，再做可能触发分块初始化的区域连通查询。
                 if (!IsLandingBoxFree(standable)) { rejBox++; continue; }
+                if (!NpcPathfinder.IsRegionReachable(block, playerBlock)) { rejRegion++; continue; }
 
                 // 评分：偏好玩家移动方向侧后方
                 var toLanding = (standable - playerPos).normalized;
