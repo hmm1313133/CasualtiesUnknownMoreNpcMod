@@ -336,55 +336,19 @@ CHANGELOG
 
 v0.7.1.0 (2026-07-30)
 ---------------------
-Pathfinding performance optimizations and kill-credit / skill-isolation fixes.
+Pathfinding performance optimizations and bug fixes.
 
-IMPROVED: Pathfinding Performance
-- Chase warmup: NPCs entering chase mode now run direct movement for ~0.35s
-  (staggered per-instance) before the first full pathfind, spreading the
-  initial build cost across frames instead of spiking on alert broadcast.
-- Teleport warmup: after catch-up teleport, NPCs briefly use direct movement
-  before re-building the path graph, preventing landing-screening and full
-  A* from competing in the same frame.
-- Merged physics queries: the RegionGraph builder previously issued two
-  separate OverlapBoxAll calls (one with GroundMask for buildings, one
-  without mask for hazards). These are now combined into a single call,
-  roughly halving the physics overhead per graph build.
-- Edge dedup simplification: removed a HashSet<(int,int)> allocation in edge
-  construction; the existing j > i ordering already guarantees each pair is
-  processed once.
-- Long-distance budget gate: long-range searches now acquire the per-frame
-  budget before triggering RegionGraph chunk initialization, preventing
-  multiple NPCs from initializing chunks in the same frame.
-
-IMPROVED: Teleport Landing Search
-- Early-exit: the search now stops at the first valid landing candidate
-  instead of sampling all candidates and picking the closest, reducing
-  redundant region-reachability queries.
-- Reordered filters: the cheap landing-box-free check now runs before the
-  expensive IsRegionReachable check.
-
-FIXED: Kill Credit Attribution
-- NPC kill experience is now only awarded to the player who actually damaged
-  the NPC within the last 15 seconds, instead of any player standing nearby.
-  NPC-vs-NPC kills, environmental deaths, and passive bystanders no longer
-  grant free experience to the local player.
-
-FIXED: NPC Skill Isolation
-- Cloned NPC bodies now receive their own Skills object instead of sharing
-  the player's Skills reference, preventing NPC attacks, damage cycles, and
-  periodic checks from writing experience back to the player's skills.
-- NPC-owned Skills are registered with a suppression patch that blocks
-  AddExp calls, ensuring NPCs never gain experience from any source.
-
-FIXED: NPC Attack Side-Effects
-- NPC gunfire and melee attacks are now wrapped in an attack-context guard
-  that suppresses native side-effects: Skills.AddExp and
-  TraderScript.AnimalHit are skipped when an NPC is the attacker, preventing
-  unintended experience gain and animal-flee triggers.
-
-CHANGED
-- VerboseNpcLogs config default changed from true to false (release
-  cleanup; can still be toggled in-game with F10).
+- Pathfinding: chase/teleport now warmup with direct movement before first
+  build to avoid frame spikes; merged two Physics2D queries into one;
+  early-exit landing search; long-distance budget gating.
+- Kill credit: experience only awarded to the player who actually damaged
+  the NPC (within 15s), not nearby bystanders.
+- Skill isolation: cloned NPC bodies now get their own Skills object instead
+  of sharing the player's, preventing NPC actions from writing XP to the
+  player.
+- Attack side-effects: NPC gunfire/melee no longer triggers native
+  Skills.AddExp or TraderScript.AnimalHit.
+- VerboseNpcLogs default changed to false (F10 to toggle).
 
 v0.7.0.0 (2026-07-29)
 ---------------------
