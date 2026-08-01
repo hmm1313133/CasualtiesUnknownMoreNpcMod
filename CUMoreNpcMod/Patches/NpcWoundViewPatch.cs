@@ -31,6 +31,20 @@ public static class NpcWoundViewPatch
 
     private static bool Enabled => EnabledEntry?.Value != false;
 
+    private sealed class NpcLimbIcon
+    {
+        public Image Image { get; }
+        public Body Body { get; }
+
+        public NpcLimbIcon(Image image, Body body)
+        {
+            Image = image;
+            Body = body;
+        }
+    }
+
+    private static readonly List<NpcLimbIcon> NpcLimbIcons = new();
+
     [HarmonyPrefix]
     public static void Prefix(PlayerCamera __instance)
     {
@@ -148,6 +162,7 @@ public static class NpcWoundViewPatch
     private static void SetTarget(WoundView view, Body npc, PlayerCamera cam)
     {
         view.body = npc;
+        RefreshNpcLimbIcons(npc);
         // 睡觉/锻炼按钮操作的是 PlayerCamera.body，查看 NPC 时隐藏，避免误触
         if (view.napbutton != null) view.napbutton.gameObject.SetActive(false);
         var workout = view.transform.Find("WorkoutButton");
@@ -165,6 +180,7 @@ public static class NpcWoundViewPatch
     private static void ResetTarget(WoundView view, PlayerCamera cam)
     {
         view.body = cam.body;
+        RefreshNpcLimbIcons(cam.body);
         if (view.napbutton != null) view.napbutton.gameObject.SetActive(true);
         var workout = view.transform.Find("WorkoutButton");
         if (workout != null)
@@ -180,6 +196,27 @@ public static class NpcWoundViewPatch
         {
             cam.showInfection = _savedShowInfection;
             _savedShowInfection = null;
+        }
+    }
+
+    internal static void RegisterNpcLimbIcon(Image image, Body body)
+    {
+        NpcLimbIcons.Add(new NpcLimbIcon(image, body));
+        var viewedBody = WoundView.view != null ? WoundView.view.body : null;
+        image.enabled = viewedBody == body;
+    }
+
+    private static void RefreshNpcLimbIcons(Body? viewedBody)
+    {
+        for (int i = NpcLimbIcons.Count - 1; i >= 0; i--)
+        {
+            var icon = NpcLimbIcons[i];
+            if (icon.Image == null || icon.Body == null)
+            {
+                NpcLimbIcons.RemoveAt(i);
+                continue;
+            }
+            icon.Image.enabled = icon.Body == viewedBody;
         }
     }
 
@@ -226,6 +263,43 @@ public static class NpcWoundViewPatch
             cam.ToggleWoundView(sound: false); // Postfix 内复位回玩家
             NpcDbg.Log("WoundView: NPC 目标失效（销毁或超距），已自动关闭");
         }
+    }
+}
+
+/// <summary>
+/// 原生夹板和止血带组件会在 Start 中调用全局 WoundView.AddImageToLimb。
+/// NPC 肢体不属于当前 WoundView.body 时，原生 Array.IndexOf 会返回 -1；即使创建成功，
+/// 持久图标也会残留在玩家共用的面板节点。临时提供正确身体并按所属身体控制显示。
+/// </summary>
+[HarmonyPatch(typeof(WoundView), nameof(WoundView.AddImageToLimb))]
+public static class WoundView_AddImageToLimb_NpcPatch
+{
+    [HarmonyPrefix]
+    public static void Prefix(WoundView __instance, Limb limb, ref Body? __state)
+    {
+        var body = limb?.body;
+        if (body == null || !NpcController.IsNpcBody(body) || __instance.body == body) return;
+        __state = __instance.body;
+        __instance.body = body;
+    }
+
+    [HarmonyPostfix]
+    public static void Postfix(WoundView __instance, Limb limb, WoundView.LimbCondition? removeCondition,
+        Image __result, Body? __state)
+    {
+        if (__state != null)
+            __instance.body = __state;
+
+        var body = limb?.body;
+        if (removeCondition != null && __result != null && body != null && NpcController.IsNpcBody(body))
+            NpcWoundViewPatch.RegisterNpcLimbIcon(__result, body);
+    }
+
+    [HarmonyFinalizer]
+    public static void Finalizer(WoundView __instance, Body? __state)
+    {
+        if (__state != null)
+            __instance.body = __state;
     }
 }
 

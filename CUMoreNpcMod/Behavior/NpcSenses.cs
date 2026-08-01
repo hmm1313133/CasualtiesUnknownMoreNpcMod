@@ -173,6 +173,7 @@ public sealed class NpcSenses
         var hits = Physics2D.OverlapCircleAll(npcPos, _detectionRange, AnimalMask);
         foreach (var hit in hits)
         {
+            if (hit.GetComponentInParent<TraderScript>() != null) continue;
             if (!hit.TryGetComponent<BuildingEntity>(out var b)) continue;
             if (!b.animal || b.health < 0.5f) continue; // 死亡阈值 BuildingEntity.Update:83
             if (!NpcPathfinder.HasLineOfSight(npcPos, (Vector2)b.transform.position)) continue;

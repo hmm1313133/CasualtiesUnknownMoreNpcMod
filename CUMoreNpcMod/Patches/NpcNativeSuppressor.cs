@@ -212,6 +212,42 @@ public static class NpcNativeSuppressor
             // 使 if (body.fallShakeCooldown < 0f) 为false，跳过PlayerCamera.shaker.Shake
             __instance.body.fallShakeCooldown = 1f;
         }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var play = AccessTools.Method(typeof(Sound), nameof(Sound.Play), new[]
+            {
+                typeof(string), typeof(Vector2), typeof(bool), typeof(bool), typeof(Transform),
+                typeof(float), typeof(float), typeof(bool), typeof(bool)
+            });
+            var playIfPlayerFeedback = AccessTools.Method(
+                typeof(Limb_ImpactDamage_Patch), nameof(PlayIfPlayerFeedback));
+
+            foreach (var instruction in instructions)
+            {
+                if (instruction.Calls(play))
+                {
+                    // ImpactDamage中的headhit是二维玩家反馈，其余碰撞声为空间音效。
+                    yield return new CodeInstruction(OpCodes.Ldarg_0);
+                    instruction.opcode = OpCodes.Call;
+                    instruction.operand = playIfPlayerFeedback;
+                }
+
+                yield return instruction;
+            }
+        }
+
+        public static AudioSource? PlayIfPlayerFeedback(
+            string clip, Vector2 pos, bool twoDimensional, bool pitchShift, Transform follow,
+            float volume, float pitch, bool noReverb, bool ignoreMixer, Limb limb)
+        {
+            if (twoDimensional && limb.body != null && IsNpc(limb.body))
+                return null;
+
+            return Sound.Play(
+                clip, pos, twoDimensional, pitchShift, follow, volume, pitch, noReverb, ignoreMixer);
+        }
     }
 
     /// <summary>
@@ -311,14 +347,6 @@ public static class NpcNativeSuppressor
         // 放行原生HandleCirculation，让NPC享受完整的血液循环：
         // bloodOxygen/bloodPressure/heartRate/brainHealth 全部由原生系统管理。
 
-        [HarmonyPostfix]
-        public static void Postfix(Body __instance)
-        {
-            if (!IsNpc(__instance)) return;
-            // 抑制心跳音效：heartProg归零，使其永远到不了0.3阈值
-            // 原生在heartProg>0.3 && !didThump时播放2D心跳声
-            __instance.heartProg = 0f;
-        }
     }
 
     /// <summary>
@@ -345,9 +373,9 @@ public static class NpcNativeSuppressor
             {
                 if (instruction.Calls(getRunSettingBool))
                 {
-                    instruction.opcode = OpCodes.Ldarg_0;
-                    instruction.operand = null;
+                    // 保留原生压栈的设置键，再追加当前Body供辅助方法判断归属。
                     yield return instruction;
+                    yield return new CodeInstruction(OpCodes.Ldarg_0);
                     yield return new CodeInstruction(OpCodes.Call, getBrainDamageFx);
                 }
                 else
@@ -364,11 +392,134 @@ public static class NpcNativeSuppressor
         }
     }
 
+    /// <summary>
+    /// HandleVisuals的水滴效果没有使用当前Body，而是直接写入PlayerCamera。
+    /// 仅允许本地玩家Body触发，NPC仍保留液体状态和物理效果。
+    /// </summary>
+    [HarmonyPatch(typeof(Body), "HandleVisuals")]
+    public static class HandleVisuals_Patch
+    {
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var setDroplets = AccessTools.Method(typeof(PlayerCamera), nameof(PlayerCamera.SetDroplets));
+            var setDropletsIfPlayer = AccessTools.Method(
+                typeof(HandleVisuals_Patch), nameof(SetDropletsIfPlayer));
+
+            foreach (var instruction in instructions)
+            {
+                if (instruction.Calls(setDroplets))
+                {
+                    // 原调用栈为 (PlayerCamera, Color)，补入当前Body作为归属判断。
+                    yield return new CodeInstruction(OpCodes.Ldarg_0);
+                    instruction.opcode = OpCodes.Call;
+                    instruction.operand = setDropletsIfPlayer;
+                }
+
+                yield return instruction;
+            }
+        }
+
+        public static void SetDropletsIfPlayer(PlayerCamera camera, Color color, Body body)
+        {
+            if (body != null && PlayerCamera.main != null && PlayerCamera.main.body == body)
+                camera.SetDroplets(color);
+        }
+    }
+
     [HarmonyPatch(typeof(Body), "HandleSounds")]
     public static class HandleSounds_Patch
     {
         [HarmonyPrefix]
         public static bool Prefix(Body __instance) => !IsNpc(__instance);
+    }
+
+    [HarmonyPatch]
+    public static class Vomiter_PlayerFeedback_Patch
+    {
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            yield return AccessTools.Method(typeof(Vomiter), nameof(Vomiter.Vomit));
+            yield return AccessTools.Method(typeof(Vomiter), nameof(Vomiter.VomitBlood));
+
+            foreach (var nestedType in typeof(Vomiter).GetNestedTypes(BindingFlags.NonPublic))
+            {
+                if (!nestedType.Name.StartsWith("<DoVomit>", System.StringComparison.Ordinal)
+                    && !nestedType.Name.StartsWith("<DoBloodVomit>", System.StringComparison.Ordinal))
+                    continue;
+
+                var moveNext = AccessTools.Method(nestedType, "MoveNext");
+                if (moveNext != null)
+                    yield return moveNext;
+            }
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(
+            IEnumerable<CodeInstruction> instructions, MethodBase __originalMethod)
+        {
+            var isEntryMethod = __originalMethod.DeclaringType == typeof(Vomiter);
+            var setTimeScale = AccessTools.Method(typeof(PlayerCamera), nameof(PlayerCamera.SetTimeScale));
+            var play = AccessTools.Method(typeof(Sound), nameof(Sound.Play), new[]
+            {
+                typeof(string), typeof(Vector2), typeof(bool), typeof(bool), typeof(Transform),
+                typeof(float), typeof(float), typeof(bool), typeof(bool)
+            });
+            var setTimeScaleIfPlayer = AccessTools.Method(
+                typeof(Vomiter_PlayerFeedback_Patch), nameof(SetTimeScaleIfPlayer));
+            var playIfPlayer = AccessTools.Method(
+                typeof(Vomiter_PlayerFeedback_Patch), nameof(PlayIfPlayer));
+
+            foreach (var instruction in instructions)
+            {
+                if (instruction.Calls(setTimeScale))
+                {
+                    // 原调用栈为 (PlayerCamera, SpeedType, bool)，追加当前Vomiter。
+                    yield return new CodeInstruction(OpCodes.Ldarg_0);
+                    instruction.opcode = OpCodes.Call;
+                    instruction.operand = setTimeScaleIfPlayer;
+                }
+                else if (isEntryMethod && instruction.Calls(play))
+                {
+                    // Vomit/VomitBlood入口中的唯一Sound.Play是玩家专属的二维预警音；
+                    // 协程末尾的空间呕吐声仍应保留。
+                    yield return new CodeInstruction(OpCodes.Ldarg_0);
+                    instruction.opcode = OpCodes.Call;
+                    instruction.operand = playIfPlayer;
+                }
+
+                yield return instruction;
+            }
+        }
+
+        private static Body? GetVomiterBody(object owner)
+        {
+            var vomiter = owner as Vomiter;
+            if (vomiter != null)
+                return vomiter.GetComponent<Body>();
+
+            var hostField = owner.GetType().GetField(
+                "<>4__this", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            return (hostField?.GetValue(owner) as Vomiter)?.GetComponent<Body>();
+        }
+
+        public static void SetTimeScaleIfPlayer(
+            PlayerCamera camera, PlayerCamera.SpeedType speed, bool switchSound, object owner)
+        {
+            var body = GetVomiterBody(owner);
+            if (body == null || !IsNpc(body))
+                camera.SetTimeScale(speed, switchSound);
+        }
+
+        public static AudioSource? PlayIfPlayer(
+            string clip, Vector2 pos, bool twoDimensional, bool pitchShift, Transform follow,
+            float volume, float pitch, bool noReverb, bool ignoreMixer, object owner)
+        {
+            var body = GetVomiterBody(owner);
+            return body != null && IsNpc(body)
+                ? null
+                : Sound.Play(clip, pos, twoDimensional, pitchShift, follow, volume, pitch, noReverb, ignoreMixer)!;
+        }
     }
 
     [HarmonyPatch(typeof(Body), "HandleDogWaterShaking")]
