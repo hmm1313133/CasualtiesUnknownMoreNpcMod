@@ -71,7 +71,7 @@ public static class NpcWoundViewPatch
     /// <summary>本帧玩家按 R 且悬停在可查看的 NPC 上时返回其身体，否则 null。</summary>
     private static Body? ResolveHoveredNpc(PlayerCamera cam)
     {
-        if (!Enabled || NpcKrokMpCompat.IsNetworkRunning) return null; // 联机交给 KrokMP
+        if (!Enabled || NpcKrokMpCompat.IsNetworkClient) return null; // 仅联机客户端交给 KrokMP
         if (!Input.GetKeyDown(KeyBinds.GetBind("woundview"))) return null; // 仅响应按键打开（排除 UI 按钮/程序化调用）
         if (PauseHandler.paused || NpcCommandMenu.IsOpen || NpcSettingMenu.IsOpen) return null;
 
@@ -86,7 +86,7 @@ public static class NpcWoundViewPatch
     /// <summary>当前是否允许查看该 NPC 的健康菜单（供按键解析与悬停提示共用）。</summary>
     internal static bool CanOpenFor(PlayerCamera cam, Body body)
     {
-        if (!Enabled || NpcKrokMpCompat.IsNetworkRunning) return false;
+        if (!Enabled || NpcKrokMpCompat.IsNetworkClient) return false;
         if (body == null || !NpcController.IsNpcBody(body) || !body.alive) return false;
         if (body.skills == null) return false; // WoundView 技能栏需要 skills
         if (UnconsciousOnlyEntry?.Value == true && body.conscious) return false;
@@ -106,7 +106,7 @@ public static class NpcWoundViewPatch
 
     internal static bool CanOpenInventoryFor(PlayerCamera cam, Body body)
     {
-        if (InventoryEnabledEntry?.Value == false || NpcKrokMpCompat.IsNetworkRunning) return false;
+        if (InventoryEnabledEntry?.Value == false) return false;
         if (body == null || !NpcController.IsNpcBody(body) || !body.alive) return false;
         if (cam.body == null || !cam.body.alive || !cam.body.conscious) return false;
         float maxDist = MaxDistanceEntry?.Value ?? 6f;
@@ -117,33 +117,45 @@ public static class NpcWoundViewPatch
     private static class InventoryInputPatch
     {
         [HarmonyPrefix]
-        private static void Prefix(PlayerCamera __instance)
+        private static void Prefix(PlayerCamera __instance, ref Body? __state)
         {
-            if (Input.GetKeyDown(KeyBinds.GetBind("toggleinventory")))
+            __state = null;
+            if (!Input.GetKeyDown(KeyBinds.GetBind("toggleinventory"))) return;
+
+            // NPC 背包已打开：本次 Tab 交给原生逻辑关闭，并立即解除目标绑定。
+            if (InventoryTarget != null)
             {
-                InventoryTarget = __instance.radialOpen ? null : ResolveHoveredInventoryNpc(__instance);
+                InventoryTarget = null;
+                return;
             }
+
+            if (InventoryEnabledEntry?.Value == false || PauseHandler.paused
+                || NpcCommandMenu.IsOpen || NpcSettingMenu.IsOpen)
+                return;
+
+            // 与 E 菜单共用已验证可靠的准星悬停目标，不再重复执行独立 Physics2D 查询。
+            var hovered = NpcCommandMenu.HoveredCommandable;
+            if (hovered?.Behavior is not Behavior.CompanionBehavior) return;
+            if (!CanOpenInventoryFor(__instance, hovered.Body)) return;
+
+            __state = hovered.Body;
         }
 
         [HarmonyPostfix]
-        private static void Postfix(PlayerCamera __instance)
+        private static void Postfix(PlayerCamera __instance, Body? __state)
         {
-            if (!__instance.radialOpen)
+            if (__state != null)
+            {
+                // 原生 HandleInput 负责创建/切换背包 UI；这里明确绑定伙伴并保证其处于打开状态。
+                InventoryTarget = __state;
+                __instance.radialOpen = true;
+                NpcDbg.Log($"Inventory: 已打开伙伴背包 {__state.name}");
+                return;
+            }
+
+            if (InventoryTarget != null && !CanOpenInventoryFor(__instance, InventoryTarget))
                 InventoryTarget = null;
         }
-    }
-
-    private static Body? ResolveHoveredInventoryNpc(PlayerCamera cam)
-    {
-        if (InventoryEnabledEntry?.Value == false || NpcKrokMpCompat.IsNetworkRunning || PauseHandler.paused
-            || NpcCommandMenu.IsOpen || NpcSettingMenu.IsOpen)
-            return null;
-
-        var mouseWorld = Camera.main.ScreenToWorldPoint(Input.mousePosition);
-        var col = Physics2D.OverlapPoint(mouseWorld, LayerMask.GetMask("Item", "Ground", "Descriptor", "Limb"));
-        if (col == null) col = Physics2D.OverlapPoint(mouseWorld, LayerMask.GetMask("Body"));
-        if (col == null || !Utils.GetBody(col.gameObject, out var body)) return null;
-        return CanOpenInventoryFor(cam, body) ? body : null;
     }
 
     /// <summary>该身体是否正显示在伤口视图中（供心跳音效等补丁判断，替代原生 woundView.activeSelf 判断）。</summary>
@@ -238,8 +250,7 @@ public static class NpcWoundViewPatch
             if (invalidInventory)
             {
                 InventoryTarget = null;
-                cam.radialOpen = false;
-                NpcDbg.Log("Inventory: NPC 目标失效（销毁、禁用或超距），已自动关闭");
+                NpcDbg.Log("Inventory: NPC 目标失效（关闭、销毁、禁用或超距），已解除绑定");
             }
         }
 

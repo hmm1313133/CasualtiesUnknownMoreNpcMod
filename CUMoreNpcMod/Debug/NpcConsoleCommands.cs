@@ -14,6 +14,7 @@ namespace CUMoreNpcMod.DebugTools;
 ///   npcspawn [type] [count] [position] — 生成指定类型 NPC（默认玩家附近 15-40 格有地面处）
 ///   npcremove [type|all] [count]       — 删除指定类型 NPC（按离玩家距离从近到远，默认全部）
 ///   npclist                            — 列出当前活动 NPC
+///   companionarmed [weapon] [mags] [position] — 生成持枪同伴（枪械满弹匣 + 备用弹匣）
 /// 注册时机：Harmony Postfix 挂在 ConsoleScript.RegisterAllCommands（ConsoleScript.cs:505）之后，
 /// 保证原生命令先注册（ConsoleScript.Start:148 只在 Commands.Count==0 时注册原生，
 /// 本 Mod 绝不可在其之前写入 Commands，否则原生命令全部丢失）。
@@ -27,67 +28,84 @@ public static class NpcConsoleCommands
     public static void Register()
     {
         if (_registered) return;
+
+        // 逐条隔离注册：单条构造失败（如补全表键冲突）不影响其余命令
+        TryRegister("npcspawn", () => new Command(
+            "npcspawn",
+            "Spawns NPCs of a given type. Run without arguments to list types. (CUMoreNpcMod)",
+            SpawnCmd,
+            new Dictionary<int, List<string>>
+            {
+                { 0, NpcFrameworkApi.Catalog.Select(d => d.Key).ToList() },
+            },
+            ("string type", "NPC type key"),
+            ("int count", "Optional amount to spawn (default 1, max 20)"),
+            ("position", "Optional spawn position (default: on ground near player)")));
+
+        TryRegister("npcremove", () => new Command(
+            "npcremove",
+            "Removes NPCs of a given type (closest to player first). (CUMoreNpcMod)",
+            RemoveCmd,
+            new Dictionary<int, List<string>>
+            {
+                { 0, NpcFrameworkApi.Catalog.Select(d => d.Key).Concat(new[] { "all" }).ToList() },
+            },
+            ("string type", "NPC type key, or \"all\""),
+            ("int count", "Optional max amount to remove (default: all matching)")));
+
+        TryRegister("npclist", () => new Command(
+            "npclist",
+            "Lists all active NPCs with type, health and position. (CUMoreNpcMod)",
+            ListCmd,
+            null));
+
+        TryRegister("ecologystatus", () => new Command(
+            "ecologystatus",
+            "Shows NPC ecology phase, timers, population and placement diagnostics. (CUMoreNpcMod)",
+            EcologyStatusCmd,
+            null));
+
+        TryRegister("companion", () => new Command(
+            "companion",
+            "Companion emotion debug: companion [mood|trauma|affection <value>] [trigger comfort|hug|crisis|despair|intervene|mindwipe]. (CUMoreNpcMod)",
+            CompanionCmd,
+            null));
+
+        TryRegister("npcrename", () => new Command(
+            "npcrename",
+            "Renames your nearest companion: npcrename <name...> (no argument or \"clear\" resets to default). (CUMoreNpcMod)",
+            RenameCmd,
+            null));
+
+        TryRegister("companionarmed", () => new Command(
+            "companionarmed",
+            "Spawns a companion armed with a gun and reserve ammo: companionarmed [weapon] [mags] [position]. (CUMoreNpcMod)",
+            ArmedCompanionCmd,
+            // 补全表只写 key 0：Command 构造器会把下方参数提示元组按序写入后续槽位，
+            // 显式占用 key>=1 会与其冲突抛 "same key has already been added"
+            new Dictionary<int, List<string>>
+            {
+                { 0, ArmedWeapons.ToList() },
+            },
+            ("string weapon", "Optional gun id (default rifle)"),
+            ("int mags", "Optional reserve magazines (default 3, max 10)"),
+            ("position", "Optional spawn position (default: on ground near player)")));
+
+        _registered = true;
+        Plugin.Log.LogInfo("[NpcCmd] Console commands registered: npcspawn / npcremove / npclist / ecologystatus / companion / npcrename / companionarmed");
+    }
+
+    /// <summary>注册单条命令，已存在则跳过，构造/添加异常仅警告不中断其余命令。</summary>
+    private static void TryRegister(string name, Func<Command> factory)
+    {
         try
         {
-            if (ConsoleScript.SearchExact("npcspawn") == null)
-                ConsoleScript.Commands.Add(new Command(
-                "npcspawn",
-                "Spawns NPCs of a given type. Run without arguments to list types. (CUMoreNpcMod)",
-                SpawnCmd,
-                new Dictionary<int, List<string>>
-                {
-                    { 0, NpcFrameworkApi.Catalog.Select(d => d.Key).ToList() },
-                },
-                ("string type", "NPC type key"),
-                ("int count", "Optional amount to spawn (default 1, max 20)"),
-                ("position", "Optional spawn position (default: on ground near player)")));
-
-            if (ConsoleScript.SearchExact("npcremove") == null)
-                ConsoleScript.Commands.Add(new Command(
-                    "npcremove",
-                    "Removes NPCs of a given type (closest to player first). (CUMoreNpcMod)",
-                    RemoveCmd,
-                    new Dictionary<int, List<string>>
-                    {
-                        { 0, NpcFrameworkApi.Catalog.Select(d => d.Key).Concat(new[] { "all" }).ToList() },
-                    },
-                    ("string type", "NPC type key, or \"all\""),
-                    ("int count", "Optional max amount to remove (default: all matching)")));
-
-            if (ConsoleScript.SearchExact("npclist") == null)
-                ConsoleScript.Commands.Add(new Command(
-                    "npclist",
-                    "Lists all active NPCs with type, health and position. (CUMoreNpcMod)",
-                    ListCmd,
-                    null));
-
-            if (ConsoleScript.SearchExact("ecologystatus") == null)
-                ConsoleScript.Commands.Add(new Command(
-                    "ecologystatus",
-                    "Shows NPC ecology phase, timers, population and placement diagnostics. (CUMoreNpcMod)",
-                    EcologyStatusCmd,
-                    null));
-
-            if (ConsoleScript.SearchExact("companion") == null)
-                ConsoleScript.Commands.Add(new Command(
-                    "companion",
-                    "Companion emotion debug: companion [mood|trauma|affection <value>] [trigger comfort|hug|crisis|despair|intervene|mindwipe]. (CUMoreNpcMod)",
-                    CompanionCmd,
-                    null));
-
-            if (ConsoleScript.SearchExact("npcrename") == null)
-                ConsoleScript.Commands.Add(new Command(
-                    "npcrename",
-                    "Renames your nearest companion: npcrename <name...> (no argument or \"clear\" resets to default). (CUMoreNpcMod)",
-                    RenameCmd,
-                    null));
-
-            _registered = true;
-            Plugin.Log.LogInfo("[NpcCmd] Console commands registered: npcspawn / npcremove / npclist / ecologystatus / companion / npcrename");
+            if (ConsoleScript.SearchExact(name) == null)
+                ConsoleScript.Commands.Add(factory());
         }
         catch (Exception ex)
         {
-            Plugin.Log.LogWarning($"[NpcCmd] Register failed: {ex.Message}");
+            Plugin.Log.LogWarning($"[NpcCmd] Register \"{name}\" failed: {ex.Message}");
         }
     }
 
@@ -119,6 +137,54 @@ public static class NpcConsoleCommands
         if (spawned == 0)
             throw new Exception("Spawn failed (not spawn authority, or entity creation failed - check BepInEx log).");
         Echo($"Spawned {spawned}x \"{def.Key}\".");
+    }
+
+    // ─── companionarmed（生成持枪同伴，枪械 + 备用弹匣） ───
+
+    /// <summary>可选枪械（与游戏原生 Item.SetupItems 注册表一致）。</summary>
+    private static readonly string[] ArmedWeapons = { "rifle", "shotgun", "pistol", "makeshiftrifle" };
+
+    private static void ArmedCompanionCmd(string[] args)
+    {
+        var def = NpcFrameworkApi.Catalog.FirstOrDefault(d => d.Key.Equals("companion", StringComparison.OrdinalIgnoreCase))
+            ?? throw new Exception("Companion NPC definition not found.");
+
+        var weapon = "rifle";
+        if (args.Length > 1)
+        {
+            weapon = args[1].ToLowerInvariant();
+            if (!ArmedWeapons.Contains(weapon))
+                throw new Exception($"Unknown weapon \"{args[1]}\". Available: {string.Join(", ", ArmedWeapons)}");
+        }
+
+        var mags = 3;
+        if (args.Length > 2 && (!int.TryParse(args[2], out mags) || mags < 0 || mags > 10))
+            throw new Exception($"\"{args[2]}\" is not a valid reserve mag count! (0-10)");
+
+        Vector2? pos = null;
+        if (args.Length > 3)
+            pos = ParsePosition(args[3]);
+
+        // 记录生成前实例，生成后取差集定位新同伴
+        var before = NpcController.Instances.ToList();
+        if (NpcSpawnManager.SpawnOfType(def, 1, pos) == 0)
+            throw new Exception("Spawn failed (not spawn authority, or entity creation failed - check BepInEx log).");
+        var ctrl = NpcController.Instances.Except(before).FirstOrDefault()
+            ?? throw new Exception("Companion spawned but controller lookup failed (check BepInEx log).");
+
+        if (!NpcEquipment.EquipSpecific(ctrl.Body, weapon, NpcEquipment.Slot.Weapon))
+            throw new Exception($"Weapon \"{weapon}\" equip failed (Resources.Load returned null?).");
+
+        // 满弹匣 + 设置备用弹匣数（弹药模型：备用弹匣抽象计数，见 NpcCombatHandler §3.2）
+        var gun = ctrl.Body.GetItem(0)?.GetComponent<GunScript>();
+        if (gun != null)
+        {
+            gun.roundsInMag = gun.magCapacity;
+            gun.hasMag = true;
+        }
+        ctrl.Behavior?.RestoreAmmoState(mags, outOfAmmo: false);
+
+        Echo($"Spawned armed companion: weapon={weapon}, reserveMags={mags}.");
     }
 
     // ─── npcremove ───

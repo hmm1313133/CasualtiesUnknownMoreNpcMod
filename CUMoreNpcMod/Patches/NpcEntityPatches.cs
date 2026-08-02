@@ -40,13 +40,17 @@ public static class NpcEntityPatches
     public static class Body_Attack_Patch
     {
         [HarmonyPrefix]
-        public static void Prefix(Body __instance, out bool __state)
+        public static void Prefix(Body __instance, AttackInfo atk, out bool __state)
         {
-            __state = PlayerCamera.main != null
-                && __instance == PlayerCamera.main.body
+            var isPlayer = PlayerCamera.main != null && __instance == PlayerCamera.main.body;
+            var isNpc = NpcController.IsNpcBody(__instance);
+            __state = isPlayer
                 && __instance.conscious
                 && __instance.attackCooldown <= 0f
                 && NpcKrokMpCompat.IsSpawnAuthority();
+
+            if (isNpc)
+                Behavior.NpcCombatHandler.RecordNativeAttack(__instance, atk);
         }
 
         [HarmonyPostfix]

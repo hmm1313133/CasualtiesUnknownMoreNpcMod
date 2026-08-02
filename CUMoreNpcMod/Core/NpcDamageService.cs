@@ -33,9 +33,22 @@ namespace CUMoreNpcMod.Core
             public float Pain { get; }
         }
 
+        internal static bool ShouldBlockPlayerDamage(Body? attacker, Body? target)
+        {
+            if (Plugin.PlayerCompanionDamageEntry?.Value ?? true)
+                return false;
+            if (target == null || attacker == null || NpcController.IsNpcBody(attacker))
+                return false;
+
+            var controller = target.GetComponent<NpcController>();
+            return controller != null && controller.Definition.Faction == NpcFaction.Friendly;
+        }
+
         public static bool TryApplyMeleeHit(Body attacker, Body target, AttackInfo attack)
         {
             if (attacker == null || target == null || attack == null || !target.alive)
+                return false;
+            if (ShouldBlockPlayerDamage(attacker, target))
                 return false;
             if (!NpcKrokMpCompat.IsSpawnAuthority())
                 return false;
@@ -86,6 +99,10 @@ namespace CUMoreNpcMod.Core
                 if (!Utils.GetBody(hit.transform.gameObject, out var target)
                     || !NpcController.IsNpcBody(target))
                     continue;
+
+                var player = PlayerCamera.main != null ? PlayerCamera.main.body : null;
+                if (ShouldBlockPlayerDamage(player, target))
+                    return false;
 
                 var limb = fireInfo.forceHead ? target.limbs[0] : target.GetClosestLimb(hit.point);
                 if (limb == null)

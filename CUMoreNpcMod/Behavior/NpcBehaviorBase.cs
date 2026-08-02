@@ -39,6 +39,7 @@ public abstract class NpcBehaviorBase
     protected readonly NpcCombatHandler Combat;
     protected readonly NpcDialogueHandler Dialogue;
     protected readonly NpcPathFollower PathFollower;
+    private readonly NpcSelfTreatment _selfTreatment;
 
     // ─── 状态 ───
     public NpcState State { get; protected set; } = NpcState.Idle;
@@ -108,6 +109,7 @@ public abstract class NpcBehaviorBase
         Combat = new NpcCombatHandler(npcBody, def.AttackRange, def.AttackDamage);
         Dialogue = new NpcDialogueHandler(npcBody, def.Key);
         PathFollower = new NpcPathFollower(npcBody);
+        _selfTreatment = new NpcSelfTreatment(npcBody);
         _baseMaxSpeed = npcBody.maxSpeed;
         AnchorPoint = npcBody.transform.position;
         CurrentMoveTarget = AnchorPoint;
@@ -153,6 +155,7 @@ public abstract class NpcBehaviorBase
     /// </summary>
     public virtual void OnHit()
     {
+        _selfTreatment.OnHit();
         Dialogue.OnEvent("hit");
 
         // 被攻击时获取玩家位置
@@ -216,6 +219,14 @@ public abstract class NpcBehaviorBase
         Senses.Tick(dt);
         Combat.Tick(dt);
         Dialogue.Tick(dt);
+
+        // 仅在完全脱离战斗时自疗；仍有威胁记忆或处于追击/调查状态时不能原地施放。
+        if (_selfTreatment.Tick(dt, IsCombatEngaged))
+        {
+            HasMoveTarget = false;
+            NpcNativeSuppressor.SetCrouchRequested(NpcBody, false);
+            return;
+        }
 
         // 检测状态转换
         UpdateStateTransitions(dt);

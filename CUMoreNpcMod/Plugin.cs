@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using BepInEx;
 using BepInEx.Logging;
 using HarmonyLib;
@@ -19,12 +20,18 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string ModGuid = "com.cu.morenpcmod";
     public const string ModName = "Casualties: Unknown - More NPCs Mod";
-    public const string ModVersion = "0.7.1.0";
+    public const string ModVersion = "0.7.2.0";
 
     internal static ManualLogSource Log = null!;
 
     /// <summary>诊断日志开关配置项（设置菜单行内切换用，Awake 时绑定）。</summary>
     internal static BepInEx.Configuration.ConfigEntry<bool>? VerboseLogsEntry;
+
+    /// <summary>NPC 与玩家角色碰撞开关（设置菜单行内切换用，Awake 时绑定）。</summary>
+    internal static BepInEx.Configuration.ConfigEntry<bool>? NpcPlayerCollisionEntry;
+
+    /// <summary>玩家对友好同伴伤害开关（设置菜单行内切换用，Awake 时绑定）。</summary>
+    internal static BepInEx.Configuration.ConfigEntry<bool>? PlayerCompanionDamageEntry;
 
     private NpcFramework _framework = null!;
     private NpcDebugHotkeys _debugHotkeys = null!;
@@ -66,31 +73,41 @@ public sealed class Plugin : BaseUnityPlugin
             "仅昏迷的 NPC 可被查看健康菜单。");
         NpcWoundViewPatch.InventoryEnabledEntry = Config.Bind("General", "NpcInventoryView", true,
             "悬停 NPC 按 Tab 打开其背包（仅单机）。");
-        NpcWoundViewPatch.MaxDistanceEntry = Config.Bind("General", "NpcHealthViewMaxDistance", 6f,
+        NpcWoundViewPatch.MaxDistanceEntry = Config.Bind("General", "NpcHealthViewMaxDistance", 7f,
             "查看 NPC 健康菜单的最大距离。");
+        NpcPlayerCollisionEntry = Config.Bind("General", "NpcPlayerCollision", true,
+            "NPC 是否与玩家发生角色碰撞。关闭后玩家和 NPC 可以互相穿过。");
+        PlayerCompanionDamageEntry = Config.Bind("General", "PlayerCompanionDamage", true,
+            "玩家是否能伤害友好同伴。关闭后仍可正常伤害敌对 NPC。");
 
         // 设置设置菜单（默认 F3，菜单内可改键）
         NpcSettingMenu.Init(Config.Bind("General", "SettingMenuKey", KeyCode.F3,
             "打开 NPC 设置设置菜单的热键（游戏内菜单里也可以改）。"));
 
+        var harmony = new Harmony(ModGuid);
+        NpcSpawnManager.SetLog(Logger);
+        PatchTypesIndividually(harmony);
+
         try
         {
-            var harmony = new Harmony(ModGuid);
-            NpcSpawnManager.SetLog(Logger);
-            harmony.PatchAll();
-
             // KrokMP 客户端补丁（仅KrokMP可用时手动打，接收编码名字同步的皮肤元数据）
             Patches.NpcKrokMpClientPatches.Apply(harmony);
+        }
+        catch (Exception ex)
+        {
+            Log.LogError($"KrokMP patching failed: {ex}");
+        }
 
+        try
+        {
             // 控制台命令兜底注册：正常走 ConsoleScript.RegisterAllCommands 的 Postfix；
-            // 仅当原生命令已注册（Commands 非空，如热重载场景）才在此直接注册，
-            // 绝不抢先写入——否则 ConsoleScript.Start:148 会跳过全部原生命令注册。
+            // 仅当原生命令已注册（Commands 非空，如热重载场景）才在此直接注册。
             if (ConsoleScript.Commands.Count > 0)
                 NpcConsoleCommands.Register();
         }
         catch (Exception ex)
         {
-            Log.LogError($"PatchAll() threw: {ex}");
+            Log.LogError($"Console command registration failed: {ex}");
         }
 
         Log.LogInfo($"{ModName} v{ModVersion} loaded. Enabled={_framework.EffectiveMode != NpcFeatureMode.Disabled}, KrokMP={_framework.KrokMpDetected}");
@@ -101,6 +118,32 @@ public sealed class Plugin : BaseUnityPlugin
 
         SceneManager.sceneLoaded += OnSceneLoaded;
         SceneManager.sceneUnloaded += OnSceneUnloaded;
+    }
+
+    private static void PatchTypesIndividually(Harmony harmony)
+    {
+        var assembly = Assembly.GetExecutingAssembly();
+        var patched = 0;
+        var failed = 0;
+
+        foreach (var type in assembly.GetTypes())
+        {
+            if (type.GetCustomAttributes(typeof(HarmonyPatch), inherit: false).Length == 0)
+                continue;
+
+            try
+            {
+                harmony.CreateClassProcessor(type).Patch();
+                patched++;
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                Log.LogError($"Harmony patch type failed: {type.FullName}: {ex}");
+            }
+        }
+
+        Log.LogInfo($"Harmony patch types installed: {patched}, failed: {failed}");
     }
 
     /// <summary>RegenerateWorld 协程开始时冻结生态，并要求观察完整生成周期后再就绪。</summary>

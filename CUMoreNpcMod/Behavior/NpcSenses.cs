@@ -285,6 +285,7 @@ public sealed class NpcCombatHandler
     private float _recoil;                 // 连续射击后坐递增
     private bool _outOfAmmo;               // 弹尽 -> 永久近战
 
+    public const float ShootRange = 18f;
     private const float ShootInterval = 0.3f;     // 单发间隔
     private const float ReloadTime = 2.5f;        // 换弹窗口（留给玩家的反制时机）
     private const float SelfMuzzleOffset = 1.2f;  // 枪口前移到自身碰撞体外（半宽0.9）
@@ -311,7 +312,7 @@ public sealed class NpcCombatHandler
         _outOfAmmo = outOfAmmo;
     }
 
-    public bool CanAttack => _cooldownTimer <= 0f;
+    public bool CanAttack => _cooldownTimer <= 0f && _npcBody.attackCooldown <= 0f;
 
     /// <summary>攻击范围（供行为层射程判定）</summary>
     public float AttackRange => _attackRange;
@@ -407,7 +408,10 @@ public sealed class NpcCombatHandler
         }
 
         // ── 精度模型（§3.2）：散布随 距离↑/目标移速↑/自身移动↑/连射后坐↑ 增大 ──
-        var muzzle = (Vector2)_npcBody.limbs[1].transform.position; // 胸口
+        if (_npcBody.limbs == null || _npcBody.limbs.Length == 0) return false;
+        var muzzleLimb = _npcBody.limbs.Length > 1 ? _npcBody.limbs[1] : _npcBody.limbs[0];
+        if (muzzleLimb == null) return false;
+        var muzzle = (Vector2)muzzleLimb.transform.position; // 优先胸口，异常体型回退首个肢体
         var toTarget = targetPos - muzzle;
         var dist = toTarget.magnitude;
         if (dist < 0.1f) return false;
@@ -420,6 +424,11 @@ public sealed class NpcCombatHandler
 
         // 枪口前移出自身碰撞体（碰撞体半宽0.9）
         var firePos = muzzle + dirNorm * SelfMuzzleOffset;
+
+        // 友好 NPC 使用实际散布方向做开火前检查。玩家或其他友好 NPC 位于弹道上时
+        // 暂停本次射击且不消耗弹药；敌对 NPC/动物先被命中时则可安全开火。
+        if (!HasSafeFriendlyLineOfFire(firePos, dir))
+            return true;
 
         // ── 发射 ──
         gun.roundsInMag--;
@@ -469,6 +478,32 @@ public sealed class NpcCombatHandler
         return true;
     }
 
+    private bool HasSafeFriendlyLineOfFire(Vector2 origin, Vector2 direction)
+    {
+        var shooter = _npcBody.GetComponent<NpcController>();
+        if (shooter == null || shooter.Definition.Faction != NpcFaction.Friendly)
+            return true;
+
+        foreach (var hit in Physics2D.RaycastAll(origin, direction, 200f,
+                     LayerMask.GetMask("Ground", "Body", "Limb", "Descriptor")))
+        {
+            if (hit.transform == _npcBody.transform) continue;
+            if (hit.collider != null && hit.collider.gameObject.layer == 6)
+                return true;
+
+            if (Utils.GetBody(hit.transform.gameObject, out var body) && body != _npcBody)
+            {
+                var targetNpc = body.GetComponent<NpcController>();
+                return targetNpc != null && targetNpc.Definition.Faction == NpcFaction.Hostile;
+            }
+
+            // 动物或其他可命中的实体位于友军之前，子弹不会继续伤到后方玩家。
+            if (hit.transform.GetComponentInParent<BuildingEntity>() is { animal: true })
+                return true;
+        }
+        return true;
+    }
+
     private Body? FindShotTarget(Vector2 origin, Vector2 direction)
     {
         foreach (var hit in Physics2D.RaycastAll(origin, direction, 200f,
@@ -485,11 +520,18 @@ public sealed class NpcCombatHandler
     /// <summary>清零换弹开始事件（行为层播完台词后调用）。</summary>
     public void ClearReloadStarted() => ReloadStarted = false;
 
+    private static Body? _recordingBody;
+    private static AttackInfo? _recordedAttack;
+
+    public static void RecordNativeAttack(Body body, AttackInfo attack)
+    {
+        if (body == _recordingBody)
+            _recordedAttack = attack;
+    }
+
     /// <summary>
-    /// 尝试攻击目标Body。如果目标在攻击范围内且冷却完成，调用原生Attack()。
-    /// 
-    /// 原生Attack()只检测BlockGround和BuildingEntity碰撞，不检测Body limb。
-    /// 因此NPC攻击玩家时，原生Attack负责动画/音效/朝向，伤害由本方法直接施加到玩家limb。
+    /// 使用游戏原生手持物品入口发起攻击。近战武器的 AttackInfo 由 ItemInfo.useAction
+    /// 在 Body.UseItemInHand 中生成；徒手时才使用 NPC 目录基础伤害。
     /// </summary>
     public bool TryAttack(Body target)
     {
@@ -503,41 +545,17 @@ public sealed class NpcCombatHandler
         var clampedY = Mathf.Clamp(target.transform.position.y, npcPos.y - 1.5f, npcPos.y + 1.5f);
         _npcBody.targetLookPos = new Vector3(target.transform.position.x, clampedY, 0f);
 
-        _cooldownTimer = _attackCooldown;
+        var damageBefore = NpcDamageBridge.CaptureNativeDamage(target);
+        var atk = TryUseHeldMeleeWeapon() ?? CreateUnarmedAttack();
+        if (atk.unarmed)
+            RunNativeAttack(atk);
 
-        // 使用原生Attack() - 播放动画/音效/朝向/击中方块
-        var atk = new AttackInfo
-        {
-            damage = _attackDamage,
-            structuralDamage = _attackDamage * 0.6f,
-            distance = _attackRange + 1f,
-            knockBack = 200f,
-            cooldown = 0.3f,
-            attackAnim = Resources.Load<GameObject>("ClawAnim"),
-            staminaUse = 1f,
-            piercing = false,
-            swingSounds = new[] { "BSSwing1", "BSSwing2", "BSSwing3", "BSSwing4" },
-            volume = 0.3f,
-            rotateAmount = 11.5f,
-            unarmed = true,
-        };
+        _cooldownTimer = atk.unarmed ? _attackCooldown : 0f;
 
-        if (!NpcKrokMpCompat.IsDedicatedServer)
-        {
-            try
-            {
-                _npcBody.Attack(atk, 0);
-            }
-            catch (System.Exception ex)
-            {
-                Plugin.Log.LogWarning($"[NpcCombat] Attack anim failed: {ex.Message}");
-            }
-        }
-
-        // NPC 攻击由服务器或单机权威端通过桥接结算一次；纯客户端不会写生命字段。
         try
         {
-            NpcDamageBridge.TryApplyMeleeHit(_npcBody, target, atk);
+            if (!NpcDamageBridge.CompleteNativeDamage(_npcBody, target, damageBefore, "melee"))
+                NpcDamageBridge.TryApplyMeleeHit(_npcBody, target, atk);
         }
         catch (System.Exception ex)
         {
@@ -547,10 +565,65 @@ public sealed class NpcCombatHandler
         return true;
     }
 
+    private AttackInfo? TryUseHeldMeleeWeapon()
+    {
+        if (!_npcBody.HoldingItem(0)) return null;
+        var item = _npcBody.GetItem(0);
+        if (item == null || item.GetComponent<GunScript>() != null || item.Stats == null
+            || !item.Stats.usable || !item.Stats.usableWithLMB)
+            return null;
+
+        _npcBody.handSlot = 0;
+        _recordingBody = _npcBody;
+        _recordedAttack = null;
+        try
+        {
+            _npcBody.UseItemInHand();
+            return _recordedAttack;
+        }
+        catch (System.Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcCombat] Native held-item attack failed: {ex.Message}");
+            return null;
+        }
+        finally
+        {
+            _recordingBody = null;
+        }
+    }
+
+    private void RunNativeAttack(AttackInfo attack)
+    {
+        if (NpcKrokMpCompat.IsDedicatedServer) return;
+        try
+        {
+            _npcBody.Attack(attack, 0);
+        }
+        catch (System.Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcCombat] Attack anim failed: {ex.Message}");
+        }
+    }
+
+    private AttackInfo CreateUnarmedAttack() => new()
+    {
+        damage = _attackDamage,
+        structuralDamage = _attackDamage * 0.6f,
+        distance = _attackRange + 1f,
+        knockBack = 200f,
+        cooldown = 0.3f,
+        attackAnim = Resources.Load<GameObject>("ClawAnim"),
+        staminaUse = 1f,
+        piercing = false,
+        swingSounds = new[] { "BSSwing1", "BSSwing2", "BSSwing3", "BSSwing4" },
+        volume = 0.3f,
+        rotateAmount = 11.5f,
+        unarmed = true,
+    };
+
     /// <summary>
-    /// 尝试近战攻击动物目标（蜘蛛/水晶怪等 BuildingEntity.animal）。
-    /// 复用原生 Attack() 的动画/音效/朝向，伤害走 NpcTargeting.DamageAnimal
-    /// （扣 health + AnimalHit，与 TurretScript.Shoot 动物分支同模式）。
+    /// 尝试近战攻击动物目标。Body.Attack 原生支持 BuildingEntity.animal；
+    /// 仅在专服或原生射线未结算时使用等价桥接。
     /// </summary>
     public bool TryAttackAnimal(BuildingEntity animal)
     {
@@ -564,51 +637,41 @@ public sealed class NpcCombatHandler
         var clampedY = Mathf.Clamp(animal.transform.position.y, npcPos.y - 1.5f, npcPos.y + 1.5f);
         _npcBody.targetLookPos = new Vector3(animal.transform.position.x, clampedY, 0f);
 
-        _cooldownTimer = _attackCooldown;
+        var healthBefore = animal.health;
+        var atk = TryUseHeldMeleeWeapon() ?? CreateUnarmedAttack();
+        if (atk.unarmed)
+            RunNativeAttack(atk);
+        _cooldownTimer = atk.unarmed ? _attackCooldown : 0f;
 
-        var atk = new AttackInfo
+        if (NpcKrokMpCompat.IsDedicatedServer || Mathf.Approximately(healthBefore, animal.health))
         {
-            damage = _attackDamage,
-            structuralDamage = _attackDamage * 0.6f,
-            distance = _attackRange + 1f,
-            knockBack = 200f,
-            cooldown = 0.3f,
-            attackAnim = Resources.Load<GameObject>("ClawAnim"),
-            staminaUse = 1f,
-            piercing = false,
-            swingSounds = new[] { "BSSwing1", "BSSwing2", "BSSwing3", "BSSwing4" },
-            volume = 0.3f,
-            rotateAmount = 11.5f,
-            unarmed = true,
-        };
-
-        if (!NpcKrokMpCompat.IsDedicatedServer)
-        {
+            Patches.NpcNativeSuppressor.BeginNpcAttack();
             try
             {
-                _npcBody.Attack(atk, 0);
+                NpcTargeting.DamageAnimal(animal, atk.damage * CalculateAttackPower(atk),
+                    (Vector2)animal.transform.position);
             }
             catch (System.Exception ex)
             {
-                Plugin.Log.LogWarning($"[NpcCombat] Attack anim failed: {ex.Message}");
+                Plugin.Log.LogWarning($"[NpcCombat] DamageAnimal failed: {ex.Message}");
+            }
+            finally
+            {
+                Patches.NpcNativeSuppressor.EndNpcAttack();
             }
         }
 
-        Patches.NpcNativeSuppressor.BeginNpcAttack();
-        try
-        {
-            NpcTargeting.DamageAnimal(animal, _attackDamage, (Vector2)animal.transform.position);
-        }
-        catch (System.Exception ex)
-        {
-            Plugin.Log.LogWarning($"[NpcCombat] DamageAnimal failed: {ex.Message}");
-        }
-        finally
-        {
-            Patches.NpcNativeSuppressor.EndNpcAttack();
-        }
-
         return true;
+    }
+
+    private float CalculateAttackPower(AttackInfo attack)
+    {
+        var power = 1f;
+        if (attack.physicalSwing && _npcBody.slots != null && _npcBody.slots.Length > 0)
+            power = _npcBody.slots[0].armPowerMult * (1f + _npcBody.skills.STRFrom10 * 0.0334f);
+        if (attack.unarmed)
+            power *= _npcBody.clawDamageCurve.Evaluate(_npcBody.clawHealth);
+        return Mathf.Max(0f, power);
     }
 
 

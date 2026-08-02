@@ -163,6 +163,29 @@ public sealed class NpcController : MonoBehaviour
 
     private static Body? GetPlayerBody() => PlayerCamera.main != null ? PlayerCamera.main.body : null;
 
+    /// <summary>立即将当前玩家碰撞设置应用到所有在场 NPC。</summary>
+    internal static void ApplyPlayerCollisionSetting()
+    {
+        var player = GetPlayerBody();
+        if (player == null || player.col == null) return;
+
+        var collisionEnabled = Plugin.NpcPlayerCollisionEntry?.Value ?? true;
+        for (var i = 0; i < _instances.Count; i++)
+        {
+            var npc = _instances[i];
+            if (npc == null || npc.Body == null || npc.Body.col == null) continue;
+            Physics2D.IgnoreCollision(player.col, npc.Body.col, !collisionEnabled);
+        }
+    }
+
+    private void ApplyPlayerCollisionSettingToSelf()
+    {
+        var player = GetPlayerBody();
+        if (player == null || player.col == null || Body == null || Body.col == null) return;
+        var collisionEnabled = Plugin.NpcPlayerCollisionEntry?.Value ?? true;
+        Physics2D.IgnoreCollision(player.col, Body.col, !collisionEnabled);
+    }
+
     // ─── 实例 ───
     public NpcDefinition Definition { get; private set; } = null!;
     public Body Body { get; private set; } = null!;
@@ -294,6 +317,7 @@ public sealed class NpcController : MonoBehaviour
         Behavior.OnSpawn();
         _wasAlive = body.alive;
         _instances.Add(this);
+        ApplyPlayerCollisionSettingToSelf();
         EcologyEventBus.PublishSpawned(this);
     }
 

@@ -13,9 +13,10 @@ namespace CUMoreNpcMod.Behavior;
 /// </summary>
 public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
 {
-    private const float FollowDist = 5f;
-    private const float StopDist = 2.5f;
-    private const float ChaseGiveUpDist = 15f;
+    private const float FollowDist = 15f;
+
+    private const float StopDist = 7f;
+    private const float ChaseGiveUpDist = 30f;
 
     /// <summary>分级追赶/离屏传送模块（§5.6）</summary>
     private readonly NpcCatchUp _catchUp;
@@ -32,7 +33,7 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
     private const float FirstAidChannelTime = 2.5f;
     private const float FirstAidRetryCooldown = 4f;
     private const float FirstAidInterruptedCooldown = 8f;
-    private const float FirstAidMinBleed = 1f;
+    private const float FirstAidMinBleed = 0.02f;
     private const float FirstAidMinSkinDamage = 2f;
     private const float BandageDosePerWrap = 1f / 12f;
 
@@ -588,7 +589,15 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
         if (player == null || !player.alive) return false;
         if (!player.HoldingItem(player.handSlot)) return false;
 
-        var slot = !NpcBody.HoldingItem(1) ? 1 : (!NpcBody.HoldingItem(2) ? 2 : -1);
+        var item = player.GetItem(player.handSlot);
+        if (item == null) return false;
+
+        // 游戏原生 Body.UseItemInHand 从 handSlot 读取物品；枪和 tool 类近战武器必须进主手。
+        var isWeapon = item.GetComponent<GunScript>() != null
+            || (item.Stats != null && item.Stats.category == "tool" && item.Stats.usableWithLMB);
+        var slot = isWeapon
+            ? 0
+            : (!NpcBody.HoldingItem(1) ? 1 : (!NpcBody.HoldingItem(2) ? 2 : -1));
         if (slot < 0)
         {
             // 负重提示（§6.3）：工具槽满时 bark
@@ -596,10 +605,28 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
             return false;
         }
 
-        var item = player.GetItem(player.handSlot);
-        if (item == null) return false;
+        Item? oldItem = null;
+        if (isWeapon && NpcBody.HoldingItem(0))
+        {
+            // 事务式替换：新枪接收失败时恢复伙伴原主手，成功后才销毁旧物品。
+            oldItem = NpcBody.GetItem(0);
+            NpcBody.DropItem(0);
+        }
 
         NpcBody.PickUpItem(item, slot, force: true);
+        if (NpcBody.GetItem(slot) != item)
+        {
+            if (oldItem != null)
+                NpcBody.PickUpItem(oldItem, 0, force: true);
+            return false;
+        }
+
+        if (isWeapon)
+        {
+            NpcBody.handSlot = 0;
+            if (oldItem != null)
+                UnityEngine.Object.Destroy(oldItem.gameObject);
+        }
         Emotion.Notify(EmotionEventKind.GivenItem);
 
         // 智能接取（§6.3）：给予绷带/药物时 bark 确认当前库存（信息透明化）
@@ -1343,14 +1370,25 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
         }
 
         FaceTarget(target.Position);
-        if (dist > Definition.AttackRange)
+        var hasGun = Combat.HasUsableGun();
+        var combatRange = hasGun ? NpcCombatHandler.ShootRange : Definition.AttackRange;
+        if (hasGun && dist <= NpcCombatHandler.ShootRange)
+        {
+            HasMoveTarget = false;
+            if (target.TargetBody != null)
+                Combat.TryShoot(target.Position);
+            else if (target.Animal != null)
+                Combat.TryShoot(target.Position);
+        }
+        else if (dist > combatRange)
         {
             SetMoveTarget(target.Position);
         }
         else
         {
             HasMoveTarget = false;
-            // AttackDamage 12（目录值）近战迎击；动物/敌对NPC 分流
+            // 有枪但目标进入近身距离时切换到原生武器近战；无枪使用徒手。
+            // 动物/敌对NPC 分流
             // P4-1：命中后检查目标死亡（动物 health<0.5 / NPC alive==false，与感知过滤同阈值）
             if (target.Animal != null)
             {
@@ -1448,7 +1486,7 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
         foreach (var limb in player.limbs)
         {
             if (limb == null || limb.dismembered) continue;
-            if (limb.infected)
+            if (limb.infected && limb.disinfectionTime <= 0f)
                 return limb;
         }
         return null;
@@ -1472,7 +1510,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
     {
         foreach (var item in NpcBody.GetAllItemsThorough())
         {
-            if (item == null || !item.TryGetComponent<WaterContainerItem>(out var fluid) || fluid.stack == null)
+            if (item == null || !item.TryGetComponent<WaterContainerItem>(out var fluid) ||
+                fluid.stack == null || fluid.stack.Count != 1 || fluid.stack[0].liquidId != "disinfectant")
                 continue;
             if (fluid.AmountOf("disinfectant") >= DisinfectDoseMl)
                 return fluid;

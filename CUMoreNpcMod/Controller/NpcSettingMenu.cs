@@ -532,6 +532,11 @@ public static class NpcSettingMenu
         AddToggleRow(I18n.Tr("npc.setting.healthview"), Patches.NpcWoundViewPatch.EnabledEntry, true);
         AddToggleRow(I18n.Tr("npc.setting.healthview_uncon_only"), Patches.NpcWoundViewPatch.UnconsciousOnlyEntry, true);
         AddToggleRow(I18n.Tr("npc.setting.inventoryview"), Patches.NpcWoundViewPatch.InventoryEnabledEntry, true);
+        if (Plugin.NpcPlayerCollisionEntry != null)
+            AddToggleRow(I18n.Tr("npc.setting.player_collision"), Plugin.NpcPlayerCollisionEntry, true,
+                _ => NpcController.ApplyPlayerCollisionSetting());
+        if (Plugin.PlayerCompanionDamageEntry != null)
+            AddToggleRow(I18n.Tr("npc.setting.player_companion_damage"), Plugin.PlayerCompanionDamageEntry, true);
         AddFloatStepperRow(I18n.Tr("npc.setting.healthview_dist"), Patches.NpcWoundViewPatch.MaxDistanceEntry, 2f, 20f, "m");
         AddVerboseLogsRow();
         AddKeybindRow();

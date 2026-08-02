@@ -373,15 +373,14 @@ public static class NpcNativeSuppressor
             {
                 if (instruction.Calls(getRunSettingBool))
                 {
-                    // 保留原生压栈的设置键，再追加当前Body供辅助方法判断归属。
-                    yield return instruction;
+                    // 设置键 string 已在栈上；追加当前 Body 后用辅助方法整体替换原调用，
+                    // 辅助方法签名 (string, Body) 与原调用 (string) 的栈布局保持兼容。
                     yield return new CodeInstruction(OpCodes.Ldarg_0);
-                    yield return new CodeInstruction(OpCodes.Call, getBrainDamageFx);
+                    instruction.opcode = OpCodes.Call;
+                    instruction.operand = getBrainDamageFx;
                 }
-                else
-                {
-                    yield return instruction;
-                }
+
+                yield return instruction;
             }
         }
 
@@ -439,19 +438,10 @@ public static class NpcNativeSuppressor
     {
         public static IEnumerable<MethodBase> TargetMethods()
         {
+            // 只补丁普通入口方法。协程 MoveNext 的 arg0 是状态机实例，追加后会破坏原调用栈，
+            // 导致 Harmony 生成无效 IL，并使整个 PatchAll 提前中断。
             yield return AccessTools.Method(typeof(Vomiter), nameof(Vomiter.Vomit));
             yield return AccessTools.Method(typeof(Vomiter), nameof(Vomiter.VomitBlood));
-
-            foreach (var nestedType in typeof(Vomiter).GetNestedTypes(BindingFlags.NonPublic))
-            {
-                if (!nestedType.Name.StartsWith("<DoVomit>", System.StringComparison.Ordinal)
-                    && !nestedType.Name.StartsWith("<DoBloodVomit>", System.StringComparison.Ordinal))
-                    continue;
-
-                var moveNext = AccessTools.Method(nestedType, "MoveNext");
-                if (moveNext != null)
-                    yield return moveNext;
-            }
         }
 
         [HarmonyTranspiler]

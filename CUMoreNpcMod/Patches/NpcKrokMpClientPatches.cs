@@ -62,6 +62,7 @@ public static class NpcKrokMpClientPatches
                 meleePrefix.priority = Priority.First;
                 var observePrefix = new HarmonyMethod(typeof(NpcKrokMpClientPatches).GetMethod(
                     nameof(ServerMeleeDamagePrefix), BindingFlags.NonPublic | BindingFlags.Static));
+                observePrefix.priority = Priority.First;
                 var meleePostfix = new HarmonyMethod(typeof(NpcKrokMpClientPatches).GetMethod(
                     nameof(ServerMeleeDamagePostfix), BindingFlags.NonPublic | BindingFlags.Static));
                 harmony.Patch(NpcKrokMpCompat.ServerMeleeDamageMethod, prefix: meleePrefix, postfix: meleePostfix);
@@ -131,9 +132,16 @@ public static class NpcKrokMpClientPatches
 
     // KrokMP 的远程玩家近战在私有服务器接收器中直接调用 DoPVPMeleeDamage。
     // 这里只保存前态并观察其已完成的权威写入；MedicalSync 已由 KrokMP 在调用方排队。
-    private static void ServerMeleeDamagePrefix(Limb target, out NpcDamageBridge.DamageStamp __state)
+    private static bool ServerMeleeDamagePrefix(Body attacker, Limb target,
+        ref float __result, ref Vector2 __5, out NpcDamageBridge.DamageStamp __state)
     {
         __state = NpcDamageBridge.CaptureNativeDamage(target != null ? target.body : null);
+        if (!NpcDamageBridge.ShouldBlockPlayerDamage(attacker, target != null ? target.body : null))
+            return true;
+
+        __result = 0f;
+        __5 = Vector2.zero;
+        return false;
     }
 
     private static void ServerMeleeDamagePostfix(Body attacker, Limb target, NpcDamageBridge.DamageStamp __state)

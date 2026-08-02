@@ -1,4 +1,4 @@
-Version: 0.7.1.0
+Version: 0.7.2.0
 Author: hmm1313133
 Mod GUID: com.cu.morenpcmod
 
@@ -8,7 +8,7 @@ Mod GUID: com.cu.morenpcmod
 
   /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\
 
-   This is an EARLY PREVIEW release (v0.7.1.0).
+   This is an EARLY PREVIEW release (v0.7.2.0).
 
    - It is a work-in-progress build, NOT a finished product.
    - You WILL encounter bugs, glitches, and rough edges.
@@ -63,6 +63,10 @@ Armed enemies that spawn in the world and hunt you down.
 - **Alert broadcast**: When one Raider spots you, nearby Raiders are alerted
   to your position. Engage quietly or prepare to fight multiple enemies.
 - **Animal retaliation**: Will shoot hostile animals that enter their range.
+- **Depth-scaled gear**: Weapons, helmets, and body armor improve with
+  underground depth - surface Raiders carry makeshift pistols and helmets;
+  deep Raiders wield rifles, riot helmets, and trauma rigs. They also carry
+  bandages and medical supplies for self-treatment.
 
 ------------------------------------------------------------
 COMPANION (Friendly)
@@ -78,8 +82,14 @@ A friendly NPC that follows you and watches your back.
   bandage mechanics - stops bleeding, relieves pain, heals bones, reduces
   dislocations. Now also handles splints and disinfectant. Consumes item
   condition just like the player would.
-- **Self-defense**: Engages threats in melee range. Falls back behind you
-  when badly hurt.
+- **Self-treatment**: When out of combat, Companions (and Raiders) treat their
+  own wounds - bandaging bleeding, splinting fractures, disinfecting
+  infections, and saline infusion for blood loss. Uses items from their
+  inventory. Interrupted immediately if attacked.
+- **Self-defense**: Engages threats in melee range, or at range (18 tiles)
+  if equipped with a gun. Falls back behind you when badly hurt.
+  Companions hold fire if the player or another friendly NPC is in the line
+  of fire.
 - **Catch-up**: If you get too far ahead, the Companion sprints to catch up
   (1.6x speed). If you're way out of range and off-screen, it safely
   teleports nearby so you're never permanently separated.
@@ -224,6 +234,8 @@ no restart needed.
   spawn position (near player or at crosshair).
 - **NPC Management**: Clear all NPCs, clear corpses only, or remove
   individual NPCs from a live list showing combat readiness and distance.
+- **Other**: NPC-Player collision toggle, player damage to Companions
+  toggle, NPC health view, unconscious-only, inventory view, max distance.
 - **Ecology Status**: Real-time display of ecology phase, Raider target vs
   actual count, pending spawns, current layer, grace/maintenance timers.
 
@@ -239,6 +251,8 @@ Open the game console with ` (backtick):
 | npcspawn [type] [count] [position]   | Spawn NPCs (position: cursor/player/random/x,y)    |
 | npcremove [type|all] [count]         | Remove NPCs (nearest first)                        |
 | npclist                              | List all active NPCs                               |
+| companionarmed [weapon] [mags] [pos] | Spawn a companion with a gun and reserve mags       |
+| npcrename [name]                     | Rename your nearest companion                      |
 | npcemotion <sub> [args]              | Companion emotion debug: mood/trauma/affection     |
 |                                      |   set, or trigger: comfort/hug/crisis/despair/     |
 |                                      |   intervene/mindwipe                               |
@@ -252,6 +266,7 @@ Config file: BepInEx/config/com.cu.morenpcmod.cfg
 Key settings: EnableMod, FeatureMode (World/Event/Both/Off), MaxConcurrentNpcs,
 WorldSpawn min/max, EventSpawn min/max, SpawnCheckInterval, NpcHealthView,
 NpcHealthViewUnconsciousOnly, NpcInventoryView, NpcHealthViewMaxDistance,
+NpcPlayerCollision, PlayerCompanionDamage,
 CompatibilityMode (AutoSafe/ForceEnable/Disable for KrokMP), VerboseNpcLogs.
 
 Per-NPC-type entries for Enabled, SpawnWeight, MinCount, MaxCount.
@@ -307,7 +322,7 @@ INSTALLATION
 ===========================================================
 
 1. Install BepInEx 5.x if not already installed.
-2. Download CUMoreNpcMod_v0.7.1.0.zip
+2. Download CUMoreNpcMod_v0.7.2.0.zip
 3. Extract into BepInEx/plugins/CUMoreNpcMod/
    BepInEx/
    └── plugins/
@@ -333,6 +348,62 @@ Enable Debug > VerboseNpcLogs or press F10 in-game for detailed diagnostics.
 ===========================================================
 CHANGELOG
 ===========================================================
+
+v0.7.2.0 (2026-08-02)
+---------------------
+Companion gun combat, NPC self-treatment, and quality-of-life toggles.
+
+NEW: Companion Gun Combat
+- Companions with a gun now engage enemies at range (18 tiles) instead of
+  only melee. They fire in bursts and switch to melee when targets close in.
+- Friendly-fire safety: Companions hold fire if the player or another
+  friendly NPC is in the line of fire.
+- Companion follow distance widened (Follow 15, Stop 7, Give-up 30) to
+  support ranged engagement without crowding the player.
+
+NEW: NPC Self-Treatment
+- Both Raiders and Companions now treat their own wounds when out of combat:
+  bandaging bleeding, splinting fractures, disinfecting infections, and
+  saline infusion for severe blood loss. Uses items from their own inventory.
+- Interrupted immediately if attacked or a threat appears.
+
+NEW: Player Interaction Toggles (F3 menu)
+- "NPC-Player Collision": toggle physical collision between NPCs and the
+  player. Off = walk through each other.
+- "Player Damage to Companions": toggle whether the player can damage
+  friendly Companions. Off = Companions are immune to player damage (enemy
+  NPCs still take full damage).
+
+NEW: Raider Equipment Overhaul
+- Weapons, helmets, and body armor now scale with underground depth:
+  surface Raiders carry makeshift pistols/helmets; deep Raiders get rifles,
+  riot helmets, and trauma rigs. Durability also improves with depth.
+- Raiders now carry bandages and (at deeper layers) splints and saline,
+  enabling their self-treatment behavior.
+
+IMPROVED
+- Companion first-aid: detects minor bleeding (threshold 0.02 instead of
+  1.0); disinfectant now validated by liquid ID to avoid using wrong fluids.
+- Companion item receiving: weapons (guns/tools) go to the main hand slot
+  with transactional swap; other items go to utility slots as before.
+- Harmony patching refactored to per-type installation -- one patch failure
+  no longer blocks all others. Fixed a Vomiter transpiler that was targeting
+  coroutine MoveNext and generating invalid IL.
+- Wound view now available to dedicated server host (was blocked when any
+  network session was running). NPC inventory shares hover target with the
+  command menu instead of a separate raycast query.
+- NPC gunfire muzzle position now null-safe (falls back to first limb if
+  chest limb is missing).
+- Animal melee: respects native attackCooldown; damage now scales with arm
+  power and STR skill for weapon swings, claw curve for unarmed.
+- New console command: companionarmed [weapon] [mags] [position] -- spawns
+  a Companion with a gun and reserve magazines. Also added npcrename.
+- Traders are now skipped in NPC senses (NPCs won't target or aggro on
+  traders).
+- NPC impact feedback sounds suppressed (bandage/spray/etc. sounds no longer
+  play at wrong positions for NPC actions).
+- NPC wound view limb icon rendering fixed (icons now correctly reflect the
+  viewed NPC's limb states).
 
 v0.7.1.0 (2026-07-30)
 ---------------------

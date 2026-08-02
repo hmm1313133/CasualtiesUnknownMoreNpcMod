@@ -9,9 +9,8 @@ namespace CUMoreNpcMod.Core;
 ///
 /// - 数据源：游戏原生 ItemLootPool.AllItemsFromPool（medical/drug/utility 等分类，
 ///   安全 API，分类缺失返回 null；禁用 RandomFromPool——缺分类会抛 KeyNotFoundException）
-/// - Hostile（Raider 类）：武器按层深阶梯（0-1层无枪 / 2层40% makeshiftrifle·pistol /
-///   3层70% pistol·shotgun / 4+层100% rifle·shotgun），耐久度浅层0.3-0.7深层0.6-1.0，
-///   深层 25% 概率携带 drug 池物品
+/// - Hostile（Raider 类）：武器、防护装备和耐久度均随 biomeDepth 提升；深层更高概率使用 rifle、riothelmet、traumarig，
+///   并保留深层药品和医疗物资生成
 /// - Friendly（Companion 类）：medical 池 2-3 件保底≥1 bandage，50% 一件 utility
 /// - Neutral：30% 一件 utility + 30% 一件 medical
 /// - 所有 NPC 保底攀爬爪（移动系统依赖）
@@ -104,43 +103,113 @@ public static class NpcEquipment
     // ─── 阵营规则 ───
 
     /// <summary>
-    /// Hostile（Raider 类）：武器按层深阶梯 + 深层 drug 池。
+    /// Hostile（Raider 类）：层深同时影响武器、头部防护、躯干防护和装备耐久。
+    /// 物品 ID 与游戏原生 Item.SetupItems 注册表一致：rifle/shotgun、riothelmet、traumarig 等。
     /// </summary>
     private static void EquipHostile(Body body, int depth)
     {
-        // 武器阶梯（设计文档 §2.3）
-        string[]? weaponPool = null;
+        // 武器质量和持枪率随层深提升。正式 rifle 是当前原生枪械中最高档位。
+        string[] weaponPool;
         var weaponChance = 0f;
         switch (depth)
         {
-            case <= 1:
-                break; // 无枪，留空
+            case <= 0:
+                weaponPool = new[] { "pistol", "makeshiftrifle" };
+                weaponChance = 0.2f;
+                break;
+            case 1:
+                weaponPool = new[] { "pistol", "makeshiftrifle" };
+                weaponChance = 0.35f;
+                break;
             case 2:
-                weaponPool = new[] { "makeshiftrifle", "pistol" };
-                weaponChance = 0.4f;
+                weaponPool = new[] { "pistol", "makeshiftrifle", "shotgun" };
+                weaponChance = 0.55f;
                 break;
             case 3:
-                weaponPool = new[] { "pistol", "shotgun" };
-                weaponChance = 0.7f;
+                weaponPool = new[] { "pistol", "shotgun", "rifle" };
+                weaponChance = 0.75f;
                 break;
-            default: // 4+
-                weaponPool = new[] { "rifle", "shotgun" };
-                weaponChance = 1f;
+            default:
+                weaponPool = new[] { "shotgun", "rifle", "rifle" };
+                weaponChance = 0.95f;
                 break;
         }
 
-        // 耐久度随层浮动：浅层 0.3-0.7，深层 0.6-1.0
-        // Item.condition 语义为 0..1（Item.cs:21/HandleDecay Clamp01），不可按百分数赋值
-        var condition = depth <= 2
-            ? 0.3f + (float)_rng.NextDouble() * 0.4f
-            : 0.6f + (float)_rng.NextDouble() * 0.4f;
+        var weaponCondition = RollCondition(depth);
+        if ((float)_rng.NextDouble() < weaponChance)
+            TryEquip(body, weaponPool[_rng.Next(weaponPool.Length)], Slot.Weapon, weaponCondition);
 
-        if (weaponPool != null && (float)_rng.NextDouble() < weaponChance)
-            TryEquip(body, weaponPool[_rng.Next(weaponPool.Length)], Slot.Weapon, condition);
+        // 头盔：深层从临时头盔/自行车头盔提升到防暴头盔。
+        var helmet = depth switch
+        {
+            <= 0 => "makeshifthelmet",
+            1 => (float)_rng.NextDouble() < 0.6f ? "makeshifthelmet" : "bikehelmet",
+            2 => "bikehelmet",
+            3 => (float)_rng.NextDouble() < 0.45f ? "riothelmet" : "bikehelmet",
+            _ => "riothelmet"
+        };
+        var helmetChance = depth switch
+        {
+            <= 0 => 0.25f,
+            1 => 0.45f,
+            2 => 0.65f,
+            3 => 0.8f,
+            _ => 0.95f
+        };
+        if ((float)_rng.NextDouble() < helmetChance)
+            TryEquip(body, helmet, Slot.Head, RollCondition(depth));
+
+        // 躯干：中层加入 bellyarmor，深层使用更强的 carapace/traumarig。
+        var bodyArmor = depth switch
+        {
+            <= 1 => "bellyarmor",
+            2 => (float)_rng.NextDouble() < 0.55f ? "bellyarmor" : "carapace",
+            3 => (float)_rng.NextDouble() < 0.5f ? "carapace" : "traumarig",
+            _ => "traumarig"
+        };
+        var bodyArmorChance = depth switch
+        {
+            <= 0 => 0.15f,
+            1 => 0.3f,
+            2 => 0.55f,
+            3 => 0.75f,
+            _ => 0.9f
+        };
+        if ((float)_rng.NextDouble() < bodyArmorChance)
+            TryEquip(body, bodyArmor, Slot.Body, RollCondition(depth));
+
+        // Raider 有概率携带可用于自疗的标准医疗物资；治疗仍以实际背包物品为前提。
+        if ((float)_rng.NextDouble() < 0.65f)
+            TryEquip(body, "bandage", Slot.Utility);
+        if (depth >= 2 && (float)_rng.NextDouble() < 0.2f)
+            TryEquip(body, "splint", Slot.Utility);
+        if (depth >= 3 && (float)_rng.NextDouble() < 0.15f)
+            TryEquip(body, "saline", Slot.Utility);
 
         // 深层 25% 携带 drug 池物品
         if (depth >= 3 && (float)_rng.NextDouble() < 0.25f)
             TryEquipFromPool(body, "drug", Slot.Utility);
+    }
+
+    private static float RollCondition(int depth)
+    {
+        var min = depth switch
+        {
+            <= 0 => 0.3f,
+            1 => 0.4f,
+            2 => 0.5f,
+            3 => 0.65f,
+            _ => 0.78f
+        };
+        var max = depth switch
+        {
+            <= 0 => 0.55f,
+            1 => 0.7f,
+            2 => 0.8f,
+            3 => 0.95f,
+            _ => 1f
+        };
+        return min + (float)_rng.NextDouble() * (max - min);
     }
 
     /// <summary>
@@ -204,24 +273,35 @@ public static class NpcEquipment
     }
 
     /// <summary>
-    /// 尝试装备一个物品到指定槽位。先 Resources.Load 试存在再实例化，失败静默跳过。
-    /// condition 为 0..1 耐久（Item.condition 语义）。
+    /// 为NPC精确装备指定物品（控制台命令等确定性配装用）。成功装备返回 true。
     /// </summary>
-    private static void TryEquip(Body body, string itemId, Slot slot, float condition = 1f)
+    public static bool EquipSpecific(Body body, string itemId, Slot slot, float condition = 1f) =>
+        body != null && TryEquip(body, itemId, slot, condition);
+
+    /// <summary>
+    /// 尝试装备一个物品到指定槽位。先 Resources.Load 试存在再实例化，失败静默跳过。
+    /// condition 为 0..1 耐久（Item.condition 语义）。成功返回 true。
+    /// </summary>
+    private static bool TryEquip(Body body, string itemId, Slot slot, float condition = 1f)
     {
+        GameObject? item = null;
         try
         {
             var prefab = Resources.Load(itemId);
             if (prefab == null)
             {
                 Plugin.Log.LogWarning($"[NpcEquipment] Resources.Load(\"{itemId}\") returned null");
-                return;
+                return false;
             }
 
-            var item = UnityEngine.Object.Instantiate(prefab, body.transform.position, Quaternion.identity) as GameObject;
-            if (item == null) return;
+            item = UnityEngine.Object.Instantiate(prefab, body.transform.position, Quaternion.identity) as GameObject;
+            if (item == null) return false;
             var itemComp = item.GetComponent<Item>();
-            if (itemComp == null) return;
+            if (itemComp == null)
+            {
+                UnityEngine.Object.Destroy(item);
+                return false;
+            }
             itemComp.condition = condition;
 
             switch (slot)
@@ -232,29 +312,70 @@ public static class NpcEquipment
                 case Slot.Legs:
                 case Slot.Feet:
                 case Slot.Hands:
-                    // 穿戴型装备
                     body.WearWearable(itemComp);
+                    if (!itemComp.transform.IsChildOf(body.transform))
+                    {
+                        UnityEngine.Object.Destroy(item);
+                        return false;
+                    }
                     break;
 
                 case Slot.Weapon:
-                    // 手持武器 -> slot 0
+                    if (body.slots == null || body.slots.Length == 0)
+                    {
+                        UnityEngine.Object.Destroy(item);
+                        return false;
+                    }
+
+                    // 事务式替换主手：新武器失败时恢复旧武器，成功后才销毁旧武器。
+                    var oldItem = body.GetItem(0);
+                    if (oldItem != null)
+                        body.DropItem(0);
+
                     body.PickUpItem(itemComp, 0, force: true);
+                    if (body.GetItem(0) != itemComp)
+                    {
+                        Plugin.Log.LogWarning($"[NpcEquipment] Weapon \"{itemId}\" was not placed in slot 0");
+                        UnityEngine.Object.Destroy(item);
+                        if (oldItem != null)
+                            body.PickUpItem(oldItem, 0, force: true);
+                        return false;
+                    }
+
+                    body.handSlot = 0;
+                    if (oldItem != null)
+                        UnityEngine.Object.Destroy(oldItem.gameObject);
                     break;
 
                 case Slot.Utility:
-                    // 工具 -> slot 1 或 2
+                    if (body.slots == null || body.slots.Length < 3)
+                    {
+                        UnityEngine.Object.Destroy(item);
+                        return false;
+                    }
+
                     if (!body.HoldingItem(1))
                         body.PickUpItem(itemComp, 1, force: true);
                     else if (!body.HoldingItem(2))
                         body.PickUpItem(itemComp, 2, force: true);
                     else
                         body.AutoPickUpItem(itemComp);
+
+                    if (!body.GetAllItemsThorough().Contains(itemComp))
+                    {
+                        UnityEngine.Object.Destroy(item);
+                        return false;
+                    }
                     break;
             }
+            return true;
         }
         catch (Exception ex)
         {
+            if (item != null && !item.transform.IsChildOf(body.transform))
+                UnityEngine.Object.Destroy(item);
             Plugin.Log.LogWarning($"[NpcEquipment] Failed to equip \"{itemId}\": {ex.Message}");
+            return false;
         }
     }
 
