@@ -107,8 +107,8 @@ public static class NpcWoundViewPatch
     internal static bool CanOpenInventoryFor(PlayerCamera cam, Body body)
     {
         if (InventoryEnabledEntry?.Value == false) return false;
-        if (body == null || !NpcController.IsNpcBody(body) || !body.alive) return false;
-        if (cam.body == null || !cam.body.alive || !cam.body.conscious) return false;
+        if (body == null || !NpcController.IsNpcBody(body)) return false;
+        if (cam == null || cam.body == null || !cam.body.alive || !cam.body.conscious) return false;
         float maxDist = MaxDistanceEntry?.Value ?? 6f;
         return Vector2.Distance(cam.body.transform.position, body.transform.position) <= maxDist;
     }
@@ -133,12 +133,13 @@ public static class NpcWoundViewPatch
                 || NpcCommandMenu.IsOpen || NpcSettingMenu.IsOpen)
                 return;
 
-            // 与 E 菜单共用已验证可靠的准星悬停目标，不再重复执行独立 Physics2D 查询。
-            var hovered = NpcCommandMenu.HoveredCommandable;
-            if (hovered?.Behavior is not Behavior.CompanionBehavior) return;
-            if (!CanOpenInventoryFor(__instance, hovered.Body)) return;
+            var mouseWorld = Camera.main.ScreenToWorldPoint(Input.mousePosition);
+            var col = Physics2D.OverlapPoint(mouseWorld, LayerMask.GetMask("Item", "Ground", "Descriptor", "Limb"));
+            if (col == null) col = Physics2D.OverlapPoint(mouseWorld, LayerMask.GetMask("Body"));
+            if (col == null || !Utils.GetBody(col.gameObject, out var body)) return;
+            if (!CanOpenInventoryFor(__instance, body)) return;
 
-            __state = hovered.Body;
+            __state = body;
         }
 
         [HarmonyPostfix]
@@ -479,15 +480,25 @@ public static class Body_HandleCirculation_Heartbeat_NpcPatch
         var woundViewField = AccessTools.Field(typeof(PlayerCamera), "woundView");
         var activeSelfGetter = AccessTools.PropertyGetter(typeof(GameObject), "activeSelf");
         var isViewedBody = AccessTools.Method(typeof(NpcWoundViewPatch), nameof(NpcWoundViewPatch.IsViewedBody));
-        if (mainField == null || woundViewField == null || activeSelfGetter == null || isViewedBody == null)
+        var play = AccessTools.Method(typeof(Sound), nameof(Sound.Play), new[]
+        {
+            typeof(string), typeof(Vector2), typeof(bool), typeof(bool), typeof(Transform),
+            typeof(float), typeof(float), typeof(bool), typeof(bool)
+        });
+        var playIfNpcLocalFeedback = AccessTools.Method(
+            typeof(Body_HandleCirculation_Heartbeat_NpcPatch), nameof(PlayIfNpcLocalFeedback));
+        if (mainField == null || woundViewField == null || activeSelfGetter == null || isViewedBody == null
+            || play == null || playIfNpcLocalFeedback == null)
         {
             NpcDbg.Log("[Warn] HandleCirculation transpiler 反射成员缺失，跳过该可选修复");
             return codes;
         }
         int patched = 0;
-        for (int i = 0; i + 2 < codes.Count; i++)
+        int heartbeatPatched = 0;
+        for (int i = 0; i < codes.Count; i++)
         {
-            if (codes[i].LoadsField(mainField) && codes[i + 1].LoadsField(woundViewField)
+            if (codes[i].LoadsField(mainField) && i + 2 < codes.Count
+                && codes[i + 1].LoadsField(woundViewField)
                 && codes[i + 2].Calls(activeSelfGetter))
             {
                 codes[i].opcode = OpCodes.Ldarg_0;
@@ -496,10 +507,34 @@ public static class Body_HandleCirculation_Heartbeat_NpcPatch
                 codes[i + 1].operand = isViewedBody;
                 codes.RemoveAt(i + 2);
                 patched++;
+                continue;
+            }
+
+            if (codes[i].Calls(play))
+            {
+                // HandleCirculation 的 critical_loop 是全局玩家反馈音；NPC 不应跨地图播放。
+                codes.Insert(i, new CodeInstruction(OpCodes.Ldarg_0));
+                codes[i + 1].opcode = OpCodes.Call;
+                codes[i + 1].operand = playIfNpcLocalFeedback;
+                heartbeatPatched++;
+                i++;
             }
         }
         if (patched != 2)
             NpcDbg.Log($"[Warn] HandleCirculation transpiler 预期替换 2 处，实际 {patched} 处");
+        if (heartbeatPatched == 0)
+            NpcDbg.Log("[Warn] HandleCirculation transpiler 未找到 Sound.Play，critical_loop 过滤未安装");
         return codes;
+    }
+
+    public static AudioSource? PlayIfNpcLocalFeedback(
+        string clip, Vector2 pos, bool twoDimensional, bool pitchShift, Transform follow,
+        float volume, float pitch, bool noReverb, bool ignoreMixer, Body body)
+    {
+        if (NpcController.IsNpcBody(body)
+            && clip.IndexOf("critical_loop", System.StringComparison.OrdinalIgnoreCase) >= 0)
+            return null;
+
+        return Sound.Play(clip, pos, twoDimensional, pitchShift, follow, volume, pitch, noReverb, ignoreMixer);
     }
 }

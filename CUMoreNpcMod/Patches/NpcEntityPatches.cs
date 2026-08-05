@@ -87,18 +87,21 @@ public static class NpcEntityPatches
     public static class TurretScript_Shoot_DedicatedServer_Patch
     {
         [HarmonyPrefix]
-        public static void Prefix(ref FireInfo info)
+        public static bool Prefix(ref FireInfo info)
         {
             if (PlayerCamera.main == null)
             {
                 info.doTinnitus = false;
-                return;
+                return true;
             }
 
             // GunScript.Fire 的常规玩家枪击固定 ignoreBody=true，导致原生射线跳过
-            // 所有 Body/Limb。单机下只为第一个 NPC 命中补齐一次原生等价伤害。
-            if (info.ignoreBody && !NpcKrokMpCompat.IsNetworkRunning)
-                NpcDamageBridge.TryApplySinglePlayerGunshot(info);
+            // 所有 Body/Limb。命中 NPC 后已由桥接层完成伤害，不再让原生射线继续打到地面。
+            if (info.ignoreBody && !NpcKrokMpCompat.IsNetworkRunning
+                && NpcDamageBridge.TryApplySinglePlayerGunshot(info))
+                return false;
+
+            return true;
         }
 
         [HarmonyTranspiler]

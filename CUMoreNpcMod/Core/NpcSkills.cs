@@ -49,14 +49,14 @@ public static class NpcSkills
         }
         catch { /* 用默认值 */ }
 
-        // Hostile（Raider）按层深精锐化：每 2 层 +1
+        // Hostile（Raider）按层深缓慢精锐化：每 3 层 +1，避免前期技能过高。
         var depthBonus = 0;
         if (def != null && def.Faction == NpcFaction.Hostile)
         {
             try
             {
                 if (WorldGeneration.world != null)
-                    depthBonus = WorldGeneration.world.biomeDepth / 2;
+                    depthBonus = WorldGeneration.world.biomeDepth / 3;
             }
             catch { /* 世界未就绪则无加成 */ }
         }

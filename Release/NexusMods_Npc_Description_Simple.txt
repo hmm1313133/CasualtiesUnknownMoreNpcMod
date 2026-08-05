@@ -1,4 +1,4 @@
-Version: 0.7.2.0
+Version: 0.7.3.0
 Author: hmm1313133
 Mod GUID: com.cu.morenpcmod
 
@@ -8,7 +8,7 @@ Mod GUID: com.cu.morenpcmod
 
   /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\
 
-   This is an EARLY PREVIEW release (v0.7.2.0).
+   This is an EARLY PREVIEW release (v0.7.3.0).
 
    - It is a work-in-progress build, NOT a finished product.
    - You WILL encounter bugs, glitches, and rough edges.
@@ -40,7 +40,7 @@ NPC TYPES
 
 | NPC       | Key       | Faction  | Speed | Sense | Default | Role                         |
 |-----------|-----------|----------|-------|-------|---------|------------------------------|
-| Raider    | raider    | Hostile  | 4.5   | 35    | Yes     | Armed enemy, hunts you down  |
+| Raider    | raider    | Hostile  | 4.0   | 30    | Yes     | Armed enemy, hunts you down  |
 | Companion | companion | Friendly | 3.5   | 30    | Yes     | Follows and protects you     |
 
 ------------------------------------------------------------
@@ -64,9 +64,10 @@ Armed enemies that spawn in the world and hunt you down.
   to your position. Engage quietly or prepare to fight multiple enemies.
 - **Animal retaliation**: Will shoot hostile animals that enter their range.
 - **Depth-scaled gear**: Weapons, helmets, and body armor improve with
-  underground depth - surface Raiders carry makeshift pistols and helmets;
-  deep Raiders wield rifles, riot helmets, and trauma rigs. They also carry
-  bandages and medical supplies for self-treatment.
+  underground depth - surface Raiders (layers 0-1) are melee-only with
+  helmets; from layer 2 they gain pistols and shotguns, and deep Raiders
+  wield rifles, riot helmets, and trauma rigs. They also carry bandages
+  and medical supplies for self-treatment.
 
 ------------------------------------------------------------
 COMPANION (Friendly)
@@ -282,9 +283,6 @@ HOTKEYS
 | Key  | Action                          |
 |------|---------------------------------|
 | F3   | Open/close settings menu        |
-| F7   | Force spawn 3 NPCs              |
-| F8   | Clear all NPCs                  |
-| F9   | Print NPC status                |
 | F10  | Toggle verbose logging          |
 | E    | Interact with NPC               |
 | R    | View NPC health menu (hover)    |
@@ -322,7 +320,7 @@ INSTALLATION
 ===========================================================
 
 1. Install BepInEx 5.x if not already installed.
-2. Download CUMoreNpcMod_v0.7.2.0.zip
+2. Download CUMoreNpcMod_v0.7.3.0.zip
 3. Extract into BepInEx/plugins/CUMoreNpcMod/
    BepInEx/
    └── plugins/
@@ -349,61 +347,42 @@ Enable Debug > VerboseNpcLogs or press F10 in-game for detailed diagnostics.
 CHANGELOG
 ===========================================================
 
+v0.7.3.0 (2026-08-05)
+---------------------
+Early-game balance pass and bug fixes.
+
+- Early-game difficulty: Raiders in the first two layers are now melee-only
+  (no guns). Base Raider stats nerfed (speed 4.5->4.0, sense 35->30, damage
+  18->14). Skill depth bonus slowed (every 3 layers instead of 2).
+- Ecology rebalance: Raider population targets and hard caps roughly halved
+  across all difficulty presets; maintenance intervals increased.
+- Hostile NPC loot: Raiders now keep their inventory on death - search
+  their body for gear instead of it scattering on the ground.
+- Gunshot fix: native ray no longer continues through to terrain after
+  hitting an NPC in single-player.
+- Heartbeat sound fix: NPC bodies no longer play the critical_loop heartbeat
+  across the entire map.
+- Removed F7/F8/F9 debug hotkeys (use console commands instead).
+
 v0.7.2.0 (2026-08-02)
 ---------------------
 Companion gun combat, NPC self-treatment, and quality-of-life toggles.
 
-NEW: Companion Gun Combat
-- Companions with a gun now engage enemies at range (18 tiles) instead of
-  only melee. They fire in bursts and switch to melee when targets close in.
-- Friendly-fire safety: Companions hold fire if the player or another
-  friendly NPC is in the line of fire.
-- Companion follow distance widened (Follow 15, Stop 7, Give-up 30) to
-  support ranged engagement without crowding the player.
-
-NEW: NPC Self-Treatment
-- Both Raiders and Companions now treat their own wounds when out of combat:
-  bandaging bleeding, splinting fractures, disinfecting infections, and
-  saline infusion for severe blood loss. Uses items from their own inventory.
-- Interrupted immediately if attacked or a threat appears.
-
-NEW: Player Interaction Toggles (F3 menu)
-- "NPC-Player Collision": toggle physical collision between NPCs and the
-  player. Off = walk through each other.
-- "Player Damage to Companions": toggle whether the player can damage
-  friendly Companions. Off = Companions are immune to player damage (enemy
-  NPCs still take full damage).
-
-NEW: Raider Equipment Overhaul
-- Weapons, helmets, and body armor now scale with underground depth:
-  surface Raiders carry makeshift pistols/helmets; deep Raiders get rifles,
-  riot helmets, and trauma rigs. Durability also improves with depth.
-- Raiders now carry bandages and (at deeper layers) splints and saline,
-  enabling their self-treatment behavior.
-
-IMPROVED
-- Companion first-aid: detects minor bleeding (threshold 0.02 instead of
-  1.0); disinfectant now validated by liquid ID to avoid using wrong fluids.
-- Companion item receiving: weapons (guns/tools) go to the main hand slot
-  with transactional swap; other items go to utility slots as before.
-- Harmony patching refactored to per-type installation -- one patch failure
-  no longer blocks all others. Fixed a Vomiter transpiler that was targeting
-  coroutine MoveNext and generating invalid IL.
-- Wound view now available to dedicated server host (was blocked when any
-  network session was running). NPC inventory shares hover target with the
-  command menu instead of a separate raycast query.
-- NPC gunfire muzzle position now null-safe (falls back to first limb if
-  chest limb is missing).
-- Animal melee: respects native attackCooldown; damage now scales with arm
-  power and STR skill for weapon swings, claw curve for unarmed.
-- New console command: companionarmed [weapon] [mags] [position] -- spawns
-  a Companion with a gun and reserve magazines. Also added npcrename.
-- Traders are now skipped in NPC senses (NPCs won't target or aggro on
-  traders).
-- NPC impact feedback sounds suppressed (bandage/spray/etc. sounds no longer
-  play at wrong positions for NPC actions).
-- NPC wound view limb icon rendering fixed (icons now correctly reflect the
-  viewed NPC's limb states).
+- Companion gun combat: armed Companions now engage at range (18 tiles) in
+  bursts, switch to melee up close, and hold fire when the player or a
+  friendly NPC is in the line of fire. Follow distance widened to match.
+- NPC self-treatment: Raiders and Companions now treat their own wounds
+  out of combat (bandage, splint, disinfect, saline infusion) using items
+  from their own inventory. Raiders now carry medical supplies.
+- Raider equipment overhaul: weapons, helmets, and armor scale with depth
+  - makeshift gear on the surface, rifles and riot gear deep underground.
+- F3 menu toggles: NPC-Player collision on/off; Player damage to
+  Companions on/off.
+- Debug hotkeys F7/F8/F9 removed - use the console commands instead.
+- New console commands: companionarmed (armed Companion spawn), npcrename.
+- Fixes and tweaks: smarter first-aid detection, per-type Harmony patching,
+  wound view on dedicated servers, traders excluded from NPC senses,
+  animal melee cooldown/damage scaling, sound and icon glitches.
 
 v0.7.1.0 (2026-07-30)
 ---------------------

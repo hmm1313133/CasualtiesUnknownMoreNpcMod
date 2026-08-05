@@ -85,11 +85,13 @@ public static class NpcEquipment
                 break;
         }
 
-        // 扩展池追加（保持旧 API 兼容）
+        // 扩展池追加（保持旧 API 兼容）；前两层敌对 NPC 禁止任何武器绕过限制。
         if (_equipPools.TryGetValue(def.Behavior, out var pool))
         {
             foreach (var entry in pool)
             {
+                if (def.Faction == NpcFaction.Hostile && depth <= 1 && entry.Slot == Slot.Weapon)
+                    continue;
                 if ((float)_rng.NextDouble() < entry.Weight)
                     TryEquip(body, entry.ItemId, entry.Slot);
             }
@@ -108,18 +110,14 @@ public static class NpcEquipment
     /// </summary>
     private static void EquipHostile(Body body, int depth)
     {
-        // 武器质量和持枪率随层深提升。正式 rifle 是当前原生枪械中最高档位。
+        // 前两层敌对 NPC 只保留近战，不生成任何枪械；第三层开始才逐步开放远程武器。
         string[] weaponPool;
         var weaponChance = 0f;
         switch (depth)
         {
-            case <= 0:
-                weaponPool = new[] { "pistol", "makeshiftrifle" };
-                weaponChance = 0.2f;
-                break;
-            case 1:
-                weaponPool = new[] { "pistol", "makeshiftrifle" };
-                weaponChance = 0.35f;
+            case <= 1:
+                weaponPool = Array.Empty<string>();
+                weaponChance = 0f;
                 break;
             case 2:
                 weaponPool = new[] { "pistol", "makeshiftrifle", "shotgun" };

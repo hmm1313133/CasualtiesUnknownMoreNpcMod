@@ -24,7 +24,7 @@ public static class NpcCatalog
             "raider", I18n.Tr("npc.raider.name"),
             NpcBehaviorType.Hunter, NpcFaction.Hostile,
             spawnWeight: 10, minCount: 1, maxCount: 3,
-            moveSpeed: 4.5f, detectionRange: 35f, attackRange: 3f, attackDamage: 18f, maxHealth: 90,
+            moveSpeed: 4.0f, detectionRange: 30f, attackRange: 3f, attackDamage: 14f, maxHealth: 90,
             enabled: true),
 
         new NpcDefinition(

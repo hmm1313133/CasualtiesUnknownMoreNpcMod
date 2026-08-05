@@ -62,26 +62,26 @@ public sealed class EcologyConfig
         var difficulty = Difficulty.Value;
         var baseTarget = difficulty switch
         {
-            EcologyDifficulty.Symbiosis => 4,
-            EcologyDifficulty.Wild => 6,
-            EcologyDifficulty.HuntingGround => 8,
-            EcologyDifficulty.Abyss => 10,
+            EcologyDifficulty.Symbiosis => 2,
+            EcologyDifficulty.Wild => 3,
+            EcologyDifficulty.HuntingGround => 4,
+            EcologyDifficulty.Abyss => 6,
             _ => Mathf.Clamp(CustomBaseTarget.Value, 0, 100)
         };
         var hardCap = difficulty switch
         {
-            EcologyDifficulty.Symbiosis => 12,
-            EcologyDifficulty.Wild => 16,
-            EcologyDifficulty.HuntingGround => 20,
-            EcologyDifficulty.Abyss => 26,
+            EcologyDifficulty.Symbiosis => 6,
+            EcologyDifficulty.Wild => 8,
+            EcologyDifficulty.HuntingGround => 10,
+            EcologyDifficulty.Abyss => 14,
             _ => Mathf.Clamp(CustomHardCap.Value, 0, 100)
         };
         var interval = difficulty switch
         {
-            EcologyDifficulty.Symbiosis => 40f,
-            EcologyDifficulty.Wild => 25f,
-            EcologyDifficulty.HuntingGround => 15f,
-            EcologyDifficulty.Abyss => 10f,
+            EcologyDifficulty.Symbiosis => 50f,
+            EcologyDifficulty.Wild => 35f,
+            EcologyDifficulty.HuntingGround => 22f,
+            EcologyDifficulty.Abyss => 15f,
             _ => Mathf.Clamp(CustomMaintenanceInterval.Value, 1f, 600f)
         };
         var landingGrace = difficulty switch

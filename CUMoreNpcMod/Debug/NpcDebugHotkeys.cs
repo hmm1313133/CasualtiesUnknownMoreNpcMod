@@ -5,7 +5,8 @@ using UnityEngine;
 namespace CUMoreNpcMod.DebugTools;
 
 /// <summary>
-/// 调试热键：F7强制生成NPC，F8清理NPC，F9打印状态。
+/// 调试热键：F10 切换详细诊断日志。
+/// NPC 生成/清理/状态查看已由控制台命令（npcspawn/npcremove/npclist）与设置菜单替代。
 /// </summary>
 public sealed class NpcDebugHotkeys
 {
@@ -22,29 +23,6 @@ public sealed class NpcDebugHotkeys
         {
             _heartbeatTimer = 0f;
             _log.LogDebug($"[Debug] Heartbeat - Tick running. WorldReady={NpcSpawnManager.WorldReady}, NPCs={NpcController.Count}");
-        }
-
-        if (Input.GetKeyDown(KeyCode.F7))
-        {
-            _log.LogInfo($"[Debug] F7 pressed! WorldReady={NpcSpawnManager.WorldReady}, NPCs={NpcController.Count}, FrameworkInit={Core.NpcFrameworkApi.IsInitialized}");
-            NpcSpawnManager.ForceSpawn(3);
-            _log.LogInfo($"[Debug] F7 done. NPCs={NpcController.Count}");
-        }
-
-        if (Input.GetKeyDown(KeyCode.F8))
-        {
-            _log.LogInfo("[Debug] F8 - clearing all NPCs...");
-            NpcSpawnManager.OnWorldUnloaded();
-        }
-
-        if (Input.GetKeyDown(KeyCode.F9))
-        {
-            _log.LogInfo($"[Debug] F9 - Active NPCs: {NpcController.Count}, WorldReady: {NpcSpawnManager.WorldReady}");
-            foreach (var npc in NpcController.Instances)
-            {
-                var pos = npc.Body != null ? npc.Body.transform.position.ToString() : "null";
-                _log.LogInfo($"  - {npc.Definition.Key} alive={npc.IsAlive} pos={pos}");
-            }
         }
 
         if (Input.GetKeyDown(KeyCode.F10))

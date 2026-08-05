@@ -107,7 +107,6 @@
 - **多语言支持**：中英文双语，支持自定义语言文件
 - **目录外置 JSON**：NPC 属性可经 `CUMoreNpcMod.npcs.json` 运行时调参（负数/-1 不覆盖）
 - **自动更新**：游戏内检查 GitHub Releases，支持一键下载安装
-- **调试热键**：F7 生成 NPC，F8 清理 NPC，F9 查看状态
 
 ## 技术架构
 
@@ -158,7 +157,7 @@ CUMoreNpcMod/
 │   ├── TerrainPatch.cs           # 地形变更寻路缓存失效
 │   └── NpcKrokMpClientPatches.cs # KrokMP 客户端补丁
 ├── Debug/                        # 调试工具
-│   ├── NpcDebugHotkeys.cs        # F7/F8/F9 热键
+│   ├── NpcDebugHotkeys.cs        # F10 详细日志开关
 │   └── NpcConsoleCommands.cs     # npcspawn/npcremove/npclist 控制台命令
 ├── Util/                         # 工具类
 │   ├── I18n.cs                   # 多语言本地化
@@ -275,12 +274,6 @@ dotnet build CUMoreNpcMod/CUMoreNpcMod.csproj
 - (可选) [KrokMP](https://github.com/Krokosha/CasualtiesMP) - 联机兼容
 
 ## 调试
-
-| 按键 | 功能 |
-|------|------|
-| F7 | 强制生成 3 个 NPC |
-| F8 | 清理所有 NPC |
-| F9 | 打印当前 NPC 状态（Key/存活/坐标） |
 
 ### 控制台命令
 

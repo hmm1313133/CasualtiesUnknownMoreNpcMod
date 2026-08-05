@@ -439,7 +439,9 @@ public sealed class NpcController : MonoBehaviour
             && Time.time - _lastHitTime <= KillCreditWindow)
             player.skills.AddExp(1, Definition.RewardScale);
 
-        DropAllLoot();
+        // 敌对 NPC 的尸体保留背包供玩家搜身；其他 NPC 继续按原逻辑死亡掉落。
+        if (Definition.Faction != NpcFaction.Hostile)
+            DropAllLoot();
     }
 
     // ─── 死亡掉落（NPC_REDESIGN §3.3） ───
