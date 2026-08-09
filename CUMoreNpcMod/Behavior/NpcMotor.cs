@@ -44,7 +44,11 @@ public sealed class NpcMotor
 
     // ─── 土狼时间跟踪（Body.timeSinceGrounded为private，自行跟踪；与原生Jump内部0.11s窗口一致） ───
     private float _timeSinceGrounded;
+    private float _stableGroundTimer;
+    private bool _normalJumpAvailable = true;
     private const float CoyoteWindow = 0.11f;
+    private const float StableLandingTime = 0.08f;
+    private const float LandingProbeDistance = 0.35f;
 
     // ─── 跳跃无进展抑制（落地净位移<0.8连续3次 → 抑制3s） ───
     private Vector2 _lastJumpPos;
@@ -52,13 +56,25 @@ public sealed class NpcMotor
     private int _jumpFailCount;
     private float _jumpSuppressTimer;
     private bool _standForJump;
+    private float _jumpPrepTimer;
+    private float _jumpPrepDir;
+    private bool _jumpSequenceActive;
+    private float _airControlTimer;
+    private float _airControlDir;
+    private const float JumpBackstepTime = 0.14f;
+    private const float JumpChargeTime = 0.42f;
+    private const float AirControlCommitTime = 0.65f;
 
     // ─── 蹬墙状态（连续蹬墙循环：贴墙建立sliding + 节奏起跳 + 弹离回贴） ───
     private float _wallContactTimer;          // 当前连续贴墙时长
     private float _timeSinceLastWallJump = 999f;  // 距上次蹬墙起跳（大初始值=允许立即首蹬，且不误触发弹离回贴窗口）
-    private float _lastWallSide = 1f;         // 上次贴墙侧（弹离空中回贴方向）
-    private float _wallClingTimer;            // 蹬墙锁存：起跳后1s内持续爬墙（不受targetAbove收缩影响）
+    private float _lastWallSide = 1f;         // 上次起跳墙侧
+    private float _reattachWallSide = 1f;     // 弹离后要贴向的墙侧；双墙竖井中与起跳侧相反
+    private float _wallClingTimer;            // 蹬墙锁存：短时保持连续操作，但不能自行永久续期
+    private float _wallSequenceTimer;
+    private bool _wallSequenceActive;
     private const float WallClingTime = 1.0f;
+    private const float MaxWallSequenceTime = 6f;
     private const float WallContactDelay = 0.1f;   // 贴墙多久后允许起跳（≥1帧HandleGroundedState）
     private const float WallJumpInterval = 0.28f;  // 蹬墙节奏（略保守于原生jumpCooldown=0.25s）
     private const float WallPushOff = 2.5f;        // 蹬墙弹离水平速度（格/s），配合moveDir回贴形成锯齿爬升
@@ -71,7 +87,10 @@ public sealed class NpcMotor
 
     // ─── 墙壁检测缓存（0.05s内复用，减少Raycast调用；蹬墙起跳后立即失效重探） ───
     private float _wallCheckTimer;
+    private float _rightWallLostTimer, _leftWallLostTimer;
+    private bool _hadRightWall, _hadLeftWall;
     private bool _cachedRightWall, _cachedLeftWall, _wallCacheValid;
+    private const float WallLostGraceTime = 0.16f;
     // 缓存必须远短于蹬墙节奏0.28s：旧值0.2s会让起跳后的弹离/回贴决策建立在
     // 过期贴墙状态上（弹离后0.2s内仍判定贴墙→contactTimer虚积累+moveDir压墙对抗弹离速度）
     private const float WallCheckCacheTime = 0.05f;
@@ -87,6 +106,7 @@ public sealed class NpcMotor
     private const float MaxGapJumpDx = 8f;         // 跨隙跳最大水平距离（与A* JUMP边一致）
     private const float RopeGrabMinDy = 6f;        // 反应式抓绳：目标至少高于此值才考虑抓绳
     private const float RopeGrabRange = 8f;        // 反应式抓绳搜索半径
+    private const float WallApproachRange = 7f;    // 目标近正上方时主动搜索墙面的最大水平距离
 
     public NpcMotor(Body body)
     {
@@ -123,12 +143,15 @@ public sealed class NpcMotor
     {
         _wallContactTimer = 0f;
         _timeSinceLastWallJump = 999f;
+        _reattachWallSide = _lastWallSide;
         _wallClingTimer = 0f;
         _wallCapCount = 0;
-        _wallJumpAirborne = false;
-        _jumpFailCount = 0;
-        _jumpAirborne = false;
         _standForJump = false;
+        _jumpPrepTimer = 0f;
+        _jumpSequenceActive = false;
+        _airControlTimer = 0f;
+        _rightWallLostTimer = _leftWallLostTimer = 0f;
+        _hadRightWall = _hadLeftWall = false;
         _wallCacheValid = false;
     }
 
@@ -146,13 +169,32 @@ public sealed class NpcMotor
         var pos = (Vector2)_body.transform.position;
         var dir = _destination - pos;
 
-        // 土狼时间与抑制计时
-        if (_body.grounded) { _timeSinceGrounded = 0f; _wallClingTimer = 0f; }
-        else _timeSinceGrounded += dt;
+        // 仅在物理探针确认脚下地面、没有向上运动且持续稳定后重新装填普通跳跃。
+        var verticalSpeed = _body.rb != null ? _body.rb.velocity.y : 0f;
+        var physicallyLanded = _body.grounded && verticalSpeed <= 0.5f && HasGroundUnderFeet(pos);
+        if (physicallyLanded)
+        {
+            _timeSinceGrounded = 0f;
+            _stableGroundTimer += dt;
+            _wallClingTimer = 0f;
+            if (_stableGroundTimer >= StableLandingTime)
+            {
+                _normalJumpAvailable = true;
+                _wallSequenceActive = false;
+                _wallSequenceTimer = 0f;
+            }
+        }
+        else
+        {
+            _timeSinceGrounded += dt;
+            _stableGroundTimer = 0f;
+        }
         _timeSinceLastWallJump += dt;
         if (_jumpSuppressTimer > 0f) _jumpSuppressTimer -= dt;
         if (_wallCapTimer > 0f) _wallCapTimer -= dt;
         if (_wallClingTimer > 0f) _wallClingTimer -= dt;
+        if (_airControlTimer > 0f) _airControlTimer -= dt;
+        if (_wallSequenceActive) _wallSequenceTimer += dt;
 
         // 方向死区：|dir.x|<0.3保持上次方向
         var horizontalDir = Mathf.Abs(dir.x) < 0.3f ? _lastDir : Mathf.Sign(dir.x);
@@ -161,7 +203,7 @@ public sealed class NpcMotor
 
         var targetAbove = dir.y > 1.0f;
         var targetBelow = dir.y < -1.5f;
-        var groundedOrCoyote = _body.grounded || _timeSinceGrounded <= CoyoteWindow;
+        var groundedOrCoyote = physicallyLanded || (_normalJumpAvailable && _timeSinceGrounded <= CoyoteWindow);
 
         // ── 已抓绳：目标仍在上方则继续爬，否则放绳 ──
         if (_body.currentClimbable != null)
@@ -201,11 +243,22 @@ public sealed class NpcMotor
             }
 
             // 起身流程可能在本帧改变门控，必须在自动蹲下之后计算。
-            var canJump = _body.crouchAmount <= 0.3f && _jumpSuppressTimer <= 0f;
+            var canJump = _normalJumpAvailable && _body.crouchAmount <= 0.3f && _jumpSuppressTimer <= 0f;
 
             // 反应式抓绳：目标在上方高处且附近有Climbable（绳比蹬墙可靠，优先）
             if (targetAbove && dir.y > RopeGrabMinDy && TryGrabRope(pos))
                 return MotorStatus.Moving;
+
+            // 宽坑底目标近正上方：先靠向最近且向上延伸的墙，再起跳建立贴墙状态。
+            if (targetAbove && Mathf.Abs(dir.x) < 1.5f && TryApproachClimbWall(pos, out var approachDir))
+            {
+                _lastDir = approachDir;
+                _lastWallSide = approachDir;
+                _reattachWallSide = approachDir;
+                _body.moveDir = new Vector2(approachDir, 0f);
+                _body.targetLookPos = new Vector3(pos.x + approachDir * 5f, pos.y + 3f, 0f);
+                return MotorStatus.Moving;
+            }
 
             // 坠落保护：前缘外下探3.5格无地面且目标不在下方
             if (!targetBelow && !ProbeGroundBelow(pos, horizontalDir))
@@ -214,7 +267,7 @@ public sealed class NpcMotor
                 if (canJump && dir.y > -1f && Mathf.Abs(dir.x) <= MaxGapJumpDx && HasHeadroom(pos))
                 {
                     DebugTools.NpcDbg.Log($"[Motor] GapJump pos={pos} dest={_destination}");
-                    DoJump(pos);
+                    BeginCommittedJump(pos, horizontalDir);
                     _body.moveDir = new Vector2(horizontalDir, 0f);
                     _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
                     return MotorStatus.Moving;
@@ -227,19 +280,50 @@ public sealed class NpcMotor
                 return MotorStatus.Blocked;
             }
 
-            // 障碍跳：前缘双高度探测到≥2格墙 → 跳（≤1格台阶由原生TryStepUp免费处理）
-            if (canJump && obstacleAhead && HasHeadroom(pos))
+            // 障碍跳：安全时先退半步拉开空间，再前冲蓄速，最后起跳并保持空中方向。
+            if (canJump && (obstacleAhead || _jumpSequenceActive) && HasHeadroom(pos))
             {
-                DebugTools.NpcDbg.Log($"[Motor] ObstacleJump pos={pos} dest={_destination}");
-                DoJump(pos);
+                if (!_jumpSequenceActive)
+                {
+                    _jumpSequenceActive = true;
+                    _jumpPrepTimer = 0f;
+                    _jumpPrepDir = horizontalDir;
+                }
+
+                _jumpPrepTimer += dt;
+                var canBackstep = ProbeGroundBelow(pos, -_jumpPrepDir) &&
+                    !ObstacleAhead(pos, -_jumpPrepDir);
+                if (canBackstep && _jumpPrepTimer < JumpBackstepTime)
+                {
+                    _body.moveDir = new Vector2(-_jumpPrepDir, 0f);
+                    _body.targetLookPos = new Vector3(pos.x + _jumpPrepDir * 5f, pos.y, 0f);
+                    return MotorStatus.Moving;
+                }
+                if (_jumpPrepTimer < JumpChargeTime)
+                {
+                    _body.moveDir = new Vector2(_jumpPrepDir, 0f);
+                    _body.targetLookPos = new Vector3(pos.x + _jumpPrepDir * 5f, pos.y, 0f);
+                    return MotorStatus.Moving;
+                }
+
+                DebugTools.NpcDbg.Log($"[Motor] ObstacleJump sequence pos={pos} dest={_destination}");
+                BeginCommittedJump(pos, _jumpPrepDir);
                 _standForJump = false;
+                _jumpPrepTimer = 0f;
+                _jumpSequenceActive = false;
             }
             // 目标正上方：接近目标正下方时上跳
             else if (canJump && targetAbove && Mathf.Abs(dir.x) <= Mathf.Max(2.5f, dir.y) && HasHeadroom(pos))
             {
                 DebugTools.NpcDbg.Log($"[Motor] UpJump pos={pos} dest={_destination}");
-                DoJump(pos);
+                BeginCommittedJump(pos, horizontalDir);
                 _standForJump = false;
+                _jumpPrepTimer = 0f;
+                _jumpSequenceActive = false;
+            }
+            else if (!obstacleAhead && !_jumpSequenceActive)
+            {
+                _jumpPrepTimer = 0f;
             }
 
             _body.moveDir = new Vector2(horizontalDir, 0f);
@@ -258,12 +342,13 @@ public sealed class NpcMotor
         //    targetAbove 门控导致单面墙前永远只原地跳）
         float wallDir = 0f;
         if (rightWall && leftWall)
-            wallDir = Mathf.Abs(dir.x) > 0.1f ? horizontalDir : _lastWallSide;
+            wallDir = _reattachWallSide;
         else if (rightWall) wallDir = 1f;
         else if (leftWall) wallDir = -1f;
 
         var extendsAbove = wallDir != 0f && WallExtendsAbove(pos, wallDir);
         var wantClimb = wallDir != 0f && _wallCapTimer <= 0f && !targetBelow
+            && (!_wallSequenceActive || _wallSequenceTimer < MaxWallSequenceTime)
             && (targetAbove || _wallClingTimer > 0f || extendsAbove);
 
         if (wallDir != 0f)
@@ -284,14 +369,33 @@ public sealed class NpcMotor
             _wallContactTimer += dt;
             if (_wallContactTimer >= WallContactDelay && _timeSinceLastWallJump >= WallJumpInterval && _body.standing)
             {
-                // 手动合成蹬墙速度，不依赖原生蹬墙分支（其0.21s窗口/cooldown/firstWallJump
-                // 任一不满足都silent return）。vy=jumpSpeed保证净上升，vx弹离配合回贴锯齿爬升。
+                if (_wallJumpAirborne)
+                {
+                    if (pos.y - _lastWallJumpPos.y < 0.35f) _wallCapCount++;
+                    else _wallCapCount = 0;
+                    if (_wallCapCount >= 3)
+                    {
+                        _wallCapCount = 0;
+                        _wallCapTimer = 3f;
+                        _wallClingTimer = 0f;
+                        DebugTools.NpcDbg.Log($"[Motor] wall jump suppressed: no vertical progress pos={pos}");
+                        return MotorStatus.Blocked;
+                    }
+                }
+
+                // 手动合成蹬墙速度，不依赖原生蹬墙分支；每次下一蹬前验证上一次确有爬升。
+                if (!_wallSequenceActive)
+                {
+                    _wallSequenceActive = true;
+                    _wallSequenceTimer = 0f;
+                }
                 try { _body.Jump(); } catch { }
                 if (_body.rb != null)
                     _body.rb.velocity = new Vector2(-wallDir * WallPushOff, _body.jumpSpeed);
                 DebugTools.NpcDbg.Log($"[Motor] WallJump side={wallDir} pos={pos} vy={_body.jumpSpeed:F1}");
                 _timeSinceLastWallJump = 0f;
                 _wallContactTimer = 0f;
+                _reattachWallSide = rightWall && leftWall ? -wallDir : wallDir;
                 _wallJumpAirborne = true;
                 _lastWallJumpPos = pos;
                 _wallClingTimer = WallClingTime; // 锁存爬墙状态
@@ -301,6 +405,10 @@ public sealed class NpcMotor
         }
         else
         {
+            // 普通跳跃承诺期内持续保持起跳方向；接近落点后才允许按目标制动/反向修正。
+            if (_airControlTimer > 0f && !targetBelow)
+                horizontalDir = _airControlDir;
+
             // 空中前压（翻越辅助）：保持朝目标水平控制，由原生空中加速度拉回，
             // 高台边缘由原生TryStepUp收尾；凹槽内弹离后自然回贴对壁形成左右交替。
             // 蹬墙弹离后 0.5s 内（或爬墙锁存中）且目标不在正下方：强制朝 _lastWallSide
@@ -308,7 +416,7 @@ public sealed class NpcMotor
             // NPC 拉离墙面坠落（v2 统一收敛时丢失的旧 ExecuteWallClimb 回贴行为）。
             _wallContactTimer = 0f;
             var reattach = (_timeSinceLastWallJump < 0.5f || _wallClingTimer > 0f) && !targetBelow;
-            var steerDir = reattach ? _lastWallSide : horizontalDir;
+            var steerDir = reattach ? _reattachWallSide : horizontalDir;
             _body.moveDir = new Vector2(steerDir, 0f);
             _body.targetLookPos = new Vector3(pos.x + steerDir * 5f, pos.y, 0f);
         }
@@ -320,8 +428,18 @@ public sealed class NpcMotor
 
     // ─── 内部：跳跃与评估 ───
 
+    private void BeginCommittedJump(Vector2 pos, float direction)
+    {
+        _airControlDir = direction == 0f ? _lastDir : direction;
+        _airControlTimer = AirControlCommitTime;
+        DoJump(pos);
+    }
+
     private void DoJump(Vector2 pos)
     {
+        if (!_normalJumpAvailable) return;
+        _normalJumpAvailable = false;
+        _stableGroundTimer = 0f;
         try { _body.Jump(); } catch { }
         _jumpAirborne = true;
         _lastJumpPos = pos;
@@ -367,6 +485,16 @@ public sealed class NpcMotor
         if (Physics2D.Raycast(origin, dir, FrontProbeDist, mask)) return true;
         var headOrigin = pos + new Vector2(dirX * FrontProbeOffset, HeadProbeHeight);
         return Physics2D.Raycast(headOrigin, dir, FrontProbeDist, mask);
+    }
+
+    /// <summary>确认身体脚底紧邻真实地形，排除贴墙、擦边和空中 grounded 误报。</summary>
+    private static bool HasGroundUnderFeet(Vector2 pos)
+    {
+        var mask = NpcPathfinder.GroundMask;
+        var footY = pos.y - 2.5f;
+        return Physics2D.Raycast(new Vector2(pos.x - 0.55f, footY + 0.08f), Vector2.down, LandingProbeDistance, mask)
+            || Physics2D.Raycast(new Vector2(pos.x, footY + 0.08f), Vector2.down, LandingProbeDistance, mask)
+            || Physics2D.Raycast(new Vector2(pos.x + 0.55f, footY + 0.08f), Vector2.down, LandingProbeDistance, mask);
     }
 
     /// <summary>坠落保护探测：前缘外1.0格处向下3.5格是否有地面（覆盖脚下2~5.5格深度）。</summary>
@@ -452,8 +580,14 @@ public sealed class NpcMotor
 
         var mask = NpcPathfinder.GroundMask;
         var center = pos + _colOffset;
-        _cachedRightWall = WallProbeAt(center, 1f, mask);
-        _cachedLeftWall = WallProbeAt(center, -1f, mask);
+        var rightDetected = WallProbeAt(center, 1f, mask);
+        var leftDetected = WallProbeAt(center, -1f, mask);
+        _rightWallLostTimer = rightDetected ? 0f : _rightWallLostTimer + _wallCheckTimer;
+        _leftWallLostTimer = leftDetected ? 0f : _leftWallLostTimer + _wallCheckTimer;
+        _cachedRightWall = rightDetected || (_hadRightWall && _rightWallLostTimer <= WallLostGraceTime);
+        _cachedLeftWall = leftDetected || (_hadLeftWall && _leftWallLostTimer <= WallLostGraceTime);
+        _hadRightWall = _cachedRightWall;
+        _hadLeftWall = _cachedLeftWall;
         _wallCacheValid = true;
         _wallCheckTimer = 0f;
         return (_cachedRightWall, _cachedLeftWall);
@@ -463,8 +597,10 @@ public sealed class NpcMotor
     {
         var dir = new Vector2(dirX, 0f);
         var origin = center + new Vector2(dirX * WallProbeOffset, 0f);
-        return Physics2D.Raycast(origin, dir, WallProbeDist, mask)
-            || Physics2D.Raycast(origin + new Vector2(0f, -1.2f), dir, WallProbeDist, mask);
+        return Physics2D.Raycast(origin + new Vector2(0f, -1.8f), dir, WallProbeDist, mask)
+            || Physics2D.Raycast(origin + new Vector2(0f, -0.8f), dir, WallProbeDist, mask)
+            || Physics2D.Raycast(origin + new Vector2(0f, 0.2f), dir, WallProbeDist, mask)
+            || Physics2D.Raycast(origin + new Vector2(0f, 1.2f), dir, WallProbeDist, mask);
     }
 
     /// <summary>
@@ -478,6 +614,28 @@ public sealed class NpcMotor
         var center = pos + _colOffset;
         return Physics2D.Raycast(center + new Vector2(wallDir * WallProbeOffset, 1.5f), dir, WallProbeDist, mask)
             || Physics2D.Raycast(center + new Vector2(wallDir * WallProbeOffset, 2.5f), dir, WallProbeDist, mask);
+    }
+
+    /// <summary>宽坑内搜索左右最近且连续向上延伸的墙面，先靠墙再启动蹬墙循环。</summary>
+    private static bool TryApproachClimbWall(Vector2 pos, out float direction)
+    {
+        direction = 0f;
+        var mask = NpcPathfinder.GroundMask;
+        var bestDistance = float.MaxValue;
+        foreach (var side in new[] { -1f, 1f })
+        {
+            var hit = Physics2D.Raycast(pos, Vector2.right * side, WallApproachRange, mask);
+            if (hit.collider == null || hit.distance < 1.4f || hit.distance >= bestDistance) continue;
+
+            var wallX = hit.point.x - side * 0.1f;
+            var upperOrigin = new Vector2(wallX - side * 0.25f, pos.y + 3f);
+            var upperHit = Physics2D.Raycast(upperOrigin, Vector2.right * side, 0.6f, mask);
+            if (upperHit.collider == null) continue;
+
+            bestDistance = hit.distance;
+            direction = side;
+        }
+        return direction != 0f;
     }
 
     /// <summary>反应式抓绳：附近有Climbable时朝绳移动并向上，触发原生StartClimbing。</summary>

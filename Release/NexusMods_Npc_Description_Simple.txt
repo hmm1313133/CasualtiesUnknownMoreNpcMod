@@ -360,53 +360,27 @@ Enable Debug > VerboseNpcLogs or press F10 in-game for detailed diagnostics.
 CHANGELOG
 ===========================================================
 
-v0.7.4.0 (2026-08-09)
+v0.7.4.0 (2026-08-10)
 ---------------------
-NPC trap awareness, animal combat, Companion equipment overhaul, and
-teleport reliability improvements.
+NPC trap awareness, animal combat, Companion equipment overhaul,
+teleport reliability, and pathfinding/movement improvements.
 
-NEW: NPC Trap Awareness
-- NPCs now detect and pathfind around traps: spikes, mines, bear traps,
-  barbed wire, gun mines, turrets, sound cannons, sawblades, and coils.
-- The pathfinding grid marks trap threat zones as hazards, and direct-
-  movement checks reject routes that cross active traps.
-- Companions warn you about nearby traps with directional voice cues
-  ("Trap on the left!", "Sound cannon ahead! Find cover!", etc.).
-  Warnings are throttled and only fire for traps in line of sight.
-
-NEW: NPC Animal Combat
-- NPCs now proactively engage hostile animals. Wall Biters, Sand
-  Stalkers, and Elder Thornbacks are treated as proactive threats
-  regardless of distance; other animals are engaged on proximity or
-  after attacking the NPC.
-- Elder Thornbacks: NPCs without a gun flee instead of fighting.
-- Animal attacks on NPCs are recorded for 10 seconds, ensuring
-  retaliation even if the animal moves out of sight.
-- Both factions (Raider and Companion) share the same animal threat
-  logic. Raiders keep priority on visible players during combat.
-
-IMPROVED: Companion Equipment
-- Companions now spawn with depth-scaled gear, matching the Raider
-  equipment system: weapons, helmets, body armor, and backpacks.
-  Surface Companions get knives/pistols; deep Companions get rifles
-  and riot gear.
-- Non-weapon items given to a Companion are now stored in their
-  backpack container first, then tool slots - no more "can't carry"
-  when the backpack has room.
-- Auto-pickup (e.g. walking over items) now fills containers too.
-
-IMPROVED: Teleport Reliability
-- Teleport distance threshold raised (45 -> 60) with hysteresis reset
-  at 48, reducing premature teleports.
-- Requires 6 seconds of continuous off-screen confirmation before
-  triggering, with a check that the NPC hasn't caught up meaningfully
-  via normal sprinting in that window.
-- Minimum interval between teleports raised to 30 seconds; the
-  Companion is expected to run, not teleport, to keep up.
-- Approach side is locked at the moment the Companion falls behind,
-  preventing it from appearing on the opposite side of the player
-  after teleporting. Landing scoring also preserves approach height
-  for a natural "ran in from the same direction" feel.
+- Trap awareness: NPCs detect and pathfind around traps (spikes, mines,
+  bear traps, barbed wire, gun mines, turrets, sound cannons, sawblades,
+  coils). Companions warn you with directional voice cues.
+- Animal combat: NPCs proactively engage hostile animals (Wall Biters,
+  Sand Stalkers, Elder Thornbacks). Unarmed NPCs flee Elder Thornbacks.
+  Animal attacks are remembered for 10s for retaliation.
+- Companion equipment: Companions now spawn with depth-scaled weapons,
+  helmets, body armor, and backpacks. Non-weapon items go into backpacks
+  first. Auto-pickup fills containers too.
+- Teleport reliability: Distance threshold raised (45->60) with 6s
+  off-screen confirmation. Approach side locked to prevent cross-side
+  appearance. Cooldown tuned for better recovery.
+- Pathfinding & movement: NPCs handle low passages, jumping, wall
+  climbing, and rope exits more reliably with fewer stuck states. Path
+  recalculation is less aggressive during committed movement actions,
+  reducing jitter.
 
 v0.7.3.0 (2026-08-05)
 ---------------------

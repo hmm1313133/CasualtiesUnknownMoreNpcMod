@@ -653,7 +653,7 @@ public abstract class NpcBehaviorBase
         // ── 直扑/路径模式裁决（0.3s评估 + 双向驻留） ──
         // 修横跳根因D：玩家反复跳沟/上下高台时，"切直扑立即"会诱导NPC反复掉头；
         // 切直扑需连续2次确认（0.6s），切路径需连续3次（0.9s），双方向防抖。
-        if (_directReachTimer >= DirectReachCheckInterval)
+        if (_directReachTimer >= DirectReachCheckInterval && !PathFollower.IsCommittedMobilityAction)
         {
             _directReachTimer = 0f;
             var canDirect = NpcPathfinder.CanReachDirectly(npcPos, target, NpcBody);
@@ -678,8 +678,13 @@ public abstract class NpcBehaviorBase
         }
 
         // ── 路径模式（L2 RegionGraph全局 + L1局部A*） ──
-        var repathInterval = State is NpcState.Chase or NpcState.Investigate ? 0.3f : RepathInterval;
-        if (PathFollower.IsFinished || _repathTimer >= repathInterval || PathFollower.ForceRepath)
+        var repathInterval = State is NpcState.Chase or NpcState.Investigate ? 0.5f : RepathInterval;
+        var targetDrift = PathFollower.IsFinished
+            ? float.MaxValue
+            : Vector2.Distance(target, PathFollower.PathEnd);
+        var needsRepath = PathFollower.IsFinished || PathFollower.ForceRepath ||
+            (_repathTimer >= repathInterval && targetDrift > GetPathTargetDriftThreshold());
+        if (needsRepath && !PathFollower.IsCommittedMobilityAction)
         {
             _repathTimer = 0f;
             // 修横跳根因C：执行层失败（卡住修正耗尽ForceRepath）也要计数——
@@ -757,6 +762,16 @@ public abstract class NpcBehaviorBase
     /// 获取当前速度倍率（由子类重写以实现不同速度）。
     /// </summary>
     protected virtual float GetSpeedMultiplier() => 1f;
+
+    private float GetPathTargetDriftThreshold()
+    {
+        return State switch
+        {
+            NpcState.Chase or NpcState.Attack => 4f,
+            NpcState.Follow => 6f,
+            _ => 3f,
+        };
+    }
 
     /// <summary>
     /// 设置移动目标并触发寻路。

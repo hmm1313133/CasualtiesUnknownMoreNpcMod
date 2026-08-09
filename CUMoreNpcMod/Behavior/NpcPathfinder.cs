@@ -547,10 +547,10 @@ public static class NpcPathfinder
             return new List<PathStep>();
         }
 
-        var startBlock = FindNearestStandable(rawStart, 5);
-        if (startBlock == InvalidPos) return Fail("start-not-standable");
-        var goalBlock = FindNearestStandable(rawGoal, 5);
-        if (goalBlock == InvalidPos) return Fail("goal-not-standable");
+        var startBlock = FindNearestNavigable(rawStart, 5, allowCrouch: true);
+        if (startBlock == InvalidPos) return Fail("start-not-navigable");
+        var goalBlock = FindNearestNavigable(rawGoal, 5, allowCrouch: true);
+        if (goalBlock == InvalidPos) return Fail("goal-not-navigable");
 
         var dist = Vector2Int.Distance(startBlock, goalBlock);
 
@@ -586,7 +586,7 @@ public static class NpcPathfinder
                 }
                 if (bestIdx > 0)
                 {
-                    var intermediateBlock = FindNearestStandable(regionPath[bestIdx], 5);
+                    var intermediateBlock = FindPortalApproachAnchor(startBlock, regionPath[bestIdx], 8);
                     if (intermediateBlock != InvalidPos)
                     {
                         actualGoalBlock = intermediateBlock;
@@ -1002,8 +1002,8 @@ public static class NpcPathfinder
 
         var graph = new WaypointGraph();
 
-        // 提取关键表面点（使用位图O(1)查询）
-        var surfacePoints = new List<Vector2Int>();
+        // 提取关键地面状态；同一坐标可同时存在站立与蹲伏节点。
+        var surfacePoints = new List<(Vector2Int pos, WaypointStance stance)>();
         for (var x = minX; x <= maxX; x++)
         {
             for (var y = minY; y <= maxY; y++)
@@ -1013,26 +1013,35 @@ public static class NpcPathfinder
                 var crouchStandable = bitmap.IsCrouchStandableWide(x, y);
                 if (!standable && !crouchStandable) continue;
 
+                var pos = new Vector2Int(x, y);
                 if (!standable && crouchStandable)
                 {
-                    // 蹲下专用位置（低矮通道内部）- 始终作为关键节点
-                    surfacePoints.Add(new Vector2Int(x, y));
+                    surfacePoints.Add((pos, WaypointStance.Crouched));
                 }
                 else if (IsKeyNode(bitmap, x, y, startBlock, goalBlock))
                 {
-                    surfacePoints.Add(new Vector2Int(x, y));
+                    surfacePoints.Add((pos, WaypointStance.Grounded));
+                    // 低洞入口/出口保留同坐标蹲姿状态，供A*显式规划姿态转换。
+                    var adjacentCrouchOnly =
+                        bitmap.IsCrouchStandableWide(x - 1, y) && !bitmap.IsStandableWide(x - 1, y) ||
+                        bitmap.IsCrouchStandableWide(x + 1, y) && !bitmap.IsStandableWide(x + 1, y);
+                    if (adjacentCrouchOnly) surfacePoints.Add((pos, WaypointStance.Crouched));
                 }
             }
         }
 
-        if (!surfacePoints.Contains(startBlock)) surfacePoints.Add(startBlock);
-        if (!surfacePoints.Contains(goalBlock)) surfacePoints.Add(goalBlock);
+        var startStance = bitmap.IsStandableWide(startBlock.x, startBlock.y)
+            ? WaypointStance.Grounded : WaypointStance.Crouched;
+        var goalStance = bitmap.IsStandableWide(goalBlock.x, goalBlock.y)
+            ? WaypointStance.Grounded : WaypointStance.Crouched;
+        if (!surfacePoints.Contains((startBlock, startStance))) surfacePoints.Add((startBlock, startStance));
+        if (!surfacePoints.Contains((goalBlock, goalStance))) surfacePoints.Add((goalBlock, goalStance));
 
         foreach (var sp in surfacePoints)
-            graph.AddNode(sp);
+            graph.AddNode(sp.pos, sp.stance);
 
-        graph.StartIdx = graph.FindNearest(startBlock);
-        graph.GoalIdx = graph.FindNearest(goalBlock);
+        graph.StartIdx = graph.FindNearest(startBlock, startStance);
+        graph.GoalIdx = graph.FindNearest(goalBlock, goalStance);
 
         // Fix 4.1: 扫描攀爬绳，添加底部/顶部路点节点
         var climbableEndpoints = ScanClimbables(graph, bitmap, minX, minY, maxX, maxY);
@@ -1126,6 +1135,16 @@ public static class NpcPathfinder
                 foreach (var j in neighbors)
                 {
                     if (j <= i) continue; // 避免重复对
+
+                    var a = graph.Nodes[i];
+                    var b = graph.Nodes[j];
+                    if (a.BlockPos == b.BlockPos && a.Stance != b.Stance)
+                    {
+                        graph.AddEdge(i, j, b.Stance == WaypointStance.Crouched ? PathAction.Crouch : PathAction.Stand, 0.35f);
+                        graph.AddEdge(j, i, a.Stance == WaypointStance.Crouched ? PathAction.Crouch : PathAction.Stand, 0.35f);
+                        continue;
+                    }
+                    if (a.Stance != b.Stance) continue;
 
                     // 跳跃、下落和蹬墙都是有向动作，节点扫描顺序不代表移动方向。
                     TryAddEdge(graph, bitmap, i, j, body);
@@ -1318,10 +1337,24 @@ public static class NpcPathfinder
     /// <summary>尝试在两个节点间添加边（WALK/JUMP/DROP/WALL_CLIMB）。</summary>
     private static void TryAddEdge(WaypointGraph graph, in TerrainBitmap bitmap, int i, int j, Body? body = null)
     {
-        var a = graph.Nodes[i].BlockPos;
-        var b = graph.Nodes[j].BlockPos;
+        var nodeA = graph.Nodes[i];
+        var nodeB = graph.Nodes[j];
+        var a = nodeA.BlockPos;
+        var b = nodeB.BlockPos;
         var dx = b.x - a.x;
         var dy = b.y - a.y;
+
+        if (nodeA.Stance == WaypointStance.Crouched)
+        {
+            if (Mathf.Abs(dy) <= 2 && Mathf.Abs(dx) <= 5 &&
+                CanCrouchTraverseBetween(bitmap, a, b, out var crouchPenalty))
+            {
+                var cost = CrouchWalkPenalty + Mathf.Abs(dx) / GetCrouchSpeedEstimate() +
+                           Mathf.Abs(dy) * 0.25f + crouchPenalty;
+                graph.AddEdge(i, j, PathAction.Crouch, cost);
+            }
+            return;
+        }
 
         // WALK：同高度、相邻可达
         if (dy == 0 && Mathf.Abs(dx) <= 4)
@@ -1434,6 +1467,40 @@ public static class NpcPathfinder
             if (!bitmap.IsCrouchStandableWide(x, a.y)) return false;
         }
         return true;
+    }
+
+    private static bool CanCrouchTraverseBetween(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b,
+        out float penalty)
+    {
+        penalty = 0f;
+        if (!bitmap.IsCrouchStandableWide(a.x, a.y) || !bitmap.IsCrouchStandableWide(b.x, b.y)) return false;
+        if (a.x == b.x) return false;
+
+        var step = b.x > a.x ? 1 : -1;
+        var prevY = a.y;
+        var encounteredCrouchOnly = !bitmap.IsStandableWide(a.x, a.y);
+        for (var x = a.x + step; x != b.x + step; x += step)
+        {
+            var bestY = int.MinValue;
+            var bestScore = int.MaxValue;
+            for (var deltaY = -1; deltaY <= 1; deltaY++)
+            {
+                var candidateY = prevY + deltaY;
+                if (!bitmap.IsCrouchStandableWide(x, candidateY)) continue;
+                var score = Mathf.Abs(candidateY - b.y);
+                if (score < bestScore) { bestScore = score; bestY = candidateY; }
+            }
+            if (bestY == int.MinValue) return false;
+
+            encounteredCrouchOnly |= !bitmap.IsStandableWide(x, bestY);
+            var drag = GetLiquidDrag(bitmap.GetLiquid(x, bestY));
+            if (drag > 0f) penalty += LiquidPenaltyBase * (1f / drag - 1f);
+            penalty += GetColumnHazardPenalty(bitmap, x, bestY);
+            prevY = bestY;
+        }
+
+        // 只为确实需要蹲姿的走廊建边；开放楼梯继续使用更便宜的 Walk。
+        return prevY == b.y && encounteredCrouchOnly;
     }
 
     /// <summary>
@@ -1927,11 +1994,40 @@ public static class NpcPathfinder
         return world.GetBlock(pos) == 0;
     }
 
-    private static Vector2Int FindNearestStandable(Vector2Int center, int radius)
+    private static Vector2Int FindPortalApproachAnchor(Vector2Int from, Vector2Int portal, int radius)
     {
-        if (IsStandable(center)) return center;
+        var approach = portal - from;
+        var best = InvalidPos;
+        var bestScore = float.MaxValue;
+        for (var dx = -radius; dx <= radius; dx++)
+        {
+            for (var dy = -radius; dy <= radius; dy++)
+            {
+                var candidate = portal + new Vector2Int(dx, dy);
+                if (!IsStandable(candidate) && !IsCrouchNavigableWorld(candidate)) continue;
+
+                var toPortal = portal - candidate;
+                // 候选必须位于来向一侧，不能穿过门户吸附到隔壁区域或平行洞室。
+                if (approach.x * toPortal.x + approach.y * toPortal.y < -1) continue;
+                var score = Vector2Int.Distance(candidate, portal) +
+                            Vector2Int.Distance(candidate, from) * 0.05f +
+                            (IsStandable(candidate) ? 0f : 0.5f);
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    best = candidate;
+                }
+            }
+        }
+        return best;
+    }
+
+    private static Vector2Int FindNearestNavigable(Vector2Int center, int radius, bool allowCrouch)
+    {
+        if (IsStandable(center) || (allowCrouch && IsCrouchNavigableWorld(center))) return center;
         for (var r = 1; r <= radius; r++)
         {
+            Vector2Int crouchFallback = InvalidPos;
             for (var dx = -r; dx <= r; dx++)
             {
                 for (var dy = -r; dy <= r; dy++)
@@ -1939,10 +2035,28 @@ public static class NpcPathfinder
                     if (Mathf.Abs(dx) != r && Mathf.Abs(dy) != r) continue;
                     var pos = center + new Vector2Int(dx, dy);
                     if (IsStandable(pos)) return pos;
+                    if (allowCrouch && crouchFallback == InvalidPos && IsCrouchNavigableWorld(pos))
+                        crouchFallback = pos;
                 }
             }
+            if (crouchFallback != InvalidPos) return crouchFallback;
         }
         return InvalidPos;
+    }
+
+    private static bool IsCrouchNavigableWorld(Vector2Int blockPos)
+    {
+        if (WorldGeneration.world == null || IsAir(blockPos + Vector2Int.down)) return false;
+        for (var i = 0; i < CrouchClearance; i++)
+            if (!IsAir(blockPos + new Vector2Int(0, i))) return false;
+        var leftFit = true;
+        var rightFit = true;
+        for (var i = 0; i < CrouchClearance; i++)
+        {
+            if (!IsAir(blockPos + new Vector2Int(-1, i))) leftFit = false;
+            if (!IsAir(blockPos + new Vector2Int(1, i))) rightFit = false;
+        }
+        return leftFit || rightFit;
     }
 
     private const float StandableToBodyCenterY = 2f;
@@ -1967,7 +2081,7 @@ public static class NpcPathfinder
         result = default;
         var world = WorldGeneration.world;
         if (world == null) return false;
-        var block = FindNearestStandable(BodyCenterToStandableBlock(worldPos), radius);
+        var block = FindNearestNavigable(BodyCenterToStandableBlock(worldPos), radius, allowCrouch: false);
         if (block == InvalidPos) return false;
         result = StandableBlockToBodyCenter(block);
         return true;
@@ -2134,7 +2248,7 @@ public static class NpcPathfinder
 
 // ─── 路径步骤与动作枚举 ───
 
-public enum PathAction { Walk, Jump, Drop, WallClimb, Crouch, Climb, Bounce }
+public enum PathAction { Walk, Stand, Jump, Drop, WallClimb, Crouch, Climb, Bounce }
 
 public readonly struct PathStep
 {
@@ -2145,6 +2259,8 @@ public readonly struct PathStep
 
 // ─── 路点图数据结构 ───
 
+internal enum WaypointStance { Grounded, Crouched }
+
 internal sealed class WaypointGraph
 {
     public readonly List<WaypointNode> Nodes = new();
@@ -2152,11 +2268,11 @@ internal sealed class WaypointGraph
     public int StartIdx = -1;
     public int GoalIdx = -1;
 
-    public int AddNode(Vector2Int blockPos)
+    public int AddNode(Vector2Int blockPos, WaypointStance stance = WaypointStance.Grounded)
     {
         for (var i = 0; i < Nodes.Count; i++)
-            if (Nodes[i].BlockPos == blockPos) return i;
-        Nodes.Add(new WaypointNode(blockPos));
+            if (Nodes[i].BlockPos == blockPos && Nodes[i].Stance == stance) return i;
+        Nodes.Add(new WaypointNode(blockPos, stance));
         return Nodes.Count - 1;
     }
 
@@ -2180,12 +2296,13 @@ internal sealed class WaypointGraph
         return PathAction.Walk;
     }
 
-    public int FindNearest(Vector2Int pos)
+    public int FindNearest(Vector2Int pos, WaypointStance stance = WaypointStance.Grounded)
     {
         var bestIdx = -1;
         var bestDist = float.MaxValue;
         for (var i = 0; i < Nodes.Count; i++)
         {
+            if (Nodes[i].Stance != stance) continue;
             var d = Vector2Int.Distance(Nodes[i].BlockPos, pos);
             if (d < bestDist) { bestDist = d; bestIdx = i; }
         }
@@ -2196,7 +2313,12 @@ internal sealed class WaypointGraph
 internal readonly struct WaypointNode
 {
     public readonly Vector2Int BlockPos;
-    public WaypointNode(Vector2Int pos) { BlockPos = pos; }
+    public readonly WaypointStance Stance;
+    public WaypointNode(Vector2Int pos, WaypointStance stance)
+    {
+        BlockPos = pos;
+        Stance = stance;
+    }
 }
 
 internal readonly struct WaypointEdge
@@ -2223,10 +2345,12 @@ public sealed class NpcPathFollower
     private float _stuckTimer;
     private Vector2 _lastPos;
     private float _actionTimer;
+    private Vector2 _actionStartPos;
     private const float WaypointReachDist = 1.2f;
     private const float StuckTimeout = 2.5f;
-    private const float StuckTimeoutClimb = 4f;  // Fix 7.6: 攀爬速度慢（~3.3格/s），放宽超时
-    private const float MaxActionTime = 4f;
+    private const float StuckTimeoutClimb = 4f;
+    private const float BaseActionTime = 4f;
+    private const float MaxMobilityActionTime = 12f;
     private const int MaxPositionCorrections = 3;
     private const float CrouchPreDist = 2f;   // Fix 6.4: 预蹲距离（crouchAmount lerp 6/s，达0.88需~0.35s，6格/s行走->2格）
     private const float CrouchPostDist = 2f;  // Fix 6.4: 延迟起身距离（离开低矮区后保持蹲下直到安全距离）
@@ -2241,6 +2365,10 @@ public sealed class NpcPathFollower
 
     public bool IsFinished => _path.Count == 0 || _currentIndex >= _path.Count;
     public Vector2 CurrentTarget => IsFinished ? _body.transform.position : _path[_currentIndex].Position;
+    public Vector2 PathEnd => IsFinished ? _body.transform.position : _path[_path.Count - 1].Position;
+    public PathAction CurrentAction => IsFinished ? PathAction.Walk : _path[_currentIndex].Action;
+    public bool IsCommittedMobilityAction => !IsFinished &&
+        CurrentAction is PathAction.Jump or PathAction.Drop or PathAction.WallClimb or PathAction.Climb or PathAction.Bounce;
     public int RemainingWaypoints => Mathf.Max(0, _path.Count - _currentIndex);
     public bool ForceRepath { get; private set; }  // Fix 6.2: 卡住且位置修正策略耗尽时请求强制重寻路
     public void ClearForceRepath() => ForceRepath = false;
@@ -2262,14 +2390,38 @@ public sealed class NpcPathFollower
 
     public void SetPath(List<PathStep> path)
     {
-        _path = path ?? new List<PathStep>();
+        _path = RemoveShortWalkLoops(path ?? new List<PathStep>());
         _currentIndex = 0;
         _actionTimer = 0f;
         _stuckTimer = 0f;
         _correctionCount = 0;
         _lastPos = _body.transform.position;
+        _actionStartPos = _lastPos;
         ForceRepath = false;
         _motor.Reset();
+    }
+
+    private static List<PathStep> RemoveShortWalkLoops(List<PathStep> source)
+    {
+        if (source.Count < 2) return source;
+        var result = new List<PathStep>(source.Count);
+        foreach (var step in source)
+        {
+            if (result.Count > 0 && step.Action == PathAction.Walk &&
+                result[result.Count - 1].Action == PathAction.Walk &&
+                Vector2.Distance(step.Position, result[result.Count - 1].Position) < 0.5f)
+                continue;
+
+            if (result.Count >= 2 && step.Action == PathAction.Walk &&
+                result[result.Count - 1].Action == PathAction.Walk && result[result.Count - 2].Action == PathAction.Walk &&
+                Vector2.Distance(step.Position, result[result.Count - 2].Position) < 1f)
+            {
+                result.RemoveAt(result.Count - 1);
+                continue;
+            }
+            result.Add(step);
+        }
+        return result;
     }
 
     public void Clear()
@@ -2280,6 +2432,7 @@ public sealed class NpcPathFollower
         _stuckTimer = 0f;
         _correctionCount = 0;
         _lastPos = _body.transform.position;
+        _actionStartPos = _lastPos;
         ForceRepath = false;
         _motor.Reset();
         NpcNativeSuppressor.SetCrouchRequested(_body, false);
@@ -2357,7 +2510,7 @@ public sealed class NpcPathFollower
         }
         else _stuckTimer = 0f;
 
-        if (_actionTimer >= MaxActionTime)
+        if (_actionTimer >= GetActionTimeout(step))
         {
             FailCurrentAction(step, "TIMEOUT");
             return false;
@@ -2369,11 +2522,25 @@ public sealed class NpcPathFollower
         // 避免NPC在目标点附近震荡等到超时才跳过
         if (dist < GetReachDist(step.Action))
         {
+            if (step.Action == PathAction.Crouch && _body.crouchAmount < 0.85f)
+            {
+                ExecuteAction(step, dt);
+                return true;
+            }
+            if (step.Action == PathAction.Stand && (!HasStandingClearance(pos) || _body.crouchAmount > 0.15f))
+            {
+                ExecuteAction(step, dt);
+                return true;
+            }
+            if (step.Action == PathAction.Climb && _body.currentClimbable != null && TryJumpFromRope(pos))
+                return true;
+
             AdvanceWaypoint();
             if (IsFinished) { _body.moveDir = Vector2.zero; return false; }
             step = _path[_currentIndex];
             target = step.Position;
             _actionTimer = 0f;
+            _actionStartPos = pos;
         }
 
         ExecuteAction(step, dt);
@@ -2400,6 +2567,12 @@ public sealed class NpcPathFollower
     /// </summary>
     private void UpdateAvoidance(Vector2 pos)
     {
+        if (!IsFinished && _path[_currentIndex].Action is not (PathAction.Walk or PathAction.Crouch))
+        {
+            _yieldTimer = 0f;
+            return;
+        }
+
         var moveX = _body.moveDir.x;
         var myId = _body.GetInstanceID();
         foreach (var ctrl in NpcController.Instances)
@@ -2432,9 +2605,10 @@ public sealed class NpcPathFollower
 
         // Fix 6.4: 智能蹲下管理 - 预蹲+延迟起身，确保crouchAmount有足够渐变时间
         // 游戏原生crouchAmount lerp速率6/s，达0.88（通过3格通道）需~0.35s，NPC约6格/s行走 -> 需2格预蹲
-        var wantsCrouch = step.Action == PathAction.Crouch;
-        // 预蹲/延迟起身只属于普通Walk过渡。Jump/WallClimb/Drop等机动动作必须立即释放蹲姿，
-        // 否则Motor的crouchAmount门控会形成“持续蹲下→永远不能跳”的闭环。
+        var standingClearance = HasStandingClearance(pos);
+        var wantsCrouch = step.Action != PathAction.Stand &&
+                          (step.Action == PathAction.Crouch || !standingClearance);
+        // 预蹲/延迟起身属于地面姿态过渡；真实头顶净空不足时，无论路点语义都保持蹲姿。
         if (step.Action == PathAction.Walk)
         {
             if (_currentIndex + 1 < _path.Count && _path[_currentIndex + 1].Action == PathAction.Crouch)
@@ -2453,7 +2627,7 @@ public sealed class NpcPathFollower
         NpcNativeSuppressor.SetCrouchRequested(_body, wantsCrouch);
 
         var mobilityAction = step.Action is PathAction.Jump or PathAction.WallClimb or PathAction.Drop or PathAction.Bounce;
-        if (mobilityAction && _body.grounded && _body.crouchAmount > 0.3f)
+        if (mobilityAction && standingClearance && _body.grounded && _body.crouchAmount > 0.3f)
         {
             // Postfix已收到取消蹲下请求；原生碰撞体以6/s恢复。站稳后再交给Motor起跳，
             // 避免蹲姿碰撞体尚未恢复时向墙内起跳或被canJump门控吞掉。
@@ -2475,12 +2649,28 @@ public sealed class NpcPathFollower
             case PathAction.Bounce:
                 ExecuteBounce(horizontalDir, pos, target);
                 break;
+            case PathAction.Stand:
+                _body.moveDir = Vector2.zero;
+                break;
             default:
                 _motor.AutoCrouch = false;  // 路径跟随：蹲下由Crouch路点语义+预蹲逻辑管理
                 _motor.SetDestination(target);
                 _motor.Tick(dt);
                 break;
         }
+    }
+
+    private float GetActionTimeout(PathStep step)
+    {
+        var distance = Vector2.Distance(_actionStartPos, step.Position);
+        return step.Action switch
+        {
+            PathAction.Climb => Mathf.Clamp(distance / 3.0f + 2f, BaseActionTime, MaxMobilityActionTime),
+            PathAction.WallClimb => Mathf.Clamp(Mathf.Abs(step.Position.y - _actionStartPos.y) / 1.2f + 2f,
+                BaseActionTime, MaxMobilityActionTime),
+            PathAction.Bounce => Mathf.Clamp(distance / 5f + 3f, BaseActionTime, 8f),
+            _ => BaseActionTime,
+        };
     }
 
     /// <summary>
@@ -2511,6 +2701,31 @@ public sealed class NpcPathFollower
         if (world == null || fm == null) return false;
         var bp = world.WorldToBlockPos(pos);
         return fm.GetLiquid(bp.x, bp.y) != 0;
+    }
+
+    private bool TryJumpFromRope(Vector2 pos)
+    {
+        if (_currentIndex + 1 >= _path.Count) return false;
+        var exitTarget = _path[_currentIndex + 1].Position;
+        var exitDir = Mathf.Sign(exitTarget.x - pos.x);
+        if (exitDir == 0f) exitDir = Mathf.Sign(_body.moveDir.x);
+        if (exitDir == 0f) exitDir = 1f;
+
+        try { _body.StopClimbing(); } catch { }
+        try { _body.Jump(); } catch { }
+        if (_body.rb != null)
+        {
+            var horizontalSpeed = Mathf.Max(4f, _body.actualMaxSpeed * 0.75f);
+            _body.rb.velocity = new Vector2(exitDir * horizontalSpeed, _body.jumpSpeed);
+        }
+        _body.moveDir = new Vector2(exitDir, 0f);
+        _body.targetLookPos = new Vector3(exitTarget.x, exitTarget.y, 0f);
+        AdvanceWaypoint();
+        _actionTimer = 0f;
+        _actionStartPos = pos;
+        _stuckTimer = 0f;
+        DebugTools.NpcDbg.Log($"[PathFollower] rope exit jump dir={exitDir} pos={pos} target={exitTarget}");
+        return true;
     }
 
     /// <summary>
@@ -2560,6 +2775,13 @@ public sealed class NpcPathFollower
     /// Fix 7.5: 碰撞盒体验证 - 传送目的地整个身体盒无Ground碰撞才可移动。
     /// 防止反复上移穿透天花板/楼板、宽体NPC被送进墙里。收缩10%避免边缘误触。
     /// </summary>
+    private bool HasStandingClearance(Vector2 bodyPos)
+    {
+        var size = _colSize * 0.9f;
+        var center = bodyPos + _colOffset;
+        return Physics2D.OverlapBox(center, size, 0f, NpcPathfinder.GroundMask) == null;
+    }
+
     private bool IsCorrectionTargetFree(Vector2 targetPos)
     {
         var size = _colSize;
@@ -2601,15 +2823,15 @@ public sealed class NpcPathFollower
         var pos = (Vector2)_body.transform.position;
         var mask = NpcPathfinder.GroundMask;
 
-        // 策略1：嵌入地面 -> 梯度上移0.5/1.0/1.5格（Fix 7.5: 目的地盒体验证）
+        var hasStandingClearance = HasStandingClearance(pos);
+        // 只在完整站立空间中允许向上纠正；低洞里上移会把身体顶进天花板并形成循环。
         var overlap = Physics2D.OverlapPoint(pos, mask);
-        if (overlap != null && TryTeleportToFree(pos, LiftOffsets, true, "moved up"))
+        if (hasStandingClearance && overlap != null && TryTeleportToFree(pos, LiftOffsets, true, "moved up"))
             return true;
 
-        // 策略2：双墙夹住 -> 梯度上移（Fix 7.5: 目的地盒体验证）
         var right = Physics2D.Raycast(pos, Vector2.right, 0.4f, mask);
         var left = Physics2D.Raycast(pos, Vector2.left, 0.4f, mask);
-        if (right && left && TryTeleportToFree(pos, LiftOffsets, true, "squeezed out"))
+        if (hasStandingClearance && right && left && TryTeleportToFree(pos, LiftOffsets, true, "squeezed out"))
             return true;
 
         // Fix 6.2 策略3：后退脱困 - 反方向梯度后退1.0/1.5/2.0格（Fix 7.5: 目的地盒体验证）

@@ -39,7 +39,7 @@ public sealed class NpcCatchUp
     private const float TeleportResetDist = 48f;
     private const float TeleportConfirmTime = 6f;
     private const float MeaningfulCatchUp = 6f;
-    private const float TeleportMinInterval = 30f;
+    private const float TeleportMinInterval = 15f;
     private const float FailRetryInterval = 3f;
     private const int SampleCount = 12;
     private const float RingMin = 10f;
