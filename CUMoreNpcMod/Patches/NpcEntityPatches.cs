@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Reflection.Emit;
+using CUMoreNpcMod.Behavior;
 using CUMoreNpcMod.Controller;
 using CUMoreNpcMod.Core;
 using CUMoreNpcMod.Util;
@@ -14,6 +15,21 @@ namespace CUMoreNpcMod.Patches;
 /// </summary>
 public static class NpcEntityPatches
 {
+    [HarmonyPatch(typeof(SpiderHandler), nameof(SpiderHandler.DamageLimb))]
+    public static class SpiderHandler_DamageLimb_NpcRetaliationPatch
+    {
+        [HarmonyPostfix]
+        public static void Postfix(SpiderHandler __instance, Limb __0)
+        {
+            var victim = __0 != null ? __0.body : null;
+            var animal = __instance != null
+                ? __instance.bld ?? __instance.GetComponentInParent<BuildingEntity>()
+                : null;
+            if (victim != null && animal != null && NpcController.IsNpcBody(victim))
+                NpcAnimalAwareness.RecordAttack(victim, animal);
+        }
+    }
+
     [HarmonyPatch(typeof(Body), nameof(Body.DoPickupCheck))]
     public static class Body_DoPickupCheck_Patch
     {
@@ -26,6 +42,17 @@ public static class NpcEntityPatches
                 return false;
             }
             return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Body), nameof(Body.AutoPickUpItem))]
+    public static class Body_AutoPickUpItem_BackpackPatch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(Body __instance, Item item)
+        {
+            return !NpcController.IsNpcBody(__instance)
+                || !NpcEquipment.TryStoreInContainer(__instance, item);
         }
     }
 

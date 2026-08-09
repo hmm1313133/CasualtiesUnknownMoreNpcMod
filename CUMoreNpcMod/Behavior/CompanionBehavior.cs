@@ -580,8 +580,8 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
     }
 
     /// <summary>
-    /// 玩家给予手中物品（§5.1）：武器/绷带/食物均可，进伙伴工具槽（1/2）。
-    /// PickUpItem 内部 SetParent 自动将物品从玩家手中摘下（Body.cs:1699）。
+    /// 玩家给予手中物品（§5.1）：武器进入主手，其他物品优先进入伙伴背包。
+    /// PickUpItem/Container.LoadItem 会自动将物品从玩家手中摘下。
     /// </summary>
     public bool GiveHeldItem()
     {
@@ -595,16 +595,6 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
         // 游戏原生 Body.UseItemInHand 从 handSlot 读取物品；枪和 tool 类近战武器必须进主手。
         var isWeapon = item.GetComponent<GunScript>() != null
             || (item.Stats != null && item.Stats.category == "tool" && item.Stats.usableWithLMB);
-        var slot = isWeapon
-            ? 0
-            : (!NpcBody.HoldingItem(1) ? 1 : (!NpcBody.HoldingItem(2) ? 2 : -1));
-        if (slot < 0)
-        {
-            // 负重提示（§6.3）：工具槽满时 bark
-            Dialogue.OnEvent("cantcarry");
-            return false;
-        }
-
         Item? oldItem = null;
         if (isWeapon && NpcBody.HoldingItem(0))
         {
@@ -613,11 +603,22 @@ public sealed class CompanionBehavior : NpcBehaviorBase, IOutOfBodyTick
             NpcBody.DropItem(0);
         }
 
-        NpcBody.PickUpItem(item, slot, force: true);
-        if (NpcBody.GetItem(slot) != item)
+        bool stored;
+        if (isWeapon)
+        {
+            NpcBody.PickUpItem(item, 0, force: true);
+            stored = NpcBody.GetItem(0) == item;
+        }
+        else
+        {
+            stored = NpcEquipment.StoreItem(NpcBody, item);
+        }
+
+        if (!stored)
         {
             if (oldItem != null)
                 NpcBody.PickUpItem(oldItem, 0, force: true);
+            Dialogue.OnEvent("cantcarry");
             return false;
         }
 

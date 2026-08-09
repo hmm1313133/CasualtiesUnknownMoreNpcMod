@@ -72,13 +72,15 @@ public static class NpcEquipment
 
         var depth = GetBiomeDepth();
 
+        EquipBackpack(body, def.Faction);
+
         switch (def.Faction)
         {
             case NpcFaction.Hostile:
                 EquipHostile(body, depth);
                 break;
             case NpcFaction.Friendly:
-                EquipFriendly(body);
+                EquipFriendly(body, depth);
                 break;
             default:
                 EquipNeutral(body);
@@ -211,22 +213,34 @@ public static class NpcEquipment
     }
 
     /// <summary>
-    /// Friendly（Companion 类）：medical 2-3 件保底≥1 bandage，50% 一件 utility。
+    /// Friendly（Companion 类）：随机武器与防具，medical 3-5 件且保底绷带，65% 一件 utility。
     /// </summary>
-    private static void EquipFriendly(Body body)
+    private static void EquipFriendly(Body body, int depth)
     {
-        // 保底 1 绷带
-        TryEquip(body, "bandage", Slot.Utility);
+        var weaponPool = depth >= 2
+            ? new[] { "pistol", "makeshiftrifle", "shotgun", "rifle" }
+            : new[] { "flimsyknife", "pistol", "makeshiftrifle" };
+        if ((float)_rng.NextDouble() < 0.8f)
+            TryEquip(body, weaponPool[_rng.Next(weaponPool.Length)], Slot.Weapon, RollFriendlyCondition());
 
-        // medical 池再补 1-2 件
-        var extra = _rng.Next(1, 3); // 1~2
+        var helmetPool = new[] { "makeshifthelmet", "bikehelmet", "riothelmet" };
+        if ((float)_rng.NextDouble() < 0.65f)
+            TryEquip(body, helmetPool[_rng.Next(helmetPool.Length)], Slot.Head, RollFriendlyCondition());
+
+        var armorPool = new[] { "bellyarmor", "carapace", "traumarig" };
+        if ((float)_rng.NextDouble() < 0.65f)
+            TryEquip(body, armorPool[_rng.Next(armorPool.Length)], Slot.Body, RollFriendlyCondition());
+
+        TryEquip(body, "bandage", Slot.Utility);
+        var extra = _rng.Next(2, 5); // 加上保底共 3~5 件药品
         for (var i = 0; i < extra; i++)
             TryEquipFromPool(body, "medical", Slot.Utility);
 
-        // 50% 一件 utility
-        if ((float)_rng.NextDouble() < 0.5f)
+        if ((float)_rng.NextDouble() < 0.65f)
             TryEquipFromPool(body, "utility", Slot.Utility);
     }
+
+    private static float RollFriendlyCondition() => 0.55f + (float)_rng.NextDouble() * 0.4f;
 
     /// <summary>
     /// Neutral：轻装。30% 一件 utility + 30% 一件 medical。
@@ -240,6 +254,84 @@ public static class NpcEquipment
     }
 
     // ─── 工具方法 ───
+
+    private static void EquipBackpack(Body body, NpcFaction faction)
+    {
+        string[] pool;
+        float chance;
+        switch (faction)
+        {
+            case NpcFaction.Friendly:
+                pool = new[] { "smallpack", "duffelbag", "bigpack" };
+                chance = 1f;
+                break;
+            case NpcFaction.Hostile:
+                pool = new[] { "smallpack", "duffelbag", "slingbag" };
+                chance = 0.75f;
+                break;
+            default:
+                pool = new[] { "smallpack", "slingbag" };
+                chance = 0.5f;
+                break;
+        }
+
+        if ((float)_rng.NextDouble() < chance)
+            TryEquip(body, pool[_rng.Next(pool.Length)], Slot.Body, RollFriendlyCondition());
+    }
+
+    /// <summary>优先装入穿戴容器，其次手持容器，最后才占用普通物品槽。</summary>
+    public static bool StoreItem(Body body, Item item)
+    {
+        if (body == null || item == null) return false;
+        if (TryStoreInContainer(body, item)) return true;
+
+        if (body.slots != null)
+        {
+            for (var i = 1; i < body.slots.Length; i++)
+            {
+                if (body.HoldingItem(i)) continue;
+                body.PickUpItem(item, i, force: true);
+                if (body.GetItem(i) == item) return true;
+            }
+        }
+
+        body.AutoPickUpItem(item);
+        return body.GetAllItemsThorough().Contains(item);
+    }
+
+    public static bool TryStoreInContainer(Body body, Item item)
+    {
+        if (body == null || item == null) return false;
+
+        var wearables = body.GetAllWearables();
+        foreach (var wearable in wearables)
+        {
+            if (wearable?.Stats?.wearSlotId != "back") continue;
+            if (TryLoadContainer(wearable.GetComponent<Container>(), item)) return true;
+        }
+        foreach (var wearable in wearables)
+        {
+            if (wearable?.Stats?.wearSlotId == "back") continue;
+            var container = wearable != null ? wearable.GetComponent<Container>() : null;
+            if (TryLoadContainer(container, item)) return true;
+        }
+
+        if (body.slots == null) return false;
+        for (var i = 0; i < body.slots.Length; i++)
+        {
+            var held = body.GetItem(i);
+            var container = held != null ? held.GetComponent<Container>() : null;
+            if (TryLoadContainer(container, item)) return true;
+        }
+        return false;
+    }
+
+    private static bool TryLoadContainer(Container? container, Item item)
+    {
+        if (container == null || container.mItem == item || !container.CanHoldItem(item)) return false;
+        container.LoadItem(item);
+        return item.ParentContainer() == container;
+    }
 
     private static int GetBiomeDepth()
     {
@@ -352,12 +444,7 @@ public static class NpcEquipment
                         return false;
                     }
 
-                    if (!body.HoldingItem(1))
-                        body.PickUpItem(itemComp, 1, force: true);
-                    else if (!body.HoldingItem(2))
-                        body.PickUpItem(itemComp, 2, force: true);
-                    else
-                        body.AutoPickUpItem(itemComp);
+                    StoreItem(body, itemComp);
 
                     if (!body.GetAllItemsThorough().Contains(itemComp))
                     {

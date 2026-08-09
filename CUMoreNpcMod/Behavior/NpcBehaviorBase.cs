@@ -40,6 +40,7 @@ public abstract class NpcBehaviorBase
     protected readonly NpcDialogueHandler Dialogue;
     protected readonly NpcPathFollower PathFollower;
     private readonly NpcSelfTreatment _selfTreatment;
+    private readonly NpcTrapAwareness _trapAwareness;
 
     // ─── 状态 ───
     public NpcState State { get; protected set; } = NpcState.Idle;
@@ -110,6 +111,7 @@ public abstract class NpcBehaviorBase
         Dialogue = new NpcDialogueHandler(npcBody, def.Key);
         PathFollower = new NpcPathFollower(npcBody);
         _selfTreatment = new NpcSelfTreatment(npcBody);
+        _trapAwareness = new NpcTrapAwareness(npcBody, def.DetectionRange);
         _baseMaxSpeed = npcBody.maxSpeed;
         AnchorPoint = npcBody.transform.position;
         CurrentMoveTarget = AnchorPoint;
@@ -219,6 +221,16 @@ public abstract class NpcBehaviorBase
         Senses.Tick(dt);
         Combat.Tick(dt);
         Dialogue.Tick(dt);
+        _trapAwareness.Tick(dt, Definition.Faction == NpcFaction.Friendly, Dialogue);
+
+        if (TickAnimalInteraction(dt))
+        {
+            if (HasMoveTarget)
+                FollowPath(dt);
+            else
+                NpcBody.moveDir = Vector2.zero;
+            return;
+        }
 
         // 仅在完全脱离战斗时自疗；仍有威胁记忆或处于追击/调查状态时不能原地施放。
         if (_selfTreatment.Tick(dt, IsCombatEngaged))
@@ -263,6 +275,49 @@ public abstract class NpcBehaviorBase
                 }
             }
         }
+    }
+
+    private bool TickAnimalInteraction(float dt)
+    {
+        var animal = Senses.CurrentAnimalThreat;
+        if (animal == null || animal.health < 0.5f) return false;
+
+        // 敌对 NPC 正在与可见玩家交战时维持原阵营主目标。
+        if (Definition.Faction == NpcFaction.Hostile && Senses.CanSeePlayer) return false;
+
+        var npcPos = (Vector2)NpcBody.transform.position;
+        var targetPos = (Vector2)animal.transform.position;
+        var distance = Vector2.Distance(npcPos, targetPos);
+        var kind = NpcAnimalAwareness.Classify(animal);
+        var hasGun = Combat.HasUsableGun();
+
+        if (kind == NpcAnimalKind.ElderThornback && !hasGun)
+        {
+            var away = (npcPos - targetPos).normalized;
+            if (away == Vector2.zero)
+                away = NpcBody.transform.right.x >= 0f ? Vector2.right : Vector2.left;
+            SetMoveTarget(npcPos + away * Mathf.Max(10f, Definition.DetectionRange * 0.75f));
+            SetLookAt(targetPos);
+            return true;
+        }
+
+        SetLookAt(targetPos);
+        if (hasGun && distance <= NpcCombatHandler.ShootRange)
+        {
+            HasMoveTarget = false;
+            Combat.TryShoot(targetPos);
+        }
+        else if (distance <= Definition.AttackRange)
+        {
+            HasMoveTarget = false;
+            if (Combat.TryAttackAnimal(animal) && animal.health < 0.5f)
+                OnTargetKilled(null, animal);
+        }
+        else
+        {
+            SetMoveTarget(targetPos);
+        }
+        return true;
     }
 
     // ─── 状态转换逻辑 ───

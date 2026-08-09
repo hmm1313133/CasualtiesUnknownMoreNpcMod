@@ -699,6 +699,7 @@ public static class NpcPathfinder
     public static bool CanReachDirectly(Vector2 from, Vector2 to, Body? body)
     {
         if (!HasLineOfSight(from, to)) return false;
+        if (body != null && !NpcTrapAwareness.SegmentIsSafe(from, to)) return false;
 
         var dy = to.y - from.y;
         var dx = Mathf.Abs(to.x - from.x);
@@ -870,15 +871,22 @@ public static class NpcPathfinder
             var center = world.BlockToWorldPos(new Vector2Int((minX + maxX) / 2, (minY + maxY) / 2));
             var size = new Vector2(_width, _height);
             var colliders = Physics2D.OverlapBoxAll(center, size, 0f);
+            var scannedTraps = new HashSet<int>();
             foreach (var col in colliders)
             {
                 if (col == null) continue;
                 var isBuilding = ((1 << col.gameObject.layer) & GroundMask) != 0 &&
                                  col.TryGetComponent<BuildingEntity>(out _);
-                var isHazard = IsHazardEntity(col);
+                var isHazard = NpcTrapAwareness.TryIdentify(col, out var trap);
+                if (isHazard && !scannedTraps.Add(trap.Source.GetInstanceID())) isHazard = false;
                 if (!isBuilding && !isHazard) continue;
 
                 var b = col.bounds;
+                if (isHazard)
+                {
+                    var extent = new Vector2(trap.Radius, trap.Radius);
+                    b.SetMinMax(trap.Position - extent, trap.Position + extent);
+                }
                 var bMin = world.WorldToBlockPos(b.min);
                 var bMax = world.WorldToBlockPos(b.max);
 
@@ -891,7 +899,12 @@ public static class NpcPathfinder
                         if (lx < 0 || lx >= _width || ly < 0 || ly >= _height) continue;
                         var index = lx * _height + ly;
                         if (isBuilding) _solid[index] = true;
-                        if (isHazard) _entityHazard[index] = true;
+                        if (isHazard)
+                        {
+                            var cellPos = world.BlockToWorldPos(new Vector2Int(bx, by));
+                            if (NpcTrapAwareness.IsPointThreatened(trap, cellPos))
+                                _entityHazard[index] = true;
+                        }
                     }
                 }
             }
@@ -966,16 +979,6 @@ public static class NpcPathfinder
             if (!IsSolid(wx, wy - 1)) return false;  // 地面
             return IsBodyFit(wx, wy, CrouchClearance);
         }
-    }
-
-    /// <summary>Fix 8.4: 判断碰撞体是否属于危害实体（尖刺/地雷/捕兽夹/铁丝网/枪雷）。</summary>
-    private static bool IsHazardEntity(Collider2D col)
-    {
-        return col.TryGetComponent<MineScript>(out _) ||
-               col.TryGetComponent<SpikeStabberScript>(out _) ||
-               col.TryGetComponent<BearTrap>(out _) ||
-               col.TryGetComponent<BarbedFence>(out _) ||
-               col.TryGetComponent<GunmineScript>(out _);
     }
 
     // ─── 路点图构建 ───

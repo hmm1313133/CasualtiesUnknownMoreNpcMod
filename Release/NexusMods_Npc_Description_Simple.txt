@@ -1,4 +1,4 @@
-Version: 0.7.3.0
+Version: 0.7.4.0
 Author: hmm1313133
 Mod GUID: com.cu.morenpcmod
 
@@ -8,7 +8,7 @@ Mod GUID: com.cu.morenpcmod
 
   /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\
 
-   This is an EARLY PREVIEW release (v0.7.3.0).
+   This is an EARLY PREVIEW release (v0.7.4.0).
 
    - It is a work-in-progress build, NOT a finished product.
    - You WILL encounter bugs, glitches, and rough edges.
@@ -68,6 +68,9 @@ Armed enemies that spawn in the world and hunt you down.
   helmets; from layer 2 they gain pistols and shotguns, and deep Raiders
   wield rifles, riot helmets, and trauma rigs. They also carry bandages
   and medical supplies for self-treatment.
+- **Animal combat**: Proactively hunts hostile animals (Wall Biters, Sand
+  Stalkers, Elder Thornbacks) at any range; other animals are engaged on
+  proximity or retaliation. Keeps priority on visible players during combat.
 
 ------------------------------------------------------------
 COMPANION (Friendly)
@@ -90,10 +93,20 @@ A friendly NPC that follows you and watches your back.
 - **Self-defense**: Engages threats in melee range, or at range (18 tiles)
   if equipped with a gun. Falls back behind you when badly hurt.
   Companions hold fire if the player or another friendly NPC is in the line
-  of fire.
+  of fire. Proactively engages hostile animals (Wall Biters, Sand Stalkers,
+  Elder Thornbacks); flees from Elder Thornbacks if unarmed.
+- **Trap awareness**: Detects nearby traps (spikes, mines, bear traps,
+  barbed wire, gun mines, turrets, sound cannons) and warns you with
+  directional voice cues. Pathfinding automatically routes around trap
+  hazard zones.
+- **Depth-scaled gear**: Companions now spawn with weapons, helmets, body
+  armor, and backpacks that scale with underground depth - similar to
+  Raiders. Items given to a Companion are stored in their backpack first.
 - **Catch-up**: If you get too far ahead, the Companion sprints to catch up
-  (1.6x speed). If you're way out of range and off-screen, it safely
-  teleports nearby so you're never permanently separated.
+  (1.6x speed). If you're way out of range and off-screen for a sustained
+  period, it safely teleports nearby so you're never permanently separated.
+  Teleport locks the approach side so the Companion always runs in from the
+  same direction it fell behind.
 - **Emotion system**: A dual-axis mood model (Mood: -100 to +100, Trauma: 0
   to 100) drives behavioral changes. The Companion has a companion aura (Mood
   slowly rises near you), feels lonely when far away, and reacts to events:
@@ -320,7 +333,7 @@ INSTALLATION
 ===========================================================
 
 1. Install BepInEx 5.x if not already installed.
-2. Download CUMoreNpcMod_v0.7.3.0.zip
+2. Download CUMoreNpcMod_v0.7.4.0.zip
 3. Extract into BepInEx/plugins/CUMoreNpcMod/
    BepInEx/
    └── plugins/
@@ -346,6 +359,54 @@ Enable Debug > VerboseNpcLogs or press F10 in-game for detailed diagnostics.
 ===========================================================
 CHANGELOG
 ===========================================================
+
+v0.7.4.0 (2026-08-09)
+---------------------
+NPC trap awareness, animal combat, Companion equipment overhaul, and
+teleport reliability improvements.
+
+NEW: NPC Trap Awareness
+- NPCs now detect and pathfind around traps: spikes, mines, bear traps,
+  barbed wire, gun mines, turrets, sound cannons, sawblades, and coils.
+- The pathfinding grid marks trap threat zones as hazards, and direct-
+  movement checks reject routes that cross active traps.
+- Companions warn you about nearby traps with directional voice cues
+  ("Trap on the left!", "Sound cannon ahead! Find cover!", etc.).
+  Warnings are throttled and only fire for traps in line of sight.
+
+NEW: NPC Animal Combat
+- NPCs now proactively engage hostile animals. Wall Biters, Sand
+  Stalkers, and Elder Thornbacks are treated as proactive threats
+  regardless of distance; other animals are engaged on proximity or
+  after attacking the NPC.
+- Elder Thornbacks: NPCs without a gun flee instead of fighting.
+- Animal attacks on NPCs are recorded for 10 seconds, ensuring
+  retaliation even if the animal moves out of sight.
+- Both factions (Raider and Companion) share the same animal threat
+  logic. Raiders keep priority on visible players during combat.
+
+IMPROVED: Companion Equipment
+- Companions now spawn with depth-scaled gear, matching the Raider
+  equipment system: weapons, helmets, body armor, and backpacks.
+  Surface Companions get knives/pistols; deep Companions get rifles
+  and riot gear.
+- Non-weapon items given to a Companion are now stored in their
+  backpack container first, then tool slots - no more "can't carry"
+  when the backpack has room.
+- Auto-pickup (e.g. walking over items) now fills containers too.
+
+IMPROVED: Teleport Reliability
+- Teleport distance threshold raised (45 -> 60) with hysteresis reset
+  at 48, reducing premature teleports.
+- Requires 6 seconds of continuous off-screen confirmation before
+  triggering, with a check that the NPC hasn't caught up meaningfully
+  via normal sprinting in that window.
+- Minimum interval between teleports raised to 30 seconds; the
+  Companion is expected to run, not teleport, to keep up.
+- Approach side is locked at the moment the Companion falls behind,
+  preventing it from appearing on the opposite side of the player
+  after teleporting. Landing scoring also preserves approach height
+  for a natural "ran in from the same direction" feel.
 
 v0.7.3.0 (2026-08-05)
 ---------------------

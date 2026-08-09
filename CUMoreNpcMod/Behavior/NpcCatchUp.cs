@@ -6,17 +6,18 @@ namespace CUMoreNpcMod.Behavior;
 /// <summary>
 /// 伙伴分级追赶与离屏传送（NPC_REDESIGN §5.6）。
 ///
-/// 距离带：5-20 正常跟随 / 20-45 冲刺 ×1.6（GetSpeedMultiplier） / &gt;45 传送评估。
+/// 距离带：5-20 正常跟随 / &gt;20 冲刺 ×1.6（GetSpeedMultiplier） / &gt;60 持续离屏才评估传送。
 ///
-/// 传送 6 条件（全部满足才触发，先跑后传不穿帮）：
-/// ① 距离 &gt; 45（滞回，传送后自然重置）
-/// ② NPC 不在玩家视野：视口外（viewport 外扩 10%）或 玩家↔NPC 无 LOS
-/// ③ 非战斗状态（由调用方保证：仅 Follow/Idle 状态调用本类）
-/// ④ NPC 可移动：IsMobile = conscious && standing && shock&lt;=10 && legSpeedMult&gt;0.01
+/// 普通传送条件（全部满足才触发，优先正常追赶）：
+/// ① 距离持续 &gt; 60，回到 48 内完全重置确认
+/// ② NPC 连续 6 秒不在玩家视野：视口外（viewport 外扩 10%）或 玩家↔NPC 无 LOS
+/// ③ 确认期内没有通过正常奔跑追回至少 6 格
+/// ④ 非战斗状态（由调用方保证：仅 Follow/Idle 状态调用本类）
+/// ⑤ NPC 可移动：IsMobile = conscious && standing && shock&lt;=10 && legSpeedMult&gt;0.01
 ///    （与 Body.cs:3005 ragdoll 条件、:1938 起身条件同源；昏迷/倒地/休克/断腿不传送，
-///     不满足时放弃本次，1s 后重试，状态恢复后自然可传）
-/// ⑤ 距上次尝试 ≥3s（无玩法冷却，仅摊薄采样开销）
-/// ⑥ 玩家存活且意识清醒
+///     状态恢复后自然可重新确认）
+/// ⑥ 距上次成功评估 ≥30s；落点失败后 3s 再试
+/// ⑦ 玩家存活且意识清醒
 ///
 /// 落点：两轮采样——第1轮真离屏环（视口对角线+2~8格，要求视口外，开阔环境首选，
 /// 从屏幕外跑进来不穿帮）；第2轮近环10-16格（要求厚墙≥2格遮挡：双向射线测遮挡厚度，
@@ -24,7 +25,7 @@ namespace CUMoreNpcMod.Behavior;
 /// 过滤：可站立 + 隐藏 + 无危害（TileCache.GetGroundHazard / GetLiquid）
 /// + RegionGraph 连通（IsRegionReachable，空气不连通=物理隔绝=必然不可达）
 /// + OverlapBox 防嵌墙（与 IsCorrectionTargetFree 同式，NpcPathfinder.cs:2449）；
-/// 偏好玩家移动方向侧后方。全失败 1s 后重试。
+/// 锁定伙伴进入远距离状态时所在的一侧，禁止跨侧出现。全失败 3s 后重试。
 /// （旧版近环"视口外或无LOS"过松：1格薄地板即判隐藏 → 传到玩家附近/正下方穿帮；
 ///   更旧版"视口外且无LOS"过严 → 近环全灭恒不触发；现按轮次分离两种隐藏语义。）
 ///
@@ -34,9 +35,12 @@ namespace CUMoreNpcMod.Behavior;
 public sealed class NpcCatchUp
 {
     private const float SprintMinDist = 20f;
-    private const float TeleportDist = 45f;
-    private const float TeleportMinInterval = 8f;   // 两次传送最小间隔（3s 太短会演变成"靠传送赶路"）
-    private const float FailRetryInterval = 1f;
+    private const float TeleportDist = 60f;
+    private const float TeleportResetDist = 48f;
+    private const float TeleportConfirmTime = 6f;
+    private const float MeaningfulCatchUp = 6f;
+    private const float TeleportMinInterval = 30f;
+    private const float FailRetryInterval = 3f;
     private const int SampleCount = 12;
     private const float RingMin = 10f;
     private const float RingMax = 16f;
@@ -60,6 +64,10 @@ public sealed class NpcCatchUp
     private float _pantTimer = -1f;    // 传送后喘气台词延迟
     private float _barkCooldown;       // 冲刺台词节流
     private float _emergencyTeleportCooldown;
+    private float _farHiddenTimer;
+    private float _farStartDistance;
+    private float _lockedApproachSide;
+    private float _lockedApproachHeight;
 
 
     /// <summary>
@@ -82,9 +90,9 @@ public sealed class NpcCatchUp
         if (_emergencyTeleportCooldown > 0f) _emergencyTeleportCooldown -= dt;
     }
 
-    /// <summary>距离带冲刺倍率：20-45 格 ×1.6（§5.6 第一级），其余 1。</summary>
+    /// <summary>距离超过 20 格持续冲刺，优先通过正常移动追上玩家。</summary>
     public float GetSpeedMultiplier(float distToPlayer)
-        => distToPlayer is >= SprintMinDist and <= TeleportDist ? 1.6f : 1f;
+        => distToPlayer >= SprintMinDist ? 1.6f : 1f;
 
     /// <summary>每帧调用（仅 Companion Follow/Idle 状态、非待命时）。</summary>
     public void Tick(float dt, Body player)
@@ -110,27 +118,48 @@ public sealed class NpcCatchUp
             _dialogue.OnEvent("catchup");
         }
 
-        // ── 传送 6 条件 ──
-        if (dist <= TeleportDist) return;                                   // ①
-        if (!IsHiddenFromPlayer(npcPos, playerPos))                         // ②
+        // 只有持续远离且不可见、正常追赶又没有明显进展时，才允许普通传送。
+        if (dist <= TeleportResetDist)
         {
-            DebugTools.NpcDbg.LogThrottled("catchup_gate", 2f,
-                $"[CatchUp] gate2 blocked: NPC visible at {npcPos}, dist={dist:F1}");
+            ResetFarConfirmation();
             return;
         }
-        if (!IsMobile(_npcBody))                                            // ④
+        if (dist <= TeleportDist || !IsHiddenFromPlayer(npcPos, playerPos) ||
+            !IsMobile(_npcBody) || !player.alive || !player.conscious)
         {
-            DebugTools.NpcDbg.LogThrottled("catchup_gate", 2f,
-                $"[CatchUp] gate4 blocked: not mobile (conscious={_npcBody.conscious} standing={_npcBody.standing} shock={_npcBody.shock:F1} legMult={_npcBody.legSpeedMult:F2})");
-            _teleportCooldown = FailRetryInterval;
+            ResetFarConfirmation();
             return;
         }
-        if (_teleportCooldown > 0f) return;                                 // ⑤
-        if (!player.alive || !player.conscious) return;                     // ⑥
 
-        DebugTools.NpcDbg.Log($"[CatchUp] teleport eval: npc={npcPos} player={playerPos} dist={dist:F1}");
+        if (_farHiddenTimer <= 0f)
+        {
+            _farStartDistance = dist;
+            var sideDelta = npcPos.x - playerPos.x;
+            _lockedApproachSide = Mathf.Abs(sideDelta) > 1f ? Mathf.Sign(sideDelta) : 0f;
+            _lockedApproachHeight = npcPos.y;
+        }
+        _farHiddenTimer += dt;
+
+        // 已靠正常奔跑追回明显距离时重新观察，不奖励正在成功的追赶以一次传送。
+        if (_farStartDistance - dist >= MeaningfulCatchUp)
+        {
+            ResetFarConfirmation();
+            return;
+        }
+        if (_farHiddenTimer < TeleportConfirmTime || _teleportCooldown > 0f) return;
+
+        DebugTools.NpcDbg.Log($"[CatchUp] teleport eval after {_farHiddenTimer:F1}s hidden: npc={npcPos} player={playerPos} dist={dist:F1} side={_lockedApproachSide:F0}");
         _teleportCooldown = TeleportMinInterval;
-        TryTeleport(playerPos, player);
+        TryTeleport(playerPos, player, _lockedApproachSide);
+        ResetFarConfirmation();
+    }
+
+    private void ResetFarConfirmation()
+    {
+        _farHiddenTimer = 0f;
+        _farStartDistance = 0f;
+        _lockedApproachSide = 0f;
+        _lockedApproachHeight = 0f;
     }
 
     /// <summary>
@@ -265,11 +294,14 @@ public sealed class NpcCatchUp
         return false;
     }
 
-    private void TryTeleport(Vector2 playerPos, Body player)
+    private void TryTeleport(Vector2 playerPos, Body player, float lockedSide)
     {
-        // 玩家移动方向（偏好落点在侧后方=来路方向，增强"一路跑来"观感）
+        // 落点必须保持伙伴原本相对玩家的来向；玩家瞬时转向不能让伙伴跨侧出现。
         var playerMove = player.rb != null ? (Vector2)player.rb.velocity : Vector2.zero;
-        var preferDir = playerMove.sqrMagnitude > 0.5f ? -playerMove.normalized : Vector2.zero;
+        var movementSide = playerMove.sqrMagnitude > 0.5f ? -Mathf.Sign(playerMove.x) : 0f;
+        var approachSide = lockedSide != 0f ? lockedSide : movementSide;
+        if (approachSide == 0f) approachSide = -1f;
+        var preferDir = new Vector2(approachSide, 0f);
 
         var playerBlock = NpcPathfinder.BodyCenterToStandableBlock(playerPos);
 
@@ -300,13 +332,11 @@ public sealed class NpcCatchUp
             // 诊断：各过滤阶段的拒绝计数
             var rejStand = 0; var rejDy = 0; var rejHidden = 0; var rejHazard = 0; var rejRegion = 0; var rejBox = 0;
 
-            for (var i = 0; i < SampleCount && best == null; i++)
+            for (var i = 0; i < SampleCount; i++)
             {
                 // 水平带采样：圆周随机在44格半径配合|dy|<=12会先天淘汰约3/4候选。
                 // 传送目标是从视野左右外侧跑入，故独立采样水平距离和受控高差。
-                var side = UnityEngine.Random.value < 0.5f ? -1f : 1f;
-                if (preferDir != Vector2.zero && Mathf.Abs(preferDir.x) > 0.25f && i < SampleCount / 2)
-                    side = Mathf.Sign(preferDir.x);
+                var side = approachSide;
                 var candidate = playerPos + new Vector2(
                     side * UnityEngine.Random.Range(rMin, rMax),
                     UnityEngine.Random.Range(-maxDy, maxDy));
@@ -335,9 +365,12 @@ public sealed class NpcCatchUp
                 if (!IsLandingBoxFree(standable)) { rejBox++; continue; }
                 if (!NpcPathfinder.IsRegionReachable(block, playerBlock)) { rejRegion++; continue; }
 
-                // 评分：偏好玩家移动方向侧后方
+                // 评分：保持原来一侧，并尽量沿伙伴掉队前所在高度从原路追入。
                 var toLanding = (standable - playerPos).normalized;
-                var score = preferDir != Vector2.zero ? Vector2.Dot(toLanding, preferDir) : 0f;
+                var directionScore = Vector2.Dot(toLanding, preferDir) * 4f;
+                var routeHeightPenalty = Mathf.Abs(standable.y - _lockedApproachHeight) * 0.12f;
+                var playerHeightPenalty = Mathf.Abs(standable.y - playerPos.y) * 0.08f;
+                var score = directionScore - routeHeightPenalty - playerHeightPenalty;
                 if (score > bestScore)
                 {
                     bestScore = score;

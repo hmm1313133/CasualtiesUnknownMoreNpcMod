@@ -181,8 +181,10 @@ public sealed class NpcSenses
         }
 
         // ── 威胁裁决 ──
-        BuildingEntity? threat = null;
-        var threatDist = float.MaxValue;
+        BuildingEntity? threat = NpcAnimalAwareness.GetRecentAttacker(_npcBody);
+        var threatDist = threat != null
+            ? Vector2.Distance(npcPos, (Vector2)threat.transform.position)
+            : float.MaxValue;
         var player = GetPlayerBody();
 
         if (_faction == NpcFaction.Friendly)
@@ -194,9 +196,14 @@ public sealed class NpcSenses
                 var aPos = (Vector2)a.transform.position;
                 var dSelf = Vector2.Distance(npcPos, aPos);
                 var dPlayer = playerPos.HasValue ? Vector2.Distance(playerPos.Value, aPos) : float.MaxValue;
-                if (dSelf > FriendlyThreatRadius && dPlayer > FriendlyThreatRadius) continue;
+                var proactive = NpcAnimalAwareness.IsProactivelyHostile(a);
+                if (!proactive && dSelf > FriendlyThreatRadius && dPlayer > FriendlyThreatRadius) continue;
                 var d = Mathf.Min(dSelf, dPlayer);
-                if (d < threatDist) { threatDist = d; threat = a; }
+                if (d < threatDist || NpcAnimalAwareness.Classify(a) == NpcAnimalKind.ElderThornback)
+                {
+                    threatDist = d;
+                    threat = a;
+                }
             }
 
             // Friendly：可视敌对 NPC（护卫反击 Raider）
@@ -212,14 +219,18 @@ public sealed class NpcSenses
                 if (d < hostileDist) { hostileDist = d; CurrentHostileNpc = ctrl; }
             }
         }
-        else if (_faction == NpcFaction.Hostile)
+        else
         {
-            // Hostile：动物近身 = 被攻击，反击
+            // 非友好阵营：主动应对明确敌对生物；其他动物仅在近身或实际攻击后反击。
             foreach (var a in _visibleAnimals)
             {
                 var d = Vector2.Distance(npcPos, (Vector2)a.transform.position);
-                if (d > HostileRetaliateRange) continue;
-                if (d < threatDist) { threatDist = d; threat = a; }
+                if (!NpcAnimalAwareness.IsProactivelyHostile(a) && d > HostileRetaliateRange) continue;
+                if (d < threatDist || NpcAnimalAwareness.Classify(a) == NpcAnimalKind.ElderThornback)
+                {
+                    threatDist = d;
+                    threat = a;
+                }
             }
         }
 
@@ -744,6 +755,7 @@ public sealed class NpcDialogueHandler
         // 某些事件可以重复触发（攻击、受伤、警觉、换弹、急救/追赶/情感相关），其他事件只触发一次
         var repeatable = eventType is "attack" or "hit" or "alert" or "reload" or "firstaid" or "needbandage" or "catchup" or "pant" or "help" or "thanks"
             or "comfort" or "hug" or "hugdirty" or "cantcarry" or "stock_bandage" or "stock_drug"
+            or "trap_feet" or "trap_left" or "trap_right" or "trap_soundcannon" or "trap_turret" or "trap_gunmine"
             // P2 情感事件（§7 白名单扩展）
             or "hugcomfort" or "dontdie" or "dontdie2" or "breakdown" or "danger" or "morning" or "comforted"
             // P3：mindwipe 麻木空闲池可重复（lastwords_* 保持 once-only）
