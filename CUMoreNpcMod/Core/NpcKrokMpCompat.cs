@@ -43,6 +43,10 @@ public static class NpcKrokMpCompat
     private static FieldInfo? _isLoadedInField;        // Server_PlayerState.is_loaded_in
     private static MethodInfo? _getPersistentIdMethod; // NetPlayer.GetPersistentId()
     private static MethodInfo? _queueHealthSyncMethod; // MedicalSync.Server_QueueSendCharacterHealth(NetBody, bool)
+    private static MethodInfo? _getLocalNetBodyMethod; // NetPlayer.GetLocalNetBodyNullable()
+    private static MethodInfo? _canBeCarriedMethod;    // NetBody.CanBeCarriedBySomeone()
+    private static FieldInfo? _carryingPersonField;    // NetBody.carrying_person
+    private static MethodInfo? _carryMethod;           // ClientMain._PLRINT_Carry(NetBody)
 
     internal static MethodInfo? ServerMeleeDamageMethod { get; private set; }
 
@@ -90,6 +94,7 @@ public static class NpcKrokMpCompat
             var serverPlayerStateType = asm.GetType("KrokoshaCasualtiesMP.Server_PlayerState");
             var medicalSyncType = asm.GetType("KrokoshaCasualtiesMP.MedicalSync");
             var attackPatchType = asm.GetType("KrokoshaCasualtiesMP.Body_Attack_MultiplayerPatch");
+            var clientMainType = asm.GetType("KrokoshaCasualtiesMP.ClientMain");
 
             if (netType != null)
             {
@@ -116,6 +121,9 @@ public static class NpcKrokMpCompat
                     "ApplyNameAndColor", BindingFlags.Public | BindingFlags.Instance, null,
                     new[] { typeof(string), typeof(Color) }, null);
                 TooltipMethod = netBodyType.GetMethod("DoMouseHoverTooltip", BindingFlags.Public | BindingFlags.Instance);
+                _canBeCarriedMethod = netBodyType.GetMethod(
+                    "CanBeCarriedBySomeone", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                _carryingPersonField = netBodyType.GetField("carrying_person", BindingFlags.Public | BindingFlags.Instance);
             }
 
             if (netPlayerType != null)
@@ -125,7 +133,13 @@ public static class NpcKrokMpCompat
                 _netPlayerBodyField = netPlayerType.GetField("body", BindingFlags.Public | BindingFlags.Instance);
                 _serverPlayerStateField = netPlayerType.GetField("server_plrstate", BindingFlags.Public | BindingFlags.Instance);
                 _getPersistentIdMethod = netPlayerType.GetMethod("GetPersistentId", BindingFlags.Public | BindingFlags.Instance);
+                _getLocalNetBodyMethod = netPlayerType.GetMethod(
+                    "GetLocalNetBodyNullable", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
             }
+
+            if (clientMainType != null && netBodyType != null)
+                _carryMethod = clientMainType.GetMethod(
+                    "_PLRINT_Carry", PublicStatic, null, new[] { netBodyType }, null);
 
             if (serverPlayerStateType != null)
             {
@@ -414,6 +428,56 @@ public static class NpcKrokMpCompat
 
         try { _queueHealthSyncMethod.Invoke(null, new object[] { netBody, force }); }
         catch (Exception ex) { Plugin.Log.LogWarning($"[NpcKrokMpCompat] Health sync failed: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// KrokMP 携带入口是否适用于该 NPC，并返回当前是否满足其原生携带条件。
+    /// 返回 false 时菜单不显示；返回 true 且 canCarry=false 时显示为禁用。
+    /// </summary>
+    public static bool CanOfferCarry(Body? body, out bool canCarry)
+    {
+        canCarry = false;
+        if (body == null || !Available || !IsNetworkRunning || NetBodyType == null ||
+            _getLocalNetBodyMethod == null || _canBeCarriedMethod == null ||
+            _carryingPersonField == null || _carryMethod == null)
+            return false;
+
+        try
+        {
+            var target = body.GetComponent(NetBodyType);
+            var local = _getLocalNetBodyMethod.Invoke(null, null);
+            if (target == null || local == null)
+                return false;
+
+            canCarry = _canBeCarriedMethod.Invoke(target, null) is true &&
+                       _carryingPersonField.GetValue(local) == null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcKrokMpCompat] Carry availability check failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>通过 KrokMP 原生客户端/服务端链请求背起 NPC。</summary>
+    public static bool TryCarryNpc(Body? body)
+    {
+        if (!CanOfferCarry(body, out var canCarry) || !canCarry || NetBodyType == null || _carryMethod == null)
+            return false;
+
+        try
+        {
+            var target = body!.GetComponent(NetBodyType);
+            if (target == null) return false;
+            _carryMethod.Invoke(null, new[] { target });
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NpcKrokMpCompat] Carry request failed: {ex.Message}");
+            return false;
+        }
     }
 
     /// <summary>从 Body 解析其 NetBody，并在服务器端请求生命同步。</summary>

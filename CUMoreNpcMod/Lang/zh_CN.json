@@ -118,6 +118,7 @@
     "npc.menu.release": "让它解脱……",
     "npc.menu.release_confirm": "确认解脱（无法挽回）",
     "npc.menu.loot": "搜身",
+    "npc.menu.carry": "背起",
     "npc.menu.rename": "取名",
     "npc.menu.close": "关闭",
     "npc.menu.healthview": "[{0}] 检查身体",

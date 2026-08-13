@@ -118,6 +118,7 @@
     "npc.menu.release": "Let it go...",
     "npc.menu.release_confirm": "Confirm release (irreversible)",
     "npc.menu.loot": "Loot Body",
+    "npc.menu.carry": "Carry",
     "npc.menu.rename": "Rename",
     "npc.menu.close": "Close",
     "npc.menu.healthview": "[{0}] Check Health",

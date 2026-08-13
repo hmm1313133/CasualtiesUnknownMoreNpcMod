@@ -1,4 +1,5 @@
 using CUMoreNpcMod.Behavior;
+using CUMoreNpcMod.Core;
 using CUMoreNpcMod.Ecology;
 using CUMoreNpcMod.Util;
 using TMPro;
@@ -345,6 +346,13 @@ public static class NpcCommandMenu
                             Open(target); // 重开菜单显示确认项（Open 会保留匹配目标的确认状态）
                         }, true));
                 }
+                // KrokMP 原生携带：仅倒地且已注册为 NetBody 的伙伴可被背起。
+                if (NpcKrokMpCompat.CanOfferCarry(target.Body, out var canCarry))
+                    items.Add((I18n.Tr("npc.menu.carry"), () =>
+                    {
+                        NpcKrokMpCompat.TryCarryNpc(target.Body);
+                        Close();
+                    }, canCarry));
                 // 取名（重命名）：打开输入面板；空白确认即恢复默认名
                 items.Add((I18n.Tr("npc.menu.rename"), () => OpenRename(target), true));
                 items.Add((I18n.Tr("npc.menu.close"), Close, true));
