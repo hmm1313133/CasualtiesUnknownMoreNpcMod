@@ -1,4 +1,4 @@
-Version: 0.7.4.0
+Version: 0.8.0.0
 Author: hmm1313133
 Mod GUID: com.cu.morenpcmod
 
@@ -8,7 +8,7 @@ Mod GUID: com.cu.morenpcmod
 
   /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\
 
-   This is an EARLY PREVIEW release (v0.7.4.0).
+   This is an EARLY PREVIEW release (v0.8.0.0).
 
    - It is a work-in-progress build, NOT a finished product.
    - You WILL encounter bugs, glitches, and rough edges.
@@ -317,7 +317,11 @@ layer transitions: their state (affection, hold/follow, skin, skills, emotion
 data, custom name) is snapshotted when the world regenerates and restored in
 the new layer.
 
-Console commands and menu changes only affect the local client.
+Clients can interact with and command remote Companion NPCs through a custom
+network protocol: Follow / Hold Position / Rally commands are authorized
+per-owner and executed on the server. Downed Companions can be carried using
+KrokMP's native carry system. NPC senses scan all alive players in the session,
+so Raiders hunt any player they can see.
 
 ===========================================================
 REQUIREMENTS
@@ -333,7 +337,7 @@ INSTALLATION
 ===========================================================
 
 1. Install BepInEx 5.x if not already installed.
-2. Download CUMoreNpcMod_v0.7.4.0.zip
+2. Download CUMoreNpcMod_v0.8.0.0.zip
 3. Extract into BepInEx/plugins/CUMoreNpcMod/
    BepInEx/
    └── plugins/
@@ -359,6 +363,31 @@ Enable Debug > VerboseNpcLogs or press F10 in-game for detailed diagnostics.
 ===========================================================
 CHANGELOG
 ===========================================================
+
+v0.8.0.0 (2026-08-14)
+---------------------
+Multiplayer NPC command sync, multi-player NPC detection, KrokMP
+native carry, and late KrokMP loading.
+
+- Multiplayer NPC command sync: Clients can now interact with and command
+  remote Companion NPCs through a custom network protocol layered on
+  KrokMP's messaging. Follow / Hold Position / Rally commands are sent to
+  the server, authorized per-owner, and executed server-side. Interaction
+  locks prevent conflicting commands from multiple clients.
+- Multi-player NPC detection: NPCs now scan all alive players in multiplayer
+  (not just the local camera body) and select the nearest visible target
+  with line-of-sight. Raiders hunt any player they can see; Companions
+  follow their owner across the network.
+- KrokMP native carry: Downed Companions registered as NetBody can be
+  carried using KrokMP's native carry system. A "Carry" option appears in
+  the command menu when the NPC is downed and carry conditions are met.
+- Late KrokMP loading: KrokMP compatibility now initializes lazily. If the
+  mod loads before KrokMP, it retries initialization on each tick until
+  KrokMP becomes available. Client patches are re-applied when KrokMP is
+  detected at runtime.
+- Remote NPC hover: Hovering over a networked NPC on a client now correctly
+  sets the command menu target, enabling interaction menus for remote
+  Companion NPCs.
 
 v0.7.4.0 (2026-08-10)
 ---------------------

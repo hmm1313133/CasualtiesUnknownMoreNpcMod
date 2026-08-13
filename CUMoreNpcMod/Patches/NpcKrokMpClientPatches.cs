@@ -97,6 +97,9 @@ public static class NpcKrokMpClientPatches
         if (body == null)
             return;
 
+        if (body.TryGetComponent<NetworkNpcProxy>(out var proxy))
+            NpcCommandMenu.SetHovered(proxy);
+
         // 标记（NpcNativeSuppressor 生效）+ 仅视觉清理 + 皮肤重放
         if (body.GetComponent<NpcEntityFactory.NpcMarker>() == null)
             body.gameObject.AddComponent<NpcEntityFactory.NpcMarker>();
@@ -154,8 +157,12 @@ public static class NpcKrokMpClientPatches
     }
 
     // prefix(void DoMouseHoverTooltip(string tooltipName_text))：编码段兜底剥离（所有端生效）
-    private static void TooltipPrefix(ref string __0)
+    private static void TooltipPrefix(object __instance, ref string __0)
     {
+        var body = NpcKrokMpCompat.GetBodyFromNetBody(__instance);
+        if (body != null && body.TryGetComponent<NetworkNpcProxy>(out var proxy))
+            NpcCommandMenu.SetHovered(proxy);
+
         if (NpcNetNaming.TryParse(__0, out var npcKey, out _, out var displayName))
         {
             var localizedName = I18n.Tr($"npc.{npcKey}.name");

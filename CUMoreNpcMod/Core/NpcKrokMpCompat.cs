@@ -35,6 +35,7 @@ public static class NpcKrokMpCompat
     private static MethodInfo? _createNpcMethod;       // NetBody.CreateNewNPC(Vector2, string)
     private static MethodInfo? _destroyNpcMethod;      // NetBody.DestroyNPC(NetBody)
     private static PropertyInfo? _netBodyProp;         // NetBody.body
+    private static FieldInfo? _bodyToNetBodyField;
     private static FieldInfo? _allLivingPlayersField;  // NetPlayer.AllLivingPlayers
     private static FieldInfo? _bodyToPlayerField;      // NetPlayer.BodyToPlayerDict
     private static FieldInfo? _netPlayerBodyField;     // NetPlayer.body
@@ -81,7 +82,7 @@ public static class NpcKrokMpCompat
                 (a.GetName().Name ?? "").IndexOf("KrokoshaCasualtiesMP", StringComparison.OrdinalIgnoreCase) >= 0);
             if (asm == null)
             {
-                Plugin.Log.LogInfo("[NpcKrokMpCompat] KrokMP not found, single-player mode.");
+                _checked = false;
                 return;
             }
 
@@ -130,6 +131,7 @@ public static class NpcKrokMpCompat
             {
                 _allLivingPlayersField = netPlayerType.GetField("AllLivingPlayers", PublicStatic);
                 _bodyToPlayerField = netPlayerType.GetField("BodyToPlayerDict", PublicStatic);
+                _bodyToNetBodyField = netBodyType?.GetField("_PRIV_NetIdToNetBody", PublicStatic);
                 _netPlayerBodyField = netPlayerType.GetField("body", BindingFlags.Public | BindingFlags.Instance);
                 _serverPlayerStateField = netPlayerType.GetField("server_plrstate", BindingFlags.Public | BindingFlags.Instance);
                 _getPersistentIdMethod = netPlayerType.GetMethod("GetPersistentId", BindingFlags.Public | BindingFlags.Instance);
@@ -167,6 +169,7 @@ public static class NpcKrokMpCompat
         catch (Exception ex)
         {
             Available = false;
+            _checked = false;
             Plugin.Log.LogWarning($"[NpcKrokMpCompat] Initialize failed: {ex.Message}");
         }
     }
@@ -246,6 +249,11 @@ public static class NpcKrokMpCompat
     }
 
     /// <summary>KrokMP 网络系统正在运行（联机会话中）。</summary>
+    public static void RetryInitialize()
+    {
+        if (!_checked) Initialize();
+    }
+
     public static bool IsNetworkRunning
     {
         get
@@ -486,6 +494,22 @@ public static class NpcKrokMpCompat
         if (body == null || NetBodyType == null)
             return;
         QueueNpcHealthSync(body.GetComponent(NetBodyType), force);
+    }
+
+    /// <summary>从 Body 查找 KrokMP NetBody。</summary>
+    public static object? GetNetBodyFromBody(Body? body)
+    {
+        if (body == null || _bodyToNetBodyField == null) return null;
+        try
+        {
+            if (_bodyToNetBodyField.GetValue(null) is not IDictionary map) return null;
+            foreach (DictionaryEntry entry in map)
+            {
+                if (GetBodyFromNetBody(entry.Value) == body) return entry.Value;
+            }
+        }
+        catch { }
+        return null;
     }
 
     /// <summary>从 NetBody 对象取游戏 Body。</summary>

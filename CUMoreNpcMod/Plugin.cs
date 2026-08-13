@@ -20,7 +20,7 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string ModGuid = "com.cu.morenpcmod";
     public const string ModName = "Casualties: Unknown - More NPCs Mod";
-    public const string ModVersion = "0.7.4.0";
+    public const string ModVersion = "0.8.0.0";
 
     internal static ManualLogSource Log = null!;
 
@@ -37,6 +37,7 @@ public sealed class Plugin : BaseUnityPlugin
     private NpcDebugHotkeys _debugHotkeys = null!;
     private UpdateNotifier _updateNotifier = null!;
     private EcologyRuntime _ecology = null!;
+    private Harmony _harmony = null!;
     private bool _pendingWorldReady;
     private float _sceneLoadTimer;
     private int _primarySceneHandle = -1;
@@ -84,14 +85,14 @@ public sealed class Plugin : BaseUnityPlugin
         NpcSettingMenu.Init(Config.Bind("General", "SettingMenuKey", KeyCode.F3,
             "打开 NPC 设置设置菜单的热键（游戏内菜单里也可以改）。"));
 
-        var harmony = new Harmony(ModGuid);
+        _harmony = new Harmony(ModGuid);
         NpcSpawnManager.SetLog(Logger);
-        PatchTypesIndividually(harmony);
+        PatchTypesIndividually(_harmony);
 
         try
         {
             // KrokMP 客户端补丁（仅KrokMP可用时手动打，接收编码名字同步的皮肤元数据）
-            Patches.NpcKrokMpClientPatches.Apply(harmony);
+            Patches.NpcKrokMpClientPatches.Apply(_harmony);
         }
         catch (Exception ex)
         {
@@ -214,6 +215,9 @@ public sealed class Plugin : BaseUnityPlugin
         NpcCommandMenu.Tick();
         NpcSettingMenu.Tick();
         NpcWoundViewPatch.Tick();
+        NpcNetworkProtocol.Tick();
+        if (NpcKrokMpCompat.Available)
+            Patches.NpcKrokMpClientPatches.Apply(_harmony);
 
         if (_pendingWorldReady)
         {

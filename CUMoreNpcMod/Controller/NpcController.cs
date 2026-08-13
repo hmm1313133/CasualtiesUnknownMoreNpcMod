@@ -16,7 +16,7 @@ namespace CUMoreNpcMod.Controller;
 /// - 装备系统：通过NpcEquipment随机分配装备，不再硬编码climbingclaws
 /// - 生命状态：Body + Limb 是唯一真相，控制器只观察状态并处理 AI 与死亡业务
 /// </summary>
-public sealed class NpcController : MonoBehaviour
+public sealed class NpcController : MonoBehaviour, INpcCommandTarget
 {
     // ─── 静态 ───
     private static readonly List<NpcController> _instances = new();
@@ -201,6 +201,22 @@ public sealed class NpcController : MonoBehaviour
     public string? SkinName { get; private set; }
 
     public bool IsAlive => Body != null && Body.alive;
+    public string NetworkNpcId => Metadata?.SpawnId.ToString("N") ?? string.Empty;
+    public string DisplayName => GetDisplayName();
+    public string OwnerPlayerId => Metadata?.OwnerPlayerId ?? string.Empty;
+    public bool IsRemote => false;
+    public bool IsCompanion => Behavior is CompanionBehavior;
+    public bool IsHolding => Behavior is CompanionBehavior companion && companion.IsHolding;
+    public Transform TargetTransform => transform;
+    public Body? NpcBody => Body;
+    public NpcDefinition? DefinitionForCommand => Definition;
+    public NpcSpawnMetadata? MetadataForCommand => Metadata;
+    NpcDefinition? INpcCommandTarget.Definition => DefinitionForCommand;
+    NpcSpawnMetadata? INpcCommandTarget.Metadata => MetadataForCommand;
+    public void RequestFollow() { if (Behavior is CompanionBehavior companion) companion.CommandFollow(); }
+    public void RequestHold() { if (Behavior is CompanionBehavior companion) companion.CommandHold(); }
+    public void RequestRally(Vector3 position) { if (Behavior is CompanionBehavior companion) companion.CommandRally(); }
+    public void RequestDismiss() { }
     internal NpcHealthSnapshot Health => NpcHealthState.Capture(Body);
 
     // ─── 伙伴自定义名（重命名功能） ───
@@ -317,6 +333,7 @@ public sealed class NpcController : MonoBehaviour
         Behavior.OnSpawn();
         _wasAlive = body.alive;
         _instances.Add(this);
+        NpcNetworkProtocol.PublishSpawn(this);
         ApplyPlayerCollisionSettingToSelf();
         EcologyEventBus.PublishSpawned(this);
     }
@@ -552,6 +569,7 @@ public sealed class NpcController : MonoBehaviour
     public void DestroyNpc(NpcRemovalReason reason)
     {
         PublishRemovedOnce(reason);
+        PublishNetworkRemovedOnce();
         _instances.Remove(this);
         if (NpcKrokMpCompat.DestroyNetNpc(_krokNetBody))
             return;
@@ -561,6 +579,7 @@ public sealed class NpcController : MonoBehaviour
     }
 
     private bool _removedPublished;
+    private bool _networkRemovedPublished;
 
     private void PublishRemovedOnce(NpcRemovalReason reason)
     {
@@ -569,9 +588,17 @@ public sealed class NpcController : MonoBehaviour
         EcologyEventBus.PublishRemoved(this, reason);
     }
 
+    private void PublishNetworkRemovedOnce()
+    {
+        if (_networkRemovedPublished) return;
+        _networkRemovedPublished = true;
+        NpcNetworkProtocol.PublishRemove(this);
+    }
+
     private void OnDestroy()
     {
         PublishRemovedOnce(NpcRemovalReason.Destroyed);
+        PublishNetworkRemovedOnce();
         NpcHealthState.Forget(Body);
         _instances.Remove(this);
     }

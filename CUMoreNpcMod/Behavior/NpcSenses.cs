@@ -100,6 +100,7 @@ public sealed class NpcSenses
     }
 
     private Body? _playerBody;
+    private readonly List<Body> _alivePlayers = new();
 
     private static Body? GetPlayerBody() => PlayerCamera.main != null ? PlayerCamera.main.body : null;
 
@@ -127,40 +128,39 @@ public sealed class NpcSenses
             ScanEntities(npcPos);
         }
 
-        // ── 玩家检测（原逻辑不变） ──
-        _playerBody = GetPlayerBody();
+        // ── 玩家检测：联机时从全部存活玩家中选择最近可见目标 ──
         TimeSinceLastSeen += dt;
-
-        if (_playerBody == null || !_playerBody.alive)
+        NpcKrokMpCompat.CaptureAlivePlayerBodies(_alivePlayers);
+        Body? selected = null;
+        var selectedDistance = float.MaxValue;
+        for (var i = 0; i < _alivePlayers.Count; i++)
         {
+            var candidate = _alivePlayers[i];
+            if (candidate == null || !candidate.alive || candidate == _npcBody) continue;
+            var candidatePos = (Vector2)candidate.transform.position;
+            var distance = Vector2.Distance(npcPos, candidatePos);
+            if (distance > _detectionRange || distance >= selectedDistance) continue;
+            if (!NpcPathfinder.HasLineOfSight(npcPos, candidatePos)) continue;
+            selected = candidate;
+            selectedDistance = distance;
+        }
+
+        if (selected == null)
+        {
+            _playerBody = null;
             CanSeePlayer = false;
+            DistanceToPlayer = float.MaxValue;
             return null;
         }
 
-        var playerPos = (Vector2)_playerBody.transform.position;
-        DistanceToPlayer = Vector2.Distance(npcPos, playerPos);
-
-        // 距离检测
-        if (DistanceToPlayer > _detectionRange)
-        {
-            CanSeePlayer = false;
-            return null;
-        }
-
-        // 视线检测：Ground层无遮挡
-        var hasLOS = NpcPathfinder.HasLineOfSight(npcPos, playerPos);
-
-        if (hasLOS)
-        {
-            CanSeePlayer = true;
-            LastKnownPlayerPos = playerPos;
-            TimeSinceLastSeen = 0f;
-            _playerTarget ??= new PlayerTarget(_playerBody);
-            return _playerBody;
-        }
-
-        CanSeePlayer = false;
-        return null;
+        if (_playerBody != selected)
+            _playerTarget = new PlayerTarget(selected);
+        _playerBody = selected;
+        DistanceToPlayer = selectedDistance;
+        CanSeePlayer = true;
+        LastKnownPlayerPos = selected.transform.position;
+        TimeSinceLastSeen = 0f;
+        return selected;
     }
 
     /// <summary>
