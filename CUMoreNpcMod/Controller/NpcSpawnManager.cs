@@ -176,7 +176,7 @@ public static class NpcSpawnManager
             }
 
             var ctrl = NpcController.Create(def, placement.Position,
-                CreateMetadata(def, SpawnReason.Debug));
+                CreateManualMetadata(def));
             if (ctrl != null) spawned++;
         }
         _log?.LogInfo($"[NpcSpawnManager] SpawnOfType({def.Key} x{count}) -> spawned {spawned}.");
@@ -289,6 +289,27 @@ public static class NpcSpawnManager
         foreach (var d in NpcFrameworkApi.Catalog)
             if (d.Key == key) return d;
         return null;
+    }
+
+    private static NpcSpawnMetadata CreateManualMetadata(NpcDefinition def)
+    {
+        var metadata = CreateMetadata(def, SpawnReason.Debug);
+        if (def.Faction != NpcFaction.Friendly && def.Behavior != NpcBehaviorType.Follower)
+            return metadata;
+
+        var localPlayer = PlayerCamera.main?.body;
+        if (localPlayer != null && NpcKrokMpCompat.TryGetPlayerPersistentId(localPlayer, out var ownerId))
+        {
+            metadata.OwnerPlayerId = ownerId;
+            metadata.CompanionId = Guid.NewGuid();
+            _log?.LogInfo($"[CompanionOwner] Manual companion bound to host player '{ownerId}'.");
+        }
+        else
+        {
+            _log?.LogWarning("[CompanionOwner] Manual companion host identity unavailable; nearest-player fallback will be used.");
+        }
+
+        return metadata;
     }
 
     private static NpcSpawnMetadata CreateMetadata(

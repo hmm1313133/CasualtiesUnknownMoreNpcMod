@@ -55,6 +55,14 @@ public static class NpcKrokMpClientPatches
                 harmony.Patch(NpcKrokMpCompat.TooltipMethod, prefix: prefix);
             }
 
+            if (NpcKrokMpCompat.NetBodyFixedUpdateMethod != null)
+            {
+                var fixedUpdatePrefix = new HarmonyMethod(typeof(NpcKrokMpClientPatches).GetMethod(
+                    nameof(NetBodyFixedUpdatePrefix), BindingFlags.NonPublic | BindingFlags.Static));
+                fixedUpdatePrefix.priority = Priority.First;
+                harmony.Patch(NpcKrokMpCompat.NetBodyFixedUpdateMethod, prefix: fixedUpdatePrefix);
+            }
+
             if (NpcKrokMpCompat.ServerMeleeDamageMethod != null)
             {
                 var meleePrefix = new HarmonyMethod(typeof(NpcKrokMpClientPatches).GetMethod(
@@ -70,12 +78,23 @@ public static class NpcKrokMpClientPatches
             }
 
             _applied = true;
-            Plugin.Log.LogInfo("[NpcKrokMpClientPatches] Client patches applied (ApplyNameAndColor postfix, tooltip prefix).");
+            Plugin.Log.LogInfo("[NpcKrokMpClientPatches] KrokMP patches applied (appearance, tooltip, server NPC movement, melee damage).");
         }
         catch (System.Exception ex)
         {
             Plugin.Log.LogWarning($"[NpcKrokMpClientPatches] Apply failed: {ex.Message}");
         }
+    }
+
+    // KrokMP 将非玩家 NetBody 当作远端输入实体，55ms 无包便清空 moveDir。
+    // 本 Mod NPC 由服务器 NpcController 权威驱动，跳过该插值逻辑以保留 AI 输入。
+    private static bool NetBodyFixedUpdatePrefix(object __instance)
+    {
+        if (!NpcKrokMpCompat.IsSpawnAuthority())
+            return true;
+
+        var body = NpcKrokMpCompat.GetBodyFromNetBody(__instance);
+        return body == null || body.GetComponent<NpcController>() == null;
     }
 
     // postfix(void ApplyNameAndColor(string bodyname, Color color))

@@ -39,6 +39,7 @@ public static class NpcKrokMpCompat
     private static FieldInfo? _allLivingPlayersField;  // NetPlayer.AllLivingPlayers
     private static FieldInfo? _bodyToPlayerField;      // NetPlayer.BodyToPlayerDict
     private static FieldInfo? _netPlayerBodyField;     // NetPlayer.body
+    private static PropertyInfo? _netPlayerIsLocalProp;// NetPlayer.is_local
     private static FieldInfo? _serverPlayerStateField; // NetPlayer.server_plrstate
     private static FieldInfo? _finishedWorldgenField;  // Server_PlayerState.finished_worldgen
     private static FieldInfo? _isLoadedInField;        // Server_PlayerState.is_loaded_in
@@ -67,6 +68,9 @@ public static class NpcKrokMpCompat
 
     /// <summary>NetBody.DoMouseHoverTooltip(string)（NetBody.cs:446）。</summary>
     public static MethodInfo? TooltipMethod { get; private set; }
+
+    /// <summary>NetBody.FixedUpdate()（服务器权威 NPC 移动兼容补丁用）。</summary>
+    public static MethodInfo? NetBodyFixedUpdateMethod { get; private set; }
 
     /// <summary>
     /// 启动时解析并缓存全部反射点。幂等。
@@ -122,6 +126,8 @@ public static class NpcKrokMpCompat
                     "ApplyNameAndColor", BindingFlags.Public | BindingFlags.Instance, null,
                     new[] { typeof(string), typeof(Color) }, null);
                 TooltipMethod = netBodyType.GetMethod("DoMouseHoverTooltip", BindingFlags.Public | BindingFlags.Instance);
+                NetBodyFixedUpdateMethod = netBodyType.GetMethod(
+                    "FixedUpdate", BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
                 _canBeCarriedMethod = netBodyType.GetMethod(
                     "CanBeCarriedBySomeone", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
                 _carryingPersonField = netBodyType.GetField("carrying_person", BindingFlags.Public | BindingFlags.Instance);
@@ -133,6 +139,7 @@ public static class NpcKrokMpCompat
                 _bodyToPlayerField = netPlayerType.GetField("BodyToPlayerDict", PublicStatic);
                 _bodyToNetBodyField = netBodyType?.GetField("_PRIV_NetIdToNetBody", PublicStatic);
                 _netPlayerBodyField = netPlayerType.GetField("body", BindingFlags.Public | BindingFlags.Instance);
+                _netPlayerIsLocalProp = netPlayerType.GetProperty("is_local", BindingFlags.Public | BindingFlags.Instance);
                 _serverPlayerStateField = netPlayerType.GetField("server_plrstate", BindingFlags.Public | BindingFlags.Instance);
                 _getPersistentIdMethod = netPlayerType.GetMethod("GetPersistentId", BindingFlags.Public | BindingFlags.Instance);
                 _getLocalNetBodyMethod = netPlayerType.GetMethod(
@@ -225,6 +232,16 @@ public static class NpcKrokMpCompat
 
         try
         {
+            // Host 本地玩家不经过远端客户端的 worldgen 完成握手，优先按其实际 Body 解析。
+            var localBody = PlayerCamera.main != null ? PlayerCamera.main.body : null;
+            if (localBody != null && localBody.alive &&
+                TryGetPlayerPersistentId(localBody, out var localId) &&
+                string.Equals(localId, persistentId, StringComparison.Ordinal))
+            {
+                body = localBody;
+                return true;
+            }
+
             if (_allLivingPlayersField?.GetValue(null) is not IList players) return false;
             for (var i = 0; i < players.Count; i++)
             {
@@ -234,12 +251,18 @@ public static class NpcKrokMpCompat
                 if (!string.Equals(id, persistentId, StringComparison.Ordinal)) continue;
                 var candidate = _netPlayerBodyField?.GetValue(netPlayer) as Body;
                 if (candidate == null || !candidate.alive) return false;
-                var state = _serverPlayerStateField?.GetValue(netPlayer);
-                var finished = state == null || _finishedWorldgenField == null ||
-                    (bool)(_finishedWorldgenField.GetValue(state) ?? false);
-                var loaded = state == null || _isLoadedInField == null ||
-                    (bool)(_isLoadedInField.GetValue(state) ?? false);
-                if (!finished || !loaded) return false;
+
+                var isLocal = _netPlayerIsLocalProp?.GetValue(netPlayer, null) is true;
+                if (!isLocal)
+                {
+                    var state = _serverPlayerStateField?.GetValue(netPlayer);
+                    var finished = state == null || _finishedWorldgenField == null ||
+                        (bool)(_finishedWorldgenField.GetValue(state) ?? false);
+                    var loaded = state == null || _isLoadedInField == null ||
+                        (bool)(_isLoadedInField.GetValue(state) ?? false);
+                    if (!finished || !loaded) return false;
+                }
+
                 body = candidate;
                 return true;
             }

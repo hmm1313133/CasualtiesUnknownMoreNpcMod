@@ -264,7 +264,7 @@ public abstract class NpcBehaviorBase
         // 友好NPC不攻击玩家
         if (State is NpcState.Chase or NpcState.Investigate && Definition.Faction != NpcFaction.Friendly)
         {
-            var player = PlayerCamera.main?.body;
+            var player = Senses.CurrentPlayerBody;
             if (player != null && player.alive && Senses.CanSeePlayer)
             {
                 var dist = Vector2.Distance(NpcBody.transform.position, player.transform.position);
@@ -464,7 +464,7 @@ public abstract class NpcBehaviorBase
     /// <summary>共享攻击：面向+尝试攻击（FaceTarget带±1格死区不甩头）。</summary>
     protected virtual void TickAttackShared(float dt)
     {
-        var player = PlayerCamera.main?.body;
+        var player = Senses.CurrentPlayerBody;
         if (player != null && player.alive)
         {
             FaceTarget(player.transform.position);

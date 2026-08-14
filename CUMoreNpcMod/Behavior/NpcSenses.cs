@@ -102,6 +102,9 @@ public sealed class NpcSenses
     private Body? _playerBody;
     private readonly List<Body> _alivePlayers = new();
 
+    /// <summary>本次感知更新选中的联机玩家目标；不可见时为 null。</summary>
+    public Body? CurrentPlayerBody => _playerBody;
+
     private static Body? GetPlayerBody() => PlayerCamera.main != null ? PlayerCamera.main.body : null;
 
     public NpcSenses(Body npcBody, float detectionRange, NpcFaction faction = NpcFaction.Hostile, float loseSightTime = 8f)

@@ -92,7 +92,7 @@ public sealed class RaiderBehavior : NpcBehaviorBase
 
         if (Combat.OutOfAmmo)
         {
-            var player = PlayerCamera.main?.body;
+            var player = Senses.CurrentPlayerBody;
             if (player != null && player.alive &&
                 NpcHealthState.GetCombatFitness(player) > fitness * 1.3f)
                 return true;
@@ -121,7 +121,7 @@ public sealed class RaiderBehavior : NpcBehaviorBase
     {
         if (_surrendered)
         {
-            var player = PlayerCamera.main?.body;
+            var player = Senses.CurrentPlayerBody;
             if (player == null || !player.alive ||
                 Vector2.Distance(NpcBody.transform.position, player.transform.position) > 15f)
             {
@@ -152,7 +152,7 @@ public sealed class RaiderBehavior : NpcBehaviorBase
         {
             HasMoveTarget = false;
             NpcBody.moveDir = Vector2.zero;
-            var player = PlayerCamera.main?.body;
+            var player = Senses.CurrentPlayerBody;
             if (player != null) FaceTarget(player.transform.position);
             return;
         }
@@ -161,7 +161,7 @@ public sealed class RaiderBehavior : NpcBehaviorBase
 
         if (!HasMoveTarget || Vector2.Distance(NpcBody.transform.position, CurrentMoveTarget) < 2f)
         {
-            var player = PlayerCamera.main?.body;
+            var player = Senses.CurrentPlayerBody;
             if (player != null && UnityEngine.Random.value < 0.5f)
             {
                 var dir = ((Vector2)player.transform.position - (Vector2)NpcBody.transform.position).normalized;
@@ -183,7 +183,7 @@ public sealed class RaiderBehavior : NpcBehaviorBase
     {
         if (TryFightAnimalThreat()) return;
 
-        var player = PlayerCamera.main?.body;
+        var player = Senses.CurrentPlayerBody;
         if (player == null || !player.alive || !Combat.HasUsableGun())
         {
             TickMeleeChase(dt, player);
