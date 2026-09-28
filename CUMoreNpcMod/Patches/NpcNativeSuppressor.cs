@@ -591,6 +591,20 @@ public static class NpcNativeSuppressor
             else
                 __instance.crouching = false;
 
+            // v2.5: 原生趴地锁解除。HandlePhysics末尾：
+            //   crouchAmount = Max(crouchAmount, 1f - energy)              // 体力耗尽趴地
+            //   crouchAmount = Max(crouchAmount, (harmer.timeWasStill-25f)*0.1f)  // 静止25s趴地
+            // energy以~0.07/s持续消耗且NPC无睡眠/咖啡恢复手段 -> 长时间存活的NPC
+            // 体力耗尽被锁趴地：crouching=false请求无效（Max钳死1.0），
+            // PathFollower"stand before"死等 -> stuck（日志实证：stand before Drop
+            // crouch=1.00连续4次+stuck 2.5s，用户观察"NPC蹲着不动/连下蹲都不对劲"）。
+            // 驻守/等待NPC静止超25s也会被timeWasStill逐步压趴。
+            // 维持energy下限+钳制timeWasStill<20（不压crouchAmount且不触发恐慌分支），
+            // 姿态控制权完全归_crouchRequested。
+            if (__instance.energy < 20f) __instance.energy = 20f;
+            if (__instance.harmer != null && __instance.harmer.timeWasStill > 15f)
+                __instance.harmer.timeWasStill = 15f;
+
             __instance.forceWalk = false;
             // 睡眠豁免集合中的 NPC（mindwipe 昏睡演出）不强制清醒
             if (!_sleepAllowed.Contains(__instance.GetInstanceID()))

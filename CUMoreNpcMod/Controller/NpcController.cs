@@ -341,18 +341,24 @@ public sealed class NpcController : MonoBehaviour, INpcCommandTarget
     /// <summary>
     /// 以玩家Body为运动基线，并应用目录速度倍率。
     /// NpcEntityFactory创建的干净模板没有这些运动参数。
+    /// v2.3: 全局速度折扣--NPC复制玩家满速后与玩家同速，但NPC永远满速直奔最优路径
+    /// （玩家有加减速、迟疑、绕路），体感显著快于玩家。乘0.85保留追击压力又不至于
+    /// 始终快人一步。jumpSpeed/moveForce不打折：跳高能力关系路径可达性，打折会破坏
+    /// A*建边假设（单跳5.5格）。
     /// </summary>
+    private const float NpcSpeedFactor = 0.85f;
+
     private void CopyMoveParams()
     {
         var player = GetPlayerBody();
         if (player == null)
         {
             // 专用服务器没有本地玩家；采用历史 3.0 的基线，而非把旧 moveSpeed 当绝对速度。
-            Body.maxSpeed = 3f * Definition.MoveSpeedMultiplier;
+            Body.maxSpeed = 3f * Definition.MoveSpeedMultiplier * NpcSpeedFactor;
             return;
         }
 
-        Body.maxSpeed = player.maxSpeed * Definition.MoveSpeedMultiplier;
+        Body.maxSpeed = player.maxSpeed * Definition.MoveSpeedMultiplier * NpcSpeedFactor;
         Body.jumpSpeed = player.jumpSpeed;
         Body.moveForce = player.moveForce;
     }

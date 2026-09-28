@@ -65,6 +65,11 @@ public sealed class NpcMotor
     private const float JumpChargeTime = 0.42f;
     private const float AirControlCommitTime = 0.65f;
 
+    // ─── v3.1: 跳离绳索后的重新抓绳冷却。防止"跳离绳端->目标仍在上方->
+    // 空中TryGrabRope又抓回同一根绳"的死循环（原生lastStartedClimbing门控
+    // 只有1.25s且不够精确）。1.5s后目标仍未解决可重新抓绳。
+    private float _ropeReattachCooldown;
+
     // ─── 蹬墙状态（连续蹬墙循环：贴墙建立sliding + 节奏起跳 + 弹离回贴） ───
     private float _wallContactTimer;          // 当前连续贴墙时长
     private float _timeSinceLastWallJump = 999f;  // 距上次蹬墙起跳（大初始值=允许立即首蹬，且不误触发弹离回贴窗口）
@@ -123,6 +128,19 @@ public sealed class NpcMotor
     /// PathFollower路径跟随时为false（蹲下由Crouch路点语义+预蹲逻辑管理，避免冲突）。
     /// </summary>
     public bool AutoCrouch { get; set; } = true;
+
+    /// <summary>
+    /// v3: 当前路点动作标签。路径跟随模式由NpcPathFollower每帧注入；
+    /// 直扑/无路径语义时为null（Auto模式）。Motor的CliffGuard/起跳/蹲跳/蹬墙
+    /// 决策必须以本字段为最高优先级输入，否则规划层选的动作会被反应层推翻。
+    /// </summary>
+    public PathAction? PlannedAction { get; private set; }
+
+    /// <summary>v3: 设置本帧计划动作；null=Auto（直扑兜底）。</summary>
+    public void SetPlannedAction(PathAction? action) => PlannedAction = action;
+
+    /// <summary>v3.1: 路径跟随器自行跳离绳索后通知Motor，启动重新抓绳冷却。</summary>
+    public void NotifyJumpedOffRope() => _ropeReattachCooldown = 1.5f;
 
     /// <summary>设置本帧移动目的地（世界坐标）。</summary>
     public void SetDestination(Vector2 worldPos)
@@ -190,27 +208,64 @@ public sealed class NpcMotor
             _stableGroundTimer = 0f;
         }
         _timeSinceLastWallJump += dt;
+        if (_ropeReattachCooldown > 0f) _ropeReattachCooldown -= dt;
         if (_jumpSuppressTimer > 0f) _jumpSuppressTimer -= dt;
         if (_wallCapTimer > 0f) _wallCapTimer -= dt;
         if (_wallClingTimer > 0f) _wallClingTimer -= dt;
         if (_airControlTimer > 0f) _airControlTimer -= dt;
         if (_wallSequenceActive) _wallSequenceTimer += dt;
 
-        // 方向死区：|dir.x|<0.3保持上次方向
-        var horizontalDir = Mathf.Abs(dir.x) < 0.3f ? _lastDir : Mathf.Sign(dir.x);
-        if (horizontalDir == 0f) horizontalDir = 1f;
-        _lastDir = horizontalDir;
-
         var targetAbove = dir.y > 1.0f;
         var targetBelow = dir.y < -1.5f;
+
+        // v3: 计划动作约束。动作标签来自A*路径，Motor不得自由推翻：
+        // - WallClimb / JumpWallClimb：优先贴墙建立sliding再蹬
+        // - Drop：CliffGuard放行
+        // - CrouchJump：下方AutoCrouch块保持蹲姿起跳
+        var plannedWallClimb = PlannedAction is PathAction.WallClimb or PathAction.JumpWallClimb;
+        var plannedDrop = PlannedAction == PathAction.Drop;
+
+        // v2.2: 方向死区滞回站定。仅目标近正上方时死区内停走（等待UpJump/靠墙/重规划），
+        // 旧版保持_lastDir走出过冲再折返=「左右来回晃」根因。
+        // v2.3: 移除targetBelow站定--目标在正下方时站住不走出去，配合v2.1"Drop必须
+        // 曾滞空过"的到达判定=永远无法完成Drop路点（日志6071次Drop TIMEOUT同坐标，
+        // NPC在Drop点正上方dir.x≈0死区内冻结）。目标在下方时应走出去让下落/坠落保护接管。
+        float horizontalDir;
+        if (Mathf.Abs(dir.x) >= 0.3f)
+            horizontalDir = Mathf.Sign(dir.x);
+        else if (_body.grounded && targetAbove)
+            horizontalDir = 0f;
+        else
+            horizontalDir = _lastDir == 0f ? 1f : _lastDir;
+        if (horizontalDir != 0f) _lastDir = horizontalDir;
+
         var groundedOrCoyote = physicallyLanded || (_normalJumpAvailable && _timeSinceGrounded <= CoyoteWindow);
 
         // ── 已抓绳：目标仍在上方则继续爬，否则放绳 ──
+        // v3.1: 原生HandleClimbing在progress>=totalLength时只是把progress钳住
+        // （Body.cs:2664-2667），不会自动脱绳。直扑模式若目标仍在上方，旧代码
+        // 永远moveDir=(0,1)->NPC挂在绳端不跳。绳端检测到后必须主动跳离绳索。
         if (_body.currentClimbable != null)
         {
-            if (targetAbove)
+            var rope = _body.currentClimbable;
+            var atRopeTop = _body.climbableProgress >= rope.totalLength - 0.25f;
+            if (targetAbove && !atRopeTop)
             {
                 _body.moveDir = new Vector2(0f, 1f);
+                return MotorStatus.Moving;
+            }
+            if (atRopeTop && targetAbove)
+            {
+                DebugTools.NpcDbg.Log($"[Motor] rope-top exit pos={pos} dest={_destination}");
+                JumpOffRope(pos, horizontalDir);
+                return MotorStatus.Moving;
+            }
+            // v3.1: 直扑模式下的绳中段侧向出口——目标与当前高度接近但横向离开绳列，
+            // 此时继续爬绳无意义，直接朝目标跳离。
+            if (Mathf.Abs(dir.x) > 1.2f && Mathf.Abs(dir.y) <= 1.5f)
+            {
+                DebugTools.NpcDbg.Log($"[Motor] rope-side exit pos={pos} dest={_destination} dir={dir}");
+                JumpOffRope(pos, horizontalDir);
                 return MotorStatus.Moving;
             }
             try { _body.StopClimbing(); } catch { }
@@ -227,11 +282,27 @@ public sealed class NpcMotor
 
             // 直扑模式遇到抬高地形时先释放蹲姿，待碰撞体恢复站立后再尝试跳跃。
             // 真实低顶通道仍由低天花板判定请求蹲下，不能在蹲姿碰撞体内强制起跳。
+            // v2.3: 蹲跳支持--头顶站不起来(2.7格内受阻)但需跳跃时（低顶通道内的
+            // 1格台阶，A*侧CanCrouchTraverseBetween ±1渐进已建边），蹲姿直接起跳：
+            // 原生actualJumpSpeed=legSpeedMult*jumpSpeed不受crouchAmount影响，
+            // 蹲高1.5格+1格台阶的净空需求充足。站得起来的场合仍优先站起再跳。
+            var crouchJump = PlannedAction == PathAction.CrouchJump;
             if (AutoCrouch)
             {
-                if (needsMobilityJump) _standForJump = true;
-                ManageAutoCrouch(pos, horizontalDir, targetAbove, raisedGroundAhead, _standForJump);
-                if (_standForJump && _body.crouchAmount > 0.3f)
+                if (needsMobilityJump)
+                {
+                    if (PlannedAction == PathAction.CrouchJump)
+                    {
+                        // v3: 计划蹲跳：保持蹲姿直接起跳，禁止先站起。
+                        crouchJump = true;
+                        _standForJump = false;
+                        NpcNativeSuppressor.SetCrouchRequested(_body, true);
+                    }
+                    else if (HasHeadroom(pos)) _standForJump = true;
+                    else crouchJump = true;   // 低顶：不等站起，蹲跳
+                }
+                ManageAutoCrouch(pos, horizontalDir, targetAbove, raisedGroundAhead, _standForJump && !crouchJump);
+                if (_standForJump && !crouchJump && _body.crouchAmount > 0.3f)
                 {
                     _body.moveDir = Vector2.zero;
                     _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
@@ -241,16 +312,23 @@ public sealed class NpcMotor
                 }
                 if (_standForJump && !needsMobilityJump) _standForJump = false;
             }
+            else if (PlannedAction == PathAction.CrouchJump)
+            {
+                NpcNativeSuppressor.SetCrouchRequested(_body, true);
+            }
 
             // 起身流程可能在本帧改变门控，必须在自动蹲下之后计算。
-            var canJump = _normalJumpAvailable && _body.crouchAmount <= 0.3f && _jumpSuppressTimer <= 0f;
+            // v2.3: 蹲跳场景放宽crouch门控（蹲着但头顶受限且需跳跃）。
+            var canJump = _normalJumpAvailable && _jumpSuppressTimer <= 0f
+                && (_body.crouchAmount <= 0.3f || crouchJump);
 
             // 反应式抓绳：目标在上方高处且附近有Climbable（绳比蹬墙可靠，优先）
             if (targetAbove && dir.y > RopeGrabMinDy && TryGrabRope(pos))
                 return MotorStatus.Moving;
 
             // 宽坑底目标近正上方：先靠向最近且向上延伸的墙，再起跳建立贴墙状态。
-            if (targetAbove && Mathf.Abs(dir.x) < 1.5f && TryApproachClimbWall(pos, out var approachDir))
+            // v3: 计划WallClimb/JumpWallClimb时，即使目标横向偏差>1.5格也先执行靠墙。
+            if (targetAbove && (Mathf.Abs(dir.x) < 1.5f || plannedWallClimb) && TryApproachClimbWall(pos, out var approachDir))
             {
                 _lastDir = approachDir;
                 _lastWallSide = approachDir;
@@ -260,11 +338,12 @@ public sealed class NpcMotor
                 return MotorStatus.Moving;
             }
 
-            // 坠落保护：前缘外下探3.5格无地面且目标不在下方
-            if (!targetBelow && !ProbeGroundBelow(pos, horizontalDir))
+            // 坠落保护：前缘外下探3.5格无地面且目标不在下方。
+            // v3: 计划Drop时CliffGuard放行——A*已验证落点安全，NPC必须走出崖边。
+            if (!targetBelow && !plannedDrop && !ProbeGroundBelow(pos, horizontalDir))
             {
                 // 跨隙跳：已到平台边缘，对岸同高/上方且水平距可达且有headroom → 起跳
-                if (canJump && dir.y > -1f && Mathf.Abs(dir.x) <= MaxGapJumpDx && HasHeadroom(pos))
+                if (canJump && Mathf.Abs(dir.x) <= MaxGapJumpDx && HasHeadroom(pos))
                 {
                     DebugTools.NpcDbg.Log($"[Motor] GapJump pos={pos} dest={_destination}");
                     BeginCommittedJump(pos, horizontalDir);
@@ -281,7 +360,9 @@ public sealed class NpcMotor
             }
 
             // 障碍跳：安全时先退半步拉开空间，再前冲蓄速，最后起跳并保持空中方向。
-            if (canJump && (obstacleAhead || _jumpSequenceActive) && HasHeadroom(pos))
+            // v2.3: 净空按姿态--蹲跳只需蹲高1.7格（低顶通道内2.7格站立净空不存在）。
+            if (canJump && (obstacleAhead || _jumpSequenceActive || (crouchJump && dir.y > 0.5f))
+                && (crouchJump ? HasCrouchHeadroom(pos) : HasHeadroom(pos)))
             {
                 if (!_jumpSequenceActive)
                 {
@@ -301,9 +382,17 @@ public sealed class NpcMotor
                 }
                 if (_jumpPrepTimer < JumpChargeTime)
                 {
-                    _body.moveDir = new Vector2(_jumpPrepDir, 0f);
-                    _body.targetLookPos = new Vector3(pos.x + _jumpPrepDir * 5f, pos.y, 0f);
-                    return MotorStatus.Moving;
+                    // 蓄速动态完成：后退阶段结束后水平速度已达0.7倍maxSpeed即提前起跳，
+                    // 消除连续障碍跳每次固定0.42s蓄力的机械停顿（操作链衔接流畅性）。
+                    var vxNow = _body.rb != null ? Mathf.Abs(_body.rb.velocity.x) : 0f;
+                    var sprintReady = _jumpPrepTimer >= JumpBackstepTime &&
+                        vxNow >= Mathf.Max(3f, _body.actualMaxSpeed * 0.7f);
+                    if (!sprintReady)
+                    {
+                        _body.moveDir = new Vector2(_jumpPrepDir, 0f);
+                        _body.targetLookPos = new Vector3(pos.x + _jumpPrepDir * 5f, pos.y, 0f);
+                        return MotorStatus.Moving;
+                    }
                 }
 
                 DebugTools.NpcDbg.Log($"[Motor] ObstacleJump sequence pos={pos} dest={_destination}");
@@ -312,8 +401,12 @@ public sealed class NpcMotor
                 _jumpPrepTimer = 0f;
                 _jumpSequenceActive = false;
             }
-            // 目标正上方：接近目标正下方时上跳
-            else if (canJump && targetAbove && Mathf.Abs(dir.x) <= Mathf.Max(2.5f, dir.y) && HasHeadroom(pos))
+            // 目标正上方：接近目标正下方时上跳（v2.2: 高度预检带贴墙豁免--
+            // 坑底贴墙(<1.4格,approach拒绝的区间)且目标高于单跳能力时仍要起跳
+            // 建立空中状态，空中wantClimb接管蹬墙链；否则墙根处只剩横走=原地卡死）
+            else if (canJump && targetAbove &&
+                     (plannedWallClimb || dir.y <= GetSingleJumpRise() || AdjacentWall(pos)) &&
+                     Mathf.Abs(dir.x) <= Mathf.Max(2.5f, dir.y) && HasHeadroom(pos))
             {
                 DebugTools.NpcDbg.Log($"[Motor] UpJump pos={pos} dest={_destination}");
                 BeginCommittedJump(pos, horizontalDir);
@@ -326,12 +419,19 @@ public sealed class NpcMotor
                 _jumpPrepTimer = 0f;
             }
 
+            var lookDir = horizontalDir != 0f ? horizontalDir : _lastDir;
             _body.moveDir = new Vector2(horizontalDir, 0f);
-            _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
+            _body.targetLookPos = new Vector3(pos.x + lookDir * 5f, pos.y, 0f);
             return _jumpSuppressTimer > 0f ? MotorStatus.Blocked : MotorStatus.Moving;
         }
 
         // ── 空中 ──
+        // v3.1: 空中抓绳。起跳/蹬墙途中若目标在高处且附近有绳，优先抓绳（绳比
+        // 蹬墙可靠），形成 Jump->Rope / WallJump->Rope 的操作链。TryGrabRope
+        // 设moveDir.y=1，原生HandlePhysics会调StartClimbing（Body.cs:3299）。
+        if (targetAbove && dir.y > RopeGrabMinDy && TryGrabRope(pos))
+            return MotorStatus.Moving;
+
         var (rightWall, leftWall) = GetWallChecks(pos, dt);
 
         // 蹬墙意愿：贴墙 + 未封顶抑制 + 目标不在下方，且满足三者之一——
@@ -367,7 +467,13 @@ public sealed class NpcMotor
             _body.moveDir = new Vector2(wallDir, 0f);
 
             _wallContactTimer += dt;
-            if (_wallContactTimer >= WallContactDelay && _timeSinceLastWallJump >= WallJumpInterval && _body.standing)
+            // v2.3: vy门控--上升全速期(vy>2)不蹬墙。原生机制sliding仅在vy<0时建立，
+            // timeSinceSlid窗口内才可蹬；旧版起跳上升途中蹭到侧墙立即WallJump弹离
+            // （日志：GapJump向左飞vy=23.8蹭左墙->WallJump向右弹回起点->再GapJump
+            // 的来回横跳循环）。顶点附近(vy<=2)或下滑段才允许蹬，跨隙跳弧线完整保留。
+            var vyNow = _body.rb != null ? _body.rb.velocity.y : 0f;
+            if (_wallContactTimer >= WallContactDelay && _timeSinceLastWallJump >= WallJumpInterval
+                && _body.standing && vyNow <= 2f)
             {
                 if (_wallJumpAirborne)
                 {
@@ -427,6 +533,37 @@ public sealed class NpcMotor
     }
 
     // ─── 内部：跳跃与评估 ───
+
+    /// <summary>
+    /// v3.1: 从绳索上跳离。先设moveDir再StopClimbing/Jump，让原生Jump的
+    /// currentClimbable分支给出基础水平速度；随后覆盖更强的水平分量，但保留
+    /// Jump()算出的垂直分量（含装备跳跃倍率）。jumpCooldown未好时手动补垂直速度。
+    /// </summary>
+    private void JumpOffRope(Vector2 pos, float direction)
+    {
+        if (direction == 0f) direction = _lastDir == 0f ? 1f : _lastDir;
+        _body.moveDir = new Vector2(direction, 0f);
+        _body.targetLookPos = new Vector3(pos.x + direction * 5f, _destination.y, 0f);
+        try { _body.StopClimbing(); } catch { }
+        try { _body.Jump(); } catch { }
+
+        var rb = _body.rb;
+        if (rb != null)
+        {
+            var v = rb.velocity;
+            var horizontalSpeed = Mathf.Max(4f, _body.actualMaxSpeed * 0.75f);
+            v.x = direction * horizontalSpeed;
+            if (v.y < 1f) v.y = _body.actualJumpSpeed;
+            rb.velocity = v;
+        }
+
+        _airControlDir = direction;
+        _airControlTimer = AirControlCommitTime;
+        _jumpAirborne = true;
+        _lastJumpPos = pos;
+        _ropeReattachCooldown = 1.5f;
+        DebugTools.NpcDbg.Log($"[Motor] JumpOffRope dir={direction} pos={pos} dest={_destination}");
+    }
 
     private void BeginCommittedJump(Vector2 pos, float direction)
     {
@@ -506,6 +643,31 @@ public sealed class NpcMotor
 
     private bool HasHeadroom(Vector2 pos)
         => !Physics2D.Raycast(pos, Vector2.up, 2.7f, NpcPathfinder.GroundMask);
+
+    /// <summary>v2.3: 蹲姿净空（蹲高1.5格+起跳缓冲）：蹲跳在低顶通道内可用的头顶空间检测。</summary>
+    private bool HasCrouchHeadroom(Vector2 pos)
+        => !Physics2D.Raycast(pos, Vector2.up, 1.7f, NpcPathfinder.GroundMask);
+
+    /// <summary>
+    /// 当前状态单跳可达上升高度（格）：actualJumpSpeed^2 / (2*9.81*gravityScale) - 余量。
+    /// 原生gravityScale=2.5、jumpSpeed=16.5时约5.0格。UpJump前预检，
+    /// 防止对超出跳跃能力的目标原地反复起跳（鬼畜源头之一）。
+    /// </summary>
+    private float GetSingleJumpRise()
+    {
+        var rb = _body.rb;
+        var gravityScale = rb != null ? Mathf.Max(0.1f, rb.gravityScale) : 2.5f;
+        var vy = _body.actualJumpSpeed;
+        return vy * vy / (2f * 9.81f * gravityScale) - 0.6f;
+    }
+
+    /// <summary>
+    /// v2.2: 近距贴墙检测（1.45格内任一侧，覆盖approach拒绝的&lt;1.4区间）。
+    /// 目标高于单跳能力时贴墙起跳进空中蹬墙链，避免墙根横走卡死。
+    /// </summary>
+    private bool AdjacentWall(Vector2 pos)
+        => Physics2D.Raycast(pos, Vector2.right, 1.45f, NpcPathfinder.GroundMask).collider != null
+        || Physics2D.Raycast(pos, Vector2.left, 1.45f, NpcPathfinder.GroundMask).collider != null;
 
     // 蹲下判定与原生强制蹲下完全同式（Body.cs:3304：position+(0,origColSize.y*0.25)
     // 盒 (1.6,2.5) 查上半身被挡→crouching=true）。旧版射线从中心上探2.7格严于原生，
@@ -641,6 +803,7 @@ public sealed class NpcMotor
     /// <summary>反应式抓绳：附近有Climbable时朝绳移动并向上，触发原生StartClimbing。</summary>
     private bool TryGrabRope(Vector2 pos)
     {
+        if (_ropeReattachCooldown > 0f) return false;
         var climbable = Climbable.GetClosestClimbable(pos);
         if (climbable == null) return false;
         var closest = climbable.bounds.ClosestPoint(pos);
@@ -654,6 +817,8 @@ public sealed class NpcMotor
     /// <summary>短跳控制：上升段头顶余量不足时置endedJump（原生gravityScale=2.5）提前结束上升。</summary>
     private void CutJumpIfLowCeiling(Vector2 pos)
     {
+        // v3: 蹲跳使用蹲姿碰撞盒（高2.7格），站立高度的低顶截断会把合法蹲跳提前砍掉。
+        if (PlannedAction == PathAction.CrouchJump) return;
         var rb = _body.rb;
         if (_body.grounded || rb == null || rb.velocity.y <= 0.5f) return;
         var remainingRise = rb.velocity.y * rb.velocity.y / (2f * 9.81f);

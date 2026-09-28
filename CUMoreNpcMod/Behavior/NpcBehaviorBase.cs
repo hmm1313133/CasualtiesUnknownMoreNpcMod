@@ -87,6 +87,7 @@ public abstract class NpcBehaviorBase
     // ─── v2架构: 直扑/路径模式与不可达协议状态（移动执行已统一收敛到NpcMotor） ───
     private bool _directMode;                 // 当前是否直扑模式
     private int _modeDesireCount;             // 模式切换驻留计数（切直扑2次/切路径3次0.3s评估）
+    private float _directCooldownUntil;       // v2.2: 直扑冷却截止时刻（直扑无进展切路径后3s内禁切回，防模式振荡）
     private bool _targetUnreachable;          // 目标不可达驻守状态
     private float _unreachableRecheckTimer;   // 不可达复查计时
     private Vector2 _unreachableTarget;       // 不可达锚点（2s复查节奏更新，直扑目标）
@@ -653,7 +654,9 @@ public abstract class NpcBehaviorBase
         // ── 直扑/路径模式裁决（0.3s评估 + 双向驻留） ──
         // 修横跳根因D：玩家反复跳沟/上下高台时，"切直扑立即"会诱导NPC反复掉头；
         // 切直扑需连续2次确认（0.6s），切路径需连续3次（0.9s），双方向防抖。
-        if (_directReachTimer >= DirectReachCheckInterval && !PathFollower.IsCommittedMobilityAction)
+        // v2.2: 冷却期内跳过（直扑刚因无进展让位给路径模式）。
+        if (_directReachTimer >= DirectReachCheckInterval && !PathFollower.IsCommittedMobilityAction &&
+            Time.time >= _directCooldownUntil)
         {
             _directReachTimer = 0f;
             var canDirect = NpcPathfinder.CanReachDirectly(npcPos, target, NpcBody);
@@ -674,6 +677,15 @@ public abstract class NpcBehaviorBase
         if (_directMode || Time.time < _pathSearchNotBefore)
         {
             PathFollower.DriveDirect(target, dt);
+            // v2.2: 直扑无进展（LOS过但身体过不去的窄缝/障碍前反复尝试）-> 切路径模式重规划；
+            // 3s直扑冷却防止「路径走两步又切回直扑」的模式振荡（canDirect射线判定仍true）
+            if (PathFollower.ForceRepath && !PathFollower.IsCommittedMobilityAction)
+            {
+                PathFollower.ClearForceRepath();
+                _directMode = false;
+                _directCooldownUntil = Time.time + 3f;
+                _repathTimer = RepathInterval;
+            }
             return;
         }
 
@@ -717,6 +729,10 @@ public abstract class NpcBehaviorBase
             else
             {
                 // 寻路失败：Motor直扑兜底（自然停在障碍前）；连续3次进入不可达协议
+                // v2.4: 清掉旧失败路径。否则_path残留（IsFinished=false且无ForceRepath），
+                // 下帧若targetDrift小不触发repath，PathFollower.Tick会恢复执行刚失败的
+                // 路点，与TIMEOUT死锁同构（寻路失败一次后就一直失败）。
+                PathFollower.Clear();
                 _pathFailCount++;
                 DebugTools.NpcDbg.Log($"[FollowPath] {Definition.Key} pathfail #{_pathFailCount} pos={npcPos} target={target}");
                 if (_pathFailCount >= 3)
