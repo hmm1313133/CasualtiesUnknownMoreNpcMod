@@ -1,4 +1,4 @@
-Version: 0.8.0.0
+Version: 0.9.0.0
 Author: hmm1313133
 Mod GUID: com.cu.morenpcmod
 
@@ -8,7 +8,7 @@ Mod GUID: com.cu.morenpcmod
 
   /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\
 
-   This is an EARLY PREVIEW release (v0.8.0.0).
+   This is an EARLY PREVIEW release (v0.9.0.0).
 
    - It is a work-in-progress build, NOT a finished product.
    - You WILL encounter bugs, glitches, and rough edges.
@@ -337,7 +337,7 @@ INSTALLATION
 ===========================================================
 
 1. Install BepInEx 5.x if not already installed.
-2. Download CUMoreNpcMod_v0.8.0.0.zip
+2. Download CUMoreNpcMod_v0.9.0.0.zip
 3. Extract into BepInEx/plugins/CUMoreNpcMod/
    BepInEx/
    └── plugins/
@@ -363,6 +363,53 @@ Enable Debug > VerboseNpcLogs or press F10 in-game for detailed diagnostics.
 ===========================================================
 CHANGELOG
 ===========================================================
+
+v0.9.0.0 (2026-09-29)
+---------------------
+Pathfinding v3 - explicit action contract, rope traversal, physics-based
+reachability, and player trail learning.
+
+- Pathfinding v3 (explicit action contract): the planner now hands an action
+  primitive (Jump / Drop / CrouchJump / WallClimb / JumpWallClimb / Climb /
+  Bounce) to the movement layer together with the target point, and the motor
+  treats the planned action as its highest-priority input. Cliff guards,
+  headroom checks and no-progress suppression no longer fight the plan:
+  a planned jump is taken at the ledge, a planned crouch-jump stays crouched,
+  a planned drop walks off without triggering the cliff guard.
+- New mobility primitives: CrouchJump (jumping out of a crouch inside a
+  3-block tunnel instead of standing up and hitting the ceiling) and
+  JumpWallClimb (run-up jump onto a wall plus continuous wall kicks in one
+  edge, so "jump to wall -> kick up -> over the top" is a single plan step).
+- Plan-aware completion: air actions complete on landing-and-liftoff, wall
+  kick actions complete in mid-air, so multi-stage move chains no longer
+  reset the motor state between steps.
+- Rope traversal (v3.1): grab a rope in mid-air after a jump or wall kick,
+  climb to the top and kick off to continue wall climbing above, exit at rope
+  mid-height onto a side platform, and climb DOWN a rope instead of dropping.
+  A 1.5s re-grab cooldown stops "leave the rope, grab the same rope again".
+- Physics-based reachability (NpcTraversalSim): jump and drop checks now run
+  the same physics the body uses (per-frame gravity, drive force, collider
+  sweeps, step-up), removing the "planner says yes, execution fails" edges
+  produced by the old analytic parabola.
+- Player trail learning: trajectories you actually travel (liftoff -> landing,
+  3+ blocks) are recorded as verified edges and fed into the waypoint graph,
+  letting NPCs follow routes they cannot model. An edge that fails three
+  times in a row is retired automatically.
+- Crouch fixes: standing up is now decided by headroom instead of a
+  full-body fit test (NPCs were treated as able to stand almost always and
+  were forced upright in low tunnels); the crouch collider is advanced on the
+  same frame the crouch request starts, so entering a crouch is more prompt.
+- Rope arrival test: uses climbableProgress (arc length along the rope)
+  instead of world distance.
+- Catch-up teleport reliability: landing-point sampling doubled (12 -> 24
+  candidates) and the locked approach side flips after three failed searches,
+  so teleports no longer fail permanently in deep terrain.
+- KrokMP: NPCs target the multiplayer-aware player body, server-driven NPCs
+  skip NetBody interpolation, and worldgen spawn checks are gated.
+- Same-node multi-action edges: A* records which edge action was actually
+  chosen, so co-existing "climb down" / "drop" edges no longer swap actions.
+- Diagnostics (verbose [Oracle] player-action log, traversal simulator) are
+  off unless Debug > VerboseNpcLogs is enabled.
 
 v0.8.0.0 (2026-08-14)
 ---------------------

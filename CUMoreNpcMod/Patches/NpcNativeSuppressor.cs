@@ -581,15 +581,86 @@ public static class NpcNativeSuppressor
     [HarmonyPatch(typeof(Body), "HandlePhysics")]
     public static class HandlePhysics_Patch
     {
+        /// <summary>
+        /// v5.4: "能否站起"问的是**头顶净空**，不是"整个身体能否放下"。旧版用整个站立盒
+        /// （90%）判定，而 NPC 正常站立时身体本就不嵌墙 -> 几乎恒为 true，于是低顶隧道里
+        /// room=True 会走 requested=false 分支把 crouchAmount 清零，NPC 被强制站起撞头。
+        /// 日志实证：原生已把 amount 推到 0.96/0.92，同帧被按 req=False room=True 清零，
+        /// 且 req=True 全程出现 0 次（该蹲不蹲的机制根因）。
+        /// 与 NpcPathFollower.HasStandingHeadroom 同口径，保证"能否站起"判定一致。
+        /// </summary>
+        private static bool HasStandingRoom(Body body)
+        {
+            var h = body.origColSize.y;
+            var aboveHead = (Vector2)body.transform.position + new Vector2(0f, h * 0.65f);
+            var size = new Vector2(body.origColSize.x * 0.8f, h * 0.3f);
+            return Physics2D.OverlapBox(aboveHead, size, 0f,
+                LayerMask.GetMask("Ground")) == null;
+        }
+
+        /// <summary>v5: 按当前 crouchAmount 同步碰撞盒（与原生 HandlePhysics:3318-3319 同一公式）。</summary>
+        private static void ApplyCrouchCollider(Body body)
+        {
+            var t = Mathf.Clamp01(body.crouchAmount);
+            body.col.size = Vector2.Lerp(body.origColSize, body.origColSize * new Vector2(1f, 0.5f), t);
+            body.col.offset = Vector2.Lerp(Vector2.zero, new Vector2(0f, (0f - body.origColSize.y) * 0.25f), t);
+        }
+
+        /// <summary>v4.3: 蹲姿诊断（仅状态位变化时输出），用于定位"该蹲不蹲"。位：1=mod请求 2=原生判定 4=可站立。</summary>
+        private static readonly Dictionary<int, int> _crouchDiag = new();
+
         [HarmonyPostfix]
         public static void Postfix(Body __instance)
         {
             if (!IsNpc(__instance)) return;
 
-            if (_crouchRequested.Contains(__instance.GetInstanceID()))
+            var id = __instance.GetInstanceID();
+            var requested = _crouchRequested.Contains(id);
+            var nativeWants = __instance.crouching;   // 原生本帧OverlapBox的判定结果（未被覆盖前）
+            var amountBefore = __instance.crouchAmount;
+            var hasRoom = HasStandingRoom(__instance);
+
+            if (requested)
+            {
                 __instance.crouching = true;
-            else
+                // v5: 补偿Postfix时机造成的1帧延迟——原生本帧的lerp已用旧的crouching执行过，
+                // 这里按同一公式再推进一次并同步碰撞盒，让"进入蹲姿"更及时
+                // （用户反馈"会蹲下了但有点延迟"，预蹲不及时还会导致低洞入口撞头）。
+                if (amountBefore < 1f && __instance.currentClimbable == null)
+                {
+                    __instance.crouchAmount = Mathf.Lerp(amountBefore, 1f, Time.deltaTime * 6f);
+                    ApplyCrouchCollider(__instance);
+                }
+            }
+            else if (hasRoom)
+            {
                 __instance.crouching = false;
+                // v4: 反制原生本帧已执行的蹲下累积。原生 HandlePhysics(3304) 只有
+                // OverlapBox(上半身)→crouching=true，NPC 没有玩家输入重写；Postfix 在上面
+                // 只影响"下一帧 lerp 之前"，而下一帧 OverlapBox 仍会命中（贴墙/贴坡上半身
+                // 被挡、落地 crouchAmount+=0.42）→ crouchAmount 被持续 lerp 到 1 且永不回落，
+                // NPC 永远蹲着（速度减半、跳跃被门控吞掉、"蹲在坡前不动"）。只有真正站不起来
+                // 时才保留原生蹲姿。
+                // v5.4: 该分支改为"头顶确实有空才站起"。旧版无条件 crouching=false，
+                // 低顶处原生判定本是对的（该蹲），却被 mod 按 req=false 推翻——
+                // mod 没请求蹲 != 能站起。头顶无空时保留原生 crouching=true，让NPC蹲着通过。
+                if (amountBefore > 0.001f)
+                {
+                    __instance.crouchAmount = 0f;
+                    __instance.col.size = __instance.origColSize;
+                    __instance.col.offset = Vector2.zero;
+                }
+            }
+
+            // v4.3: 蹲姿诊断——只在状态位变化时输出一行，便于定位"该蹲不蹲/站不起来"。
+            var state = (requested ? 1 : 0) | (nativeWants ? 2 : 0) | (hasRoom ? 4 : 0);
+            if (!_crouchDiag.TryGetValue(id, out var prevState) || prevState != state)
+            {
+                _crouchDiag[id] = state;
+                DebugTools.NpcDbg.Log(
+                    $"[Suppress] crouch req={requested} native={nativeWants} room={hasRoom} " +
+                    $"amount={amountBefore:F2} pos={(Vector2)__instance.transform.position}");
+            }
 
             // v2.5: 原生趴地锁解除。HandlePhysics末尾：
             //   crouchAmount = Max(crouchAmount, 1f - energy)              // 体力耗尽趴地

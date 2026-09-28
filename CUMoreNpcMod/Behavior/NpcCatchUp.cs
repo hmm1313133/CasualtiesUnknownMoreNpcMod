@@ -41,7 +41,10 @@ public sealed class NpcCatchUp
     private const float MeaningfulCatchUp = 6f;
     private const float TeleportMinInterval = 15f;
     private const float FailRetryInterval = 3f;
-    private const int SampleCount = 12;
+    private const int SampleCount = 24;   // v5.6: 12 -> 24。候选是"水平rMin~rMax × 垂直±maxDy"的
+                                          // 矩形带内随机点，命中可站立位置本就稀疏；日志实证
+                                          // rejStand 常达 8~12/12（整轮零命中），加密采样是廉价提升。
+    private const int MaxSameSideFails = 3;   // v5.6: 同侧连续失败次数上限，超过则换侧（见 EvaluateTeleport）
     private const float RingMin = 10f;
     private const float RingMax = 16f;
     private const float PantDelay = 0.8f;
@@ -68,6 +71,7 @@ public sealed class NpcCatchUp
     private float _farStartDistance;
     private float _lockedApproachSide;
     private float _lockedApproachHeight;
+    private int _sameSideFailCount;    // v5.6: 同侧连续落点搜索失败次数，达 MaxSameSideFails 后换侧
 
 
     /// <summary>
@@ -384,8 +388,18 @@ public sealed class NpcCatchUp
         if (best == null)
         {
             _teleportCooldown = FailRetryInterval; // 全失败 1s 重试（玩家停下后自然可传）
+            // v5.6: 同侧连续失败则换侧。approachSide 锁定的初衷是防"从墙里钻出来"的穿帮，
+            // 但若该侧整片地形不可用（深层岩层/虚空），锁定会让普通传送永远失败——日志实证
+            // side=-1 连续三轮 eval 全部 best=none（rejStand 高达 8~12/12，该带无任何落脚点）。
+            if (++_sameSideFailCount >= MaxSameSideFails)
+            {
+                _sameSideFailCount = 0;
+                _lockedApproachSide = _lockedApproachSide == 0f ? 1f : -_lockedApproachSide;
+                DebugTools.NpcDbg.Log($"[CatchUp] side locked exhausted, flip to {_lockedApproachSide:F0}");
+            }
             return;
         }
+        _sameSideFailCount = 0;
         // 普通追赶传送用于打破远距离寻路失败，不能再以完整 A* 路径作为硬门槛。
         // 落点此前已通过同区域、站立、危害和碰撞检查，传送后会立即重新寻路。
 

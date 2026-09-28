@@ -2,9 +2,46 @@
 
 为《Casualties: Unknown Demo》添加更多 NPC 的 BepInEx 模组。NPC 使用游戏原生角色系统（克隆 Experiment 对象），具备完整的肢体物理、动画、血液循环、战斗与智能寻路。
 
-**版本：v0.6.0** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
+**版本：v0.9.0** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
 
 ## 更新日志
+
+### v0.9.0 - 寻路 v3：动作契约、绳操作与玩家足迹学习
+
+**新增**
+
+- **显式动作契约 (Pathfinding v3)**：规划层把动作原语（Jump / Drop / CrouchJump / WallClimb / JumpWallClimb / Climb / Bounce）连同目标点一起交给运动层，Motor 以"当前计划动作"为最高优先级输入，崖边保护/头顶净空/无进展抑制不再与计划打架
+- **新机动原语**：
+  - CrouchJump：3 格净空隧道内保持蹲姿直接起跳，不再"先站起 → 撞头"
+  - JumpWallClimb：助跑跳贴墙 + 连续蹬墙上顶合并为一条边，A\* 一次规划即可覆盖"跳向墙 → 蹬墙 → 翻上"
+- **规划感知的完成判定**：空中动作要求"曾滞空 + 落地"，蹬墙类动作允许空中直接接续，连续动作链不再被重置打断
+- **攀爬绳操作组合 (v3.1)**：地面跳/蹬墙途中空中抓绳、爬到绳顶跳离再接蹬墙、绳中段侧移跳上平台、沿绳下降（不再只能 Drop）；跳离后 1.5s 抓绳冷却，防止"跳离绳端 → 空中又抓回同一根绳"
+- **物理仿真可达性 (NpcTraversalSim)**：跳跃/落差判定改用与原生 Body 同口径的逐帧物理仿真（重力、驱动力、碰撞盒扫掠、台阶抬升），消除旧解析抛物线造成的"规划通过、执行必败"边
+- **玩家足迹经验边 (PlayerTrail)**：采集玩家真实走过的腾空段（离地 → 落地，位移 ≥3 格）作为"已被玩家验证"的边注入路点图，让 NPC 能走建模不出来的地形；同一条边连续失败 3 次自动停用
+- **玩家操作记录器**：把玩家的移动/跳跃/蹲下/抓绳序列写进日志（`[Oracle]`），供与 NPC 侧 `[Motor]` 日志逐条对照、校准 NPC 能力参数
+
+**改进**
+
+- **蹲姿判定修正**：能否站起改为按"头顶净空"判定（不再用整个站立盒，避免恒判可站立被强制站起撞头）；请求蹲下当帧即推进蹲姿并同步碰撞盒，进入蹲姿更及时
+- **绳上到达判定**：改用 `climbableProgress`（沿绳弧长）而非世界距离
+- **追赶传送可靠性**：落点候选采样 12 → 24；同一侧连续 3 次搜索失败自动换侧，深层地形不再永久传送失败
+- **联机 (KrokMP)**：NPC 目标选择使用多人感知的玩家 Body；服务器驱动的 NPC 跳过 NetBody 插值；世界生成的生成检查加门控
+- **同节点多动作边**：A\* 记录实际选中的边动作，`Climb 下 / Drop` 并存时不再串动作
+
+### v0.8.0 - 联机 NPC 指令同步
+
+- 客户端可通过 KrokMP 消息层对远端同伴下指令（跟随 / 待命 / 集合），服务器按归属者鉴权后执行，带交互锁防冲突
+- 多玩家检测：NPC 扫描全部存活玩家并按视线选择最近目标
+- KrokMP 原生搬运：倒地同伴可被搬运，命令菜单出现"搬运"选项
+- KrokMP 延迟加载：模组先于 KrokMP 加载时逐帧重试初始化，运行期检测到后重打客户端补丁
+
+### v0.7.0 - v0.7.4
+
+- **v0.7.4**：陷阱感知（尖刺/地雷/捕熊夹/铁丝网等）+ 同伴方向性警示、动物战斗、同伴装备重构、寻路与移动改进、传送可靠性
+- **v0.7.3**：前期平衡与修复
+- **v0.7.2**：同伴枪械战斗、NPC 自我治疗、玩家开关项、突击者装备重构
+- **v0.7.1**：寻路性能优化、击杀归属与技能隔离修复
+- **v0.7.0**：NPC 存档/读档、NPC 库存查看、伤口查看修复
 
 ### v0.6.0 - 伙伴情感系统
 
@@ -92,13 +129,15 @@
 - **好感度系统**：急救成功/喂食/拥抱积累好感度，解锁深情遗言、深夜交心等台词
 - **自定义命名**：给伙伴取专属名字，跨层持久化不丢失
 
-### 寻路系统 (v2 架构)
+### 寻路系统 (v3 架构)
 
-- **NpcMotor**：反应式运动层，统一处理障碍跳/跨隙跳/蹬墙攀爬/翻越前压/抓绳/坠落保护/自动蹲下
-- **NpcPathfinder**：A\* 路点图寻路引擎，TerrainBitmap 固体缓存 + 空间网格建边 + LRU 路径缓存 + 失败负缓存
-- **RegionGraph**：32×32 区域 flood fill 空气连通性分析，portal 提取与配对，全局可达性判定
+- **NpcMotor**：按"计划动作"执行的运动层，统一处理障碍跳/跨隙跳/蹲跳（CrouchJump）/蹬墙攀爬/助跑跳墙（JumpWallClimb）/空中抓绳/坠落保护/自动蹲下
+- **NpcPathfinder**：A\* 路点图寻路引擎（节点 = block + 姿态，边 = 动作原语），TerrainBitmap 固体缓存 + 空间网格建边 + LRU 路径缓存 + 失败负缓存
+- **NpcTraversalSim**：统一物理仿真器，用与原生 Body 同口径的物理语义校验跳跃/落差可达性
+- **PlayerTrail**：玩家足迹经验边——把玩家实测走过的路线当作"已验证边"注入路点图，反复失败自动淘汰
+- **RegionGraph**：32×32 区域 flood fill（2 列宽 × 3 格高身体截面感知），portal 提取与配对，全局可达性判定
 - **FollowPath**：直扑优先（LOS 可达直接追踪），双向驻留防横跳，目标不可达协议（锚定守望 + 定期复查）
-- **路径动作**：Walk / Jump / Drop / WallClimb / Crouch / Climb / Bounce
+- **路径动作**：Walk / Stand / Jump / Drop / Crouch / CrouchJump / WallClimb / JumpWallClimb / Climb / Bounce
 
 ### 其他
 
@@ -131,8 +170,11 @@ CUMoreNpcMod/
 │   ├── NpcBehaviorBase.cs        # FSM 基类（模板化 TickState + 寻路 + 感知 + 战斗 + 对话）
 │   ├── NpcBehaviorFactory.cs     # 行为工厂（注册表模式，支持外部 Mod 注册自定义行为）
 │   ├── NpcTarget.cs              # 统一目标抽象（ITarget: 玩家/NPC/动物 + 阵营警报广播）
-│   ├── NpcMotor.cs               # 反应式运动层（障碍跳/蹬墙/抓绳/坠落保护/自动蹲下）
-│   ├── NpcPathfinder.cs          # A* 寻路引擎 + RegionGraph 区域连通性分析
+│   ├── NpcMotor.cs               # 运动层（按计划动作执行：障碍跳/蹲跳/蹬墙/助跑跳墙/抓绳/坠落保护/自动蹲下）
+│   ├── NpcPathfinder.cs          # A* 寻路引擎（动作原语边）+ 路径跟随 + RegionGraph 区域连通性分析
+│   ├── NpcTraversalSim.cs        # 统一寻路物理仿真器（可达性与执行层同口径）
+│   ├── PlayerTrailRecorder.cs    # 玩家足迹采集（离地 → 落地 段）
+│   ├── PlayerTrailRegistry.cs    # 玩家足迹经验边注册表（注入建图 / 失败淘汰）
 │   ├── NpcSenses.cs              # 感知系统（玩家/动物扫描 + LOS + 记忆 + 战斗处理器）
 │   ├── NpcCatchUp.cs             # 同伴追赶/离屏传送
 │   ├── RaiderBehavior.cs         # 突击者（持枪战斗/换弹/投降/撤退/动物反击）
@@ -158,6 +200,7 @@ CUMoreNpcMod/
 │   └── NpcKrokMpClientPatches.cs # KrokMP 客户端补丁
 ├── Debug/                        # 调试工具
 │   ├── NpcDebugHotkeys.cs        # F10 详细日志开关
+│   ├── PlayerOracleRecorder.cs   # 玩家操作序列记录（[Oracle] 日志，对照校准用）
 │   └── NpcConsoleCommands.cs     # npcspawn/npcremove/npclist 控制台命令
 ├── Util/                         # 工具类
 │   ├── I18n.cs                   # 多语言本地化
@@ -176,14 +219,19 @@ CUMoreNpcMod/
 5. **皮肤替换**：`NpcAppearance` 为白名单渲染器挂载 `NpcSkinReplacer`，惰性复制被替换原版 sprite 的 ppu + 归一化 pivot，不依赖 Resources 模板
 6. **AI 驱动**：通过 `NpcMotor.SetDestination` + `Body.moveDir` + `Body.targetLookPos` 控制移动和朝向，由游戏原生 `Body.Update()` 处理物理和动画
 
-### 寻路 v2 架构
+### 寻路 v3 架构
+
+规划层与执行层通过"动作原语"建立显式契约：A\* 的每条边都是一个动作（Walk / Jump / CrouchJump / WallClimb / JumpWallClimb / Drop / Climb / Bounce），运动层按当前计划动作执行，不再只按目标点临场发挥。
 
 | 层级 | 组件 | 职责 |
 |------|------|------|
-| L0 | `NpcMotor` | 反应式运动：障碍跳/跨隙跳/蹬墙/抓绳/坠落保护/自动蹲下/无进展抑制 |
-| L1 | `NpcPathfinder` | A\* 路点图：TerrainBitmap + 空间网格建边 + LRU 缓存 + 失败负缓存 + LEDGE_JUMP 边 |
-| L2 | `RegionGraph` | 32×32 区域 flood fill 空气连通性 + portal 配对 + BFS 可达性判定 |
-| L3 | `FollowPath` | 直扑优先 + 双向驻留 + 不可达协议（锚定守望 + 定期复查） |
+| L0 | 原生 `Body` | 唯一真实运动入口：`Jump()` / `moveDir` / `climbingclaws` 连蹬 |
+| L1 | `NpcMotor` | 按 PlannedAction 执行：障碍跳/跨隙跳/蹲跳/蹬墙/助跑跳墙/空中抓绳/坠落保护/自动蹲下/无进展抑制 |
+| L2 | `NpcPathfinder`（`WaypointGraph`） | A\* 路点图：节点 = block + 姿态，边 = 动作原语；TerrainBitmap + 空间网格建边 + LRU 缓存 + 失败负缓存；建边用 `NpcTraversalSim` 做物理仿真校验 |
+| L2' | `NpcTraversalSim` | 与 Body 同口径的逐帧物理仿真（重力/驱动力/碰撞盒扫掠/台阶抬升），统一"规划可达性"与"执行能力" |
+| L2'' | `PlayerTrailRegistry` | 玩家足迹经验边：采集玩家实测路线注入图中，失败 3 次自动淘汰 |
+| L3 | `RegionGraph` | 32×32 区域 flood fill（2 列宽 × 3 格高身体截面感知）+ portal 配对 + BFS 可达性判定 |
+| L4 | `NpcPathFollower` | 动作链推进与完成判定 + 直扑优先 + 双向驻留 + 失败边禁用 + 不可达协议（锚定守望 + 定期复查） |
 
 ### 伤害与死亡
 

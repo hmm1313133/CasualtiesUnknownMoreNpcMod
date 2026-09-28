@@ -19,13 +19,35 @@ public static class NpcPathfinder
 {
     // ─── 常量 ───
     // Fix 7.3: MaxJumpHeight静态常量已移除，跳跃窗口改由GetMaxJumpDy按vy²/2g动态计算
-    private const int MaxFallDepth = 10;
-    private const int MaxWallClimbHeight = 12;
+    // v4: 10 -> 36。反编译Body.OnCollisionEnter2D:2963：坠落Ragdoll阈值是
+    // max(actualJumpSpeed*2, jumpSpeed*1.5)=52格/s（对应自由落体约138格），
+    // 36格落差落地速度仅~26.6（≈jumpSpeed，Limb.ImpactDamage的伤害阈值），安全。
+    // 注意：该常量只有在 v4.2 修好 CanDropBetween 的"起点列=站立平台"缺陷后
+    // 才真正生效——旧版下落检查恒 false，改数值不会产生任何下落边。
+    private const int MaxFallDepth = 36;
+    // v4: 深落差兜底。超过MaxFallDepth但仍需跟随（玩家在深坑/竖井底部）时，
+    // 允许建立带惩罚的Drop边（落地速度仍远低于Ragdoll阈值），
+    // 保证"玩家下去的地方NPC也能跟"，而不是站在崖边发呆。
+    private const int DeepFallMaxDepth = 96;
+    // v5: 12 -> 30。CanWallClimbBetween 本身就是"整段路径级"检查（起点上方逐格
+    // 身体列空气 + 墙列实心率≥60%/连续空腔≤1 + 落点平台），旧值12只是历史上的人为
+    // 上限，导致13格以上的墙/竖井规划不出上行边（日志 astar-null/UNREACHABLE 全是
+    // "目标在上方dy=17~24"）。上限与执行层动作超时（|dy|/1.2+2 封顶30s）对齐。
+    private const int MaxWallClimbHeight = 30;
+    // 复合动作（JumpWallClimb = 起跳+蹬墙）的硬顶：跳跃段(≤MaxJumpRise) + 蹬墙段，
+    // 但总高不超过执行层30s超时对应的可完成高度。
+    private const int MaxWallClimbCompound = 40;
     private const int MaxBounceHeight = 50;     // Fix 4.7: 弹射地形最大上升高度（y=65可达215格，实用上限50）
     private const int MaxSearchNodes = 800;
     private const int MaxScanRadius = 30;
     private const int MaxEdgeDistance = 8;      // 最大边水平距离（格）
-    private const int MaxJumpArcSamples = 8;     // 跳跃弧线采样点数（24->8）
+    // v4: 跳跃窗口上限。真实jumpSpeed=26 -> 单跳理论~34格（gravityScale=1）。
+    // v4.4: 12 -> 20。日志剩余astar-null全部是"目标在上方dy=8~24"，旧上限12
+    // 让13~20格的上跳规划不出来（这类地形玩家一跳就上去）。轨迹盒体扫掠
+    // （TrajectoryClearBlocks，12个采样点×5格净空）会拒绝撞天花板的跳跃，
+    // 执行层CutJumpIfLowCeiling也会按实际天花板钳制速度，故进一步提高上限是安全的。
+    private const int MaxJumpRise = 20;
+    private const int MaxJumpArcSamples = 12;    // 跳跃弧线采样点数（v4: 8->12，高抛物线更少漏检）
     private const float LandingMargin = 0.6f;
 
     // ─── 碰撞体高度常量（运行时日志确认：origColSize.y≈5.0, edgeRadius=0.1） ───
@@ -641,8 +663,8 @@ public static class NpcPathfinder
         // 构建局部路点图
         var graph = BuildLocalGraph(startBlock, actualGoalBlock, body);
 
-        // A*搜索
-        var nodePath = AStarSearch(graph, graph.StartIdx, graph.GoalIdx);
+        // A*搜索（v4: 支持"部分路径"——目标不可达时返回最接近目标的可达节点路径）
+        var nodePath = AStarSearch(graph, graph.StartIdx, graph.GoalIdx, out var reachedGoal);
         if (nodePath == null && !usedRegionRouting && dist > 12)
         {
             // v2.6: 短距离直连失败兜底。直线dist<=30未走RegionGraph，但蜂窝洞穴
@@ -656,7 +678,7 @@ public static class NpcPathfinder
                 actualGoalWorld = relayWorld;
                 isPartialPath = true;
                 graph = BuildLocalGraph(startBlock, actualGoalBlock, body);
-                nodePath = AStarSearch(graph, graph.StartIdx, graph.GoalIdx);
+                nodePath = AStarSearch(graph, graph.StartIdx, graph.GoalIdx, out reachedGoal);
             }
         }
         if (nodePath == null)
@@ -669,8 +691,30 @@ public static class NpcPathfinder
             foreach (var kv in graph.Edges)
                 foreach (var e in kv.Value)
                     if (e.Target == graph.GoalIdx) goalIn++;
+            // v5.3: 起点出边方向分布——直接指出"哪个方向缺边"
+            // （例：只连到右侧不连左侧 -> 左侧的跳跃/下落/蹲行判定有问题）。
+            var outDirs = "";
+            if (so != null && so.Count > 0)
+            {
+                var sb = new System.Text.StringBuilder();
+                var shown = 0;
+                foreach (var e in so)
+                {
+                    if (shown++ >= 8) { sb.Append("..."); break; }
+                    var nb = graph.Nodes[e.Target].BlockPos;
+                    sb.Append(sb.Length > 0 ? " " : "")
+                      .Append(e.Action).Append('(').Append(nb.x - startBlock.x).Append(',')
+                      .Append(nb.y - startBlock.y).Append(')');
+                }
+                outDirs = " outDirs=[" + sb + "]";
+            }
+            // v5.6: 可达性诊断——从起点 BFS 能触及多少节点。用来区分两类 astar-null：
+            //   reach 很小（如 <20/165）=> 起点在局部封闭区（缺边/缺节点，是建模问题）；
+            //   reach 接近 nodes 但目标不可达 => 图整体连通但目标所在分量孤立（目标侧问题）。
+            var reach = CountReachable(graph, graph.StartIdx);
             DebugTools.NpcDbg.LogThrottled("fp_astar", 1f,
-                $"[FindPath] astar-null: nodes={graph.Nodes.Count} edges={totalEdges} startOut={startOut} goalIn={goalIn} {startBlock}->{actualGoalBlock}");
+                $"[FindPath] astar-null: nodes={graph.Nodes.Count} edges={totalEdges} startOut={startOut} goalIn={goalIn} " +
+                $"reach={reach}/{graph.Nodes.Count} {startBlock}->{actualGoalBlock}{outDirs}");
             return Fail("astar-null");
         }
 
@@ -684,10 +728,20 @@ public static class NpcPathfinder
             result.Add(new PathStep(worldPos, action));
         }
 
-        if (result.Count > 0)
+        // v4: 只有真正到达目标时才把末点替换为精确世界坐标。部分路径（最近可达点）
+        // 保留节点自身坐标，让NPC走到该点后由行为层重新规划，避免朝到不了的目标硬走。
+        if (result.Count > 0 && reachedGoal)
             result[result.Count - 1] = new PathStep(actualGoalWorld, result[result.Count - 1].Action);
+        else if (result.Count > 0)
+        {
+            var endNode = graph.Nodes[nodePath[nodePath.Count - 1].Node];
+            var goalNode = graph.Nodes[graph.GoalIdx];
+            DebugTools.NpcDbg.LogThrottled("fp_partial", 1f,
+                $"[FindPath] partial path -> {endNode.BlockPos}/{endNode.Stance} (goal {goalNode.BlockPos}/{goalNode.Stance} unreachable)");
+        }
 
-        if (!isPartialPath)
+        // v4: 部分路径不入LRU缓存（缓存语义是"到目标的完整路径"）。
+        if (!isPartialPath && reachedGoal)
             AddToCache(cacheKey, startBlock, actualGoalBlock, result);
         return result;
     }
@@ -729,6 +783,9 @@ public static class NpcPathfinder
         };
         _disabledEdges[key] = Time.time + ttl;
         ClearPathCacheOnly();
+        // v5.6: 转发给足迹注册表——足迹边反复失败说明它依赖玩家的装备/操作精度，
+        // NPC 复制不了；计数到上限后停用，避免"禁用8s->过期->重规划同一条->再失败"的长周期循环。
+        PlayerTrailRegistry.NotifyEdgeFailed(key.From, key.To);
         DebugTools.NpcDbg.Log($"[Path] edge disabled {action} {key.From}->{key.To} fails={fails} ttl={ttl:F0}s");
     }
 
@@ -785,7 +842,10 @@ public static class NpcPathfinder
     /// <summary>
     /// Fix 7.4: 直扑下落落点校验。
     /// 落点双列可站立 + 下落柱线双列无遮挡 + 落点无液体（type 6=水/岩浆无法区分，保守拒绝一切液体）。
-    /// 仍受CanReachDirectly 0.3s节流，新增约数十次O(1)查询可接受。
+    /// v4.2: 柱线起点列改为悬崖外侧（fromBlock.x+side）。旧版 i=1 采样
+    /// (fromBlock.x, fromBlock.y-1) 正好是NPC脚下的站立平台（Body中心块-1=脚底地面），
+    /// IsAir 必然 false -> 整个函数几乎恒 false -> 直扑时"崖边不下跳"（与
+    /// CanDropBetween 同一类错误）。
     /// </summary>
     private static bool CanFallLandSafely(Vector2 from, Vector2 to)
     {
@@ -801,22 +861,29 @@ public static class NpcPathfinder
         var fm = FluidManager.main;
         if (fm != null && fm.GetLiquid(toBlock.x, toBlock.y) != 0) return false;
 
-        // 下落柱线：起终点间插值，每格检查本列+下落方向邻列空气（盒体宽1.8）
         var dropDist = fromBlock.y - toBlock.y;
         if (dropDist <= 0) return false;
-        var stepX = toBlock.x > fromBlock.x ? 1 : (toBlock.x < fromBlock.x ? -1 : 0);
+
+        var dx = toBlock.x - fromBlock.x;
+        if (dx != 0)
+            return FallPathClear(fromBlock, toBlock, dx > 0 ? 1 : -1, dropDist);
+        // 正下方：先水平移出平台，左右任一侧可通即可
+        return FallPathClear(fromBlock, toBlock, -1, dropDist) || FallPathClear(fromBlock, toBlock, 1, dropDist);
+    }
+
+    /// <summary>v4.2: 下落柱线检查（起点列取悬崖外侧 fromBlock.x+side，身体宽1.8需双列）。</summary>
+    private static bool FallPathClear(Vector2Int fromBlock, Vector2Int toBlock, int side, int dropDist)
+    {
+        var startX = fromBlock.x + side;
         for (var i = 1; i <= dropDist; i++)
         {
             var t = (float)i / dropDist;
-            var checkX = Mathf.RoundToInt(Mathf.Lerp(fromBlock.x, toBlock.x, t));
+            var checkX = Mathf.RoundToInt(Mathf.Lerp(startX, toBlock.x, t));
             var checkY = fromBlock.y - i;
             if (!IsAir(new Vector2Int(checkX, checkY))) return false;
             if (!IsAir(new Vector2Int(checkX, checkY + 1))) return false;
-            if (stepX != 0)
-            {
-                if (!IsAir(new Vector2Int(checkX + stepX, checkY))) return false;
-                if (!IsAir(new Vector2Int(checkX + stepX, checkY + 1))) return false;
-            }
+            if (!IsAir(new Vector2Int(checkX + side, checkY))) return false;
+            if (!IsAir(new Vector2Int(checkX + side, checkY + 1))) return false;
         }
         return true;
     }
@@ -1116,7 +1183,141 @@ public static class NpcPathfinder
         // Fix 4.7: 添加弹射边（从弹射点向上找着陆平台）
         BuildBounceEdges(graph, bitmap, bouncePads);
 
+        // v5 方案B-2: 墙面中继节点（OnWall状态）。放在常规建边之后——
+        // 墙节点只由 BuildWallNodes 专门连接，不进 BuildEdges 的跨姿态分支。
+        BuildWallNodes(graph, bitmap, minX, minY, maxX, maxY);
+
+        // v5 方案B-3: 绳索状态节点（OnRope链 + 侧向出口）
+        BuildRopeNodes(graph, minX, minY, maxX, maxY);
+
+        // v5 方案B-4: 悬空状态互连（绳<->墙 换乘等组合技）
+        BuildSuspendedCrossLinks(graph);
+
+        // v5.6: 玩家足迹注入（经验边）。放在所有常规建边之后——用"玩家已用身体验证过"
+        // 的走法补上建模层建不出的边（跳跃跨隙/落差/蹬墙/撞墙掉落）。
+        InjectPlayerTrails(graph, bitmap);
+
+        // v5.1 诊断：图结构统计（节流1s）。用于定位"某种动作边完全没生成"
+        // （例如蹲行边为0 -> NPC不会下蹲通过隧道；墙/绳节点为0 -> 组合技无从触发）。
+        var crouchNodes = 0;
+        var wallNodes = 0;
+        var ropeNodes = 0;
+        foreach (var n in graph.Nodes)
+        {
+            if (n.Stance == WaypointStance.Crouched) crouchNodes++;
+            else if (n.Stance == WaypointStance.OnWall) wallNodes++;
+            else if (n.Stance == WaypointStance.OnRope) ropeNodes++;
+        }
+        var crouchEdges = 0;
+        foreach (var kv in graph.Edges)
+            foreach (var e in kv.Value)
+                if (e.Action is PathAction.Crouch or PathAction.CrouchJump) crouchEdges++;
+        DebugTools.NpcDbg.LogThrottled("fp_graph", 2f,
+            $"[FindPath] graph nodes={graph.Nodes.Count} crouchNodes={crouchNodes} crouchEdges={crouchEdges} " +
+            $"wallNodes={wallNodes} ropeNodes={ropeNodes} edges={graph.Edges.Count}");
+
         return graph;
+    }
+
+    /// <summary>
+    /// v5.6: 玩家足迹注入（经验边）。
+    ///
+    /// 把玩家实测走过的腾空段作为一条"已验证可行"的边加进图，用于覆盖规划层因建模
+    /// 限制建不出边、但玩家确实通过的地形。与常规边的三点区别：
+    /// 1) 只做"起终点节点匹配 + 轨迹点仍可通行"校验，不重跑跳跃/下落可行性判定
+    ///    ——玩家已经用身体验证过这条轨迹；
+    /// 2) 代价是玩家实测时长（PlayerTrailRecorder 已打 0.8 折扣），保证 A* 在存在
+    ///    常规路线时不会优先选它；
+    /// 3) 失败由现有 DisableEdgeTemporarily 淘汰，同时累加 PlayerTrail.FailCount——
+    ///    连续失败说明该走法依赖玩家的装备/操作精度，NPC 复制不了，应停用而非反复重试。
+    /// </summary>
+    private static void InjectPlayerTrails(WaypointGraph graph, in TerrainBitmap bitmap)
+    {
+        if (PlayerTrailRegistry.Count == 0) return;
+
+        // BlockPos -> 节点索引（只含可行走姿态）。玩家实际站位的 block 未必恰好是图节点
+        // （图只按 IsKeyNode 采样），所以先建精确索引，未命中再就近解析。
+        var index = new Dictionary<Vector2Int, int>(graph.Nodes.Count);
+        for (var i = 0; i < graph.Nodes.Count; i++)
+        {
+            var n = graph.Nodes[i];
+            if (n.Stance is not (WaypointStance.Grounded or WaypointStance.Crouched)) continue;
+            if (!index.ContainsKey(n.BlockPos)) index[n.BlockPos] = i;
+        }
+
+        var injected = 0;
+        var noStart = 0;
+        var noEnd = 0;
+        var stale = 0;
+        var unusable = 0;
+        foreach (var trail in PlayerTrailRegistry.All())
+        {
+            if (!trail.IsUsable) { unusable++; continue; }
+
+            var startIdx = ResolveNode(index, trail.StartBlock);
+            if (startIdx < 0) { noStart++; continue; }
+            var endIdx = ResolveNode(index, trail.EndBlock);
+            if (endIdx < 0 || endIdx == startIdx) { noEnd++; continue; }
+            if (!TrailStillPassable(bitmap, trail)) { stale++; continue; }
+
+            graph.AddEdge(startIdx, endIdx, trail.Action, trail.Cost);
+            injected++;
+        }
+
+        // 总是输出（含全部拒绝原因）——旧版只在 injected>0 时打日志，导致
+        // "采集了 69 条却一条都没注入"这种失效完全不可见。
+        DebugTools.NpcDbg.LogThrottled("fp_trail", 2f,
+            $"[FindPath] trail inject={injected} reject: noStart={noStart} noEnd={noEnd} " +
+            $"stale={stale} unusable={unusable} total={PlayerTrailRegistry.Count}");
+    }
+
+    /// <summary>
+    /// v5.6: 从起点 BFS 统计可达节点数（诊断 astar-null 用）。
+    /// 不跳过被禁用的边——这里要的是"图结构上能走多远"，而非"当前允许走多远"。
+    /// </summary>
+    private static int CountReachable(WaypointGraph graph, int from)
+    {
+        if (from < 0 || from >= graph.Nodes.Count) return 0;
+        var seen = new HashSet<int> { from };
+        var queue = new Queue<int>();
+        queue.Enqueue(from);
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            if (!graph.Edges.TryGetValue(cur, out var list)) continue;
+            foreach (var e in list)
+                if (seen.Add(e.Target)) queue.Enqueue(e.Target);
+        }
+        return seen.Count;
+    }
+
+    /// <summary>把 block 解析为图节点索引：先精确命中，否则在 ±2 格内找最近的可站立节点。</summary>
+    private static int ResolveNode(Dictionary<Vector2Int, int> index, Vector2Int block)
+    {
+        if (index.TryGetValue(block, out var exact)) return exact;
+        for (var dx = -2; dx <= 2; dx++)
+        {
+            for (var dy = -2; dy <= 2; dy++)
+            {
+                if (index.TryGetValue(new Vector2Int(block.x + dx, block.y + dy), out var near))
+                    return near;
+            }
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// 足迹是否仍然可通过——地形可能已被挖掘/建造改变，必须重新校验而不能盲信记录。
+    /// 检查轨迹点（身体占 2 格高）与落点（可站立）。
+    /// </summary>
+    private static bool TrailStillPassable(in TerrainBitmap bitmap, PlayerTrail trail)
+    {
+        foreach (var wp in trail.Waypoints)
+        {
+            if (!bitmap.IsAir(wp.x, wp.y) || !bitmap.IsAir(wp.x, wp.y + 1)) return false;
+        }
+        return bitmap.IsStandableWide(trail.EndBlock.x, trail.EndBlock.y)
+            || bitmap.IsCrouchStandableWide(trail.EndBlock.x, trail.EndBlock.y);
     }
 
     /// <summary>
@@ -1196,6 +1397,10 @@ public static class NpcPathfinder
 
                     var a = graph.Nodes[i];
                     var b = graph.Nodes[j];
+                    // v5 方案B: 悬空状态节点（OnWall/OnRope）由各自的 Build*Nodes 专门连接，
+                    // 不参与常规建边（否则会落进下面的跨姿态Crouch/Stand分支）。
+                    if (a.Stance is not (WaypointStance.Grounded or WaypointStance.Crouched) ||
+                        b.Stance is not (WaypointStance.Grounded or WaypointStance.Crouched)) continue;
                     if (a.BlockPos == b.BlockPos && a.Stance != b.Stance)
                     {
                         graph.AddEdge(i, j, b.Stance == WaypointStance.Crouched ? PathAction.Crouch : PathAction.Stand, 0.35f);
@@ -1491,6 +1696,233 @@ public static class NpcPathfinder
         }
     }
 
+    // ─── v5 方案B-2: 墙面中继节点（状态空间搜索的"中间态"） ───
+
+    /// <summary>墙节点沿墙的插入间距（格）。</summary>
+    private const int WallNodeSpacing = 12;
+    /// <summary>低于此高度的墙不建中继节点（单段 WallClimb 已覆盖）。</summary>
+    private const int WallNodeMinRun = 20;
+    /// <summary>墙节点链首尾与地面节点的最大衔接距离（格）。</summary>
+    private const int WallNodeGroundLink = 8;
+
+    /// <summary>
+    /// v5 方案B-2：为超长墙面建立"贴墙中继节点"（WaypointStance.OnWall）。
+    ///
+    /// 旧模型的节点只有可站立点：超过单段 MaxWallClimbHeight 的墙必须恰好有中间平台
+    /// 才能通过；而玩家可以在一面连续墙上不断蹬跳到任意高度。本函数沿每面连续实心墙
+    /// （≥WallNodeMinRun 格）每 WallNodeSpacing 格插入一个贴墙节点，节点间用
+    /// WallClimb（上）/ Drop（下）连接，链首尾与附近地面节点衔接。
+    ///
+    /// 执行层：WallClimb 目标为这些节点时，Motor 的 plannedWallClimb 会主动靠墙并
+    /// 持续蹬跳（蹬墙序列上限 28s）；PathFollower 的完成判定为"接近目标且高度达标"，
+    /// 且 nextIsClimb 时允许空中直接续接下一段（连续蹬墙不落地）。
+    /// </summary>
+    private static void BuildWallNodes(WaypointGraph graph, in TerrainBitmap bitmap,
+        int minX, int minY, int maxX, int maxY)
+    {
+        var sides = new[] { -1, 1 };
+        for (var x = minX; x <= maxX; x++)
+        {
+            foreach (var side in sides)
+            {
+                var wallX = x + side;
+                var runStart = -1;
+                for (var y = minY; y <= maxY + 1; y++)
+                {
+                    var solid = y <= maxY && bitmap.IsSolid(wallX, y);
+                    if (solid)
+                    {
+                        if (runStart < 0) runStart = y;
+                        continue;
+                    }
+                    if (runStart >= 0 && y - runStart >= WallNodeMinRun)
+                        AddWallNodeChain(graph, bitmap, x, runStart, y - 1, side);
+                    runStart = -1;
+                }
+            }
+        }
+    }
+
+    /// <summary>沿一面连续墙插入节点链并建边（上爬 WallClimb / 下落 Drop / 链首尾衔接地面）。</summary>
+    private static void AddWallNodeChain(WaypointGraph graph, in TerrainBitmap bitmap,
+        int x, int wallBottom, int wallTop, int side)
+    {
+        var prevIdx = -1;
+        for (var y = wallBottom + WallNodeSpacing; y < wallTop - 2; y += WallNodeSpacing)
+        {
+            // 贴墙位置需要3格净空（身体+头部），且墙侧相邻格仍是墙（墙面连续）
+            if (!bitmap.IsAir(x, y) || !bitmap.IsAir(x, y + 1) || !bitmap.IsAir(x, y + 2)) continue;
+            if (!bitmap.IsSolid(x + side, y) || !bitmap.IsSolid(x + side, y + 1)) continue;
+
+            var idx = graph.AddNode(new Vector2Int(x, y), WaypointStance.OnWall);
+            if (prevIdx >= 0)
+            {
+                var span = y - graph.Nodes[prevIdx].BlockPos.y;
+                graph.AddEdge(prevIdx, idx, PathAction.WallClimb, WallClimbPenalty + span * 0.5f);
+                graph.AddEdge(idx, prevIdx, PathAction.Drop, FallPenalty + span * 0.2f);
+            }
+            else
+            {
+                // 链首：从墙底附近的地面节点起步（靠近墙 -> 起跳贴墙 -> 连续蹬）
+                var bottom = new Vector2Int(x, wallBottom);
+                var ground = graph.FindNearest(bottom, WaypointStance.Grounded);
+                if (ground >= 0 && Vector2Int.Distance(graph.Nodes[ground].BlockPos, bottom) <= WallNodeGroundLink)
+                    graph.AddEdge(ground, idx, PathAction.WallClimb, WallClimbPenalty + 1.5f);
+            }
+            prevIdx = idx;
+        }
+
+        // 链尾：翻上墙顶附近的地面节点
+        if (prevIdx >= 0)
+        {
+            var top = new Vector2Int(x, wallTop);
+            var topGround = graph.FindNearest(top, WaypointStance.Grounded);
+            if (topGround >= 0 && Vector2Int.Distance(graph.Nodes[topGround].BlockPos, top) <= WallNodeGroundLink)
+                graph.AddEdge(prevIdx, topGround, PathAction.WallClimb, WallClimbPenalty + 1.5f);
+        }
+    }
+
+    // ─── v5 方案B-3: 绳索状态节点（OnRope） ───
+
+    /// <summary>绳节点沿绳的插入间距（格）。</summary>
+    private const int RopeNodeSpacing = 8;
+    /// <summary>绳节点侧向出口的搜索范围（格）。</summary>
+    private const int RopeExitRange = 4;
+    /// <summary>绳节点链首尾与地面节点的衔接距离（格）。</summary>
+    private const int RopeGroundLink = 8;
+
+    /// <summary>
+    /// v5 方案B-3：沿每根绳插入 OnRope 中继节点形成"绳链"，使 A* 能表达：
+    /// 爬到绳中段 → 跳向侧面平台（RopeExitRange 内）/ 继续上爬 / 沿绳下降。
+    ///
+    /// 旧模型只有绳两端的地面节点（加上少量"goal投影"临时中段节点），
+    /// 玩家"爬到一半跳到旁边平台"的常用操作规划不出来。
+    ///
+    /// 执行层已天然支持：Climb 动作的到达判定用 climbableProgress（沿绳弧长，
+    /// v2.6 的绳中段接入就是为此设计）；侧向出口复用 Jump 动作，由 Motor 的
+    /// JumpOffRope 执行（v4.1 已修正原生绳分支语义）。
+    /// </summary>
+    private static void BuildRopeNodes(WaypointGraph graph, int minX, int minY, int maxX, int maxY)
+    {
+        if (Climbable.allClimbables == null) return;
+        var world = WorldGeneration.world;
+        if (world == null) return;
+
+        foreach (var rope in Climbable.allClimbables)
+        {
+            if (rope == null || rope.points == null || rope.points.Count < 2) continue;
+            if (rope.totalLength < RopeNodeSpacing * 1.5f) continue;
+
+            var b = rope.bounds;
+            if (b.max.x < minX - 2 || b.min.x > maxX + 2) continue;
+            if (b.max.y < minY - 2 || b.min.y > maxY + 2) continue;
+
+            var bottomBlock = world.WorldToBlockPos(rope.points[0]);
+            var prevIdx = -1;
+
+            for (var d = RopeNodeSpacing; d < rope.totalLength - 1f; d += RopeNodeSpacing)
+            {
+                var block = world.WorldToBlockPos(rope.GetPositionAtDistance(d));
+                if (block.x < minX || block.x > maxX || block.y < minY || block.y > maxY) continue;
+
+                var idx = graph.AddNode(block, WaypointStance.OnRope);
+                if (prevIdx >= 0)
+                {
+                    var span = Mathf.Max(1, Mathf.Abs(block.y - graph.Nodes[prevIdx].BlockPos.y));
+                    graph.AddEdge(prevIdx, idx, PathAction.Climb, span * 0.3f);   // 沿绳上爬
+                    graph.AddEdge(idx, prevIdx, PathAction.Climb, span * 0.18f);  // 沿绳下降
+                }
+                else
+                {
+                    // 链首：与绳底地面节点衔接
+                    var ground = graph.FindNearest(bottomBlock, WaypointStance.Grounded);
+                    if (ground >= 0 && Vector2Int.Distance(
+                            graph.Nodes[ground].BlockPos, bottomBlock) <= RopeGroundLink)
+                        graph.AddEdge(ground, idx, PathAction.Climb, 0.6f);
+                }
+
+                AddRopeSideExits(graph, idx);
+                prevIdx = idx;
+            }
+
+            // 链尾：与绳顶地面节点衔接
+            if (prevIdx >= 0)
+            {
+                var topBlock = world.WorldToBlockPos(rope.points[rope.points.Count - 1]);
+                var topGround = graph.FindNearest(topBlock, WaypointStance.Grounded);
+                if (topGround >= 0 && Vector2Int.Distance(
+                        graph.Nodes[topGround].BlockPos, topBlock) <= RopeGroundLink)
+                    graph.AddEdge(prevIdx, topGround, PathAction.Climb, 0.6f);
+            }
+        }
+    }
+
+    /// <summary>v5: 绳节点侧向出口——两侧 RopeExitRange 格内的可站立节点，用 Jump 跳离绳索。</summary>
+    private static void AddRopeSideExits(WaypointGraph graph, int ropeIdx)
+    {
+        var rp = graph.Nodes[ropeIdx].BlockPos;
+        for (var side = -1; side <= 1; side += 2)
+        {
+            for (var k = 1; k <= RopeExitRange; k++)
+            {
+                var target = new Vector2Int(rp.x + side * k, rp.y);
+                var ground = graph.FindNearest(target, WaypointStance.Grounded);
+                if (ground < 0 || graph.Nodes[ground].BlockPos != target) continue;
+                graph.AddEdge(ropeIdx, ground, PathAction.Jump,
+                    JumpPenalty + k / GetWalkSpeedEstimate());
+                break;   // 每侧只取最近的一个平台
+            }
+        }
+    }
+
+    // ─── v5 方案B-4: 悬空状态互连（组合技） ───
+
+    /// <summary>悬空节点（绳/墙）互相换乘的最大距离（格）。</summary>
+    private const int SuspendedCrossRange = 5;
+
+    /// <summary>
+    /// v5 方案B-4：悬空状态节点互连——"绳→墙"、"墙→绳"、"绳→绳"的换乘。
+    ///
+    /// 这是"组合技"的最小实现：玩家常见的"爬到绳顶跳向旁边墙面继续蹬"、
+    /// "贴墙爬到绳子够得着的高度抓绳"、"从一根绳跳到另一根"，
+    /// 在旧模型里没有任何一条边能表达（节点只有可站立点）。
+    /// 现在两个悬空节点空间接近即建换乘边，动作按目标类型选择：
+    /// 目标是墙 -> WallClimb（跳过去贴墙蹬）；目标是绳 -> Climb（跳过去抓绳）。
+    /// 执行层复用既有能力：Motor.TryApproachClimbWall / TryGrabRope。
+    /// </summary>
+    private static void BuildSuspendedCrossLinks(WaypointGraph graph)
+    {
+        var suspended = new List<int>();
+        for (var i = 0; i < graph.Nodes.Count; i++)
+        {
+            var st = graph.Nodes[i].Stance;
+            if (st is WaypointStance.OnWall or WaypointStance.OnRope) suspended.Add(i);
+        }
+        if (suspended.Count < 2) return;
+
+        for (var a = 0; a < suspended.Count; a++)
+        {
+            for (var b = a + 1; b < suspended.Count; b++)
+            {
+                var ia = suspended[a];
+                var ib = suspended[b];
+                var na = graph.Nodes[ia];
+                var nb = graph.Nodes[ib];
+                // 同一面墙的墙节点已由链连接，跳过
+                if (na.Stance == WaypointStance.OnWall && nb.Stance == WaypointStance.OnWall) continue;
+
+                var dist = Vector2Int.Distance(na.BlockPos, nb.BlockPos);
+                if (dist > SuspendedCrossRange) continue;
+
+                var cost = WallClimbPenalty + dist * 0.6f;
+                graph.AddEdge(ia, ib,
+                    nb.Stance == WaypointStance.OnWall ? PathAction.WallClimb : PathAction.Climb, cost);
+                graph.AddEdge(ib, ia,
+                    na.Stance == WaypointStance.OnWall ? PathAction.WallClimb : PathAction.Climb, cost);
+            }
+        }
+    }
+
     /// <summary>尝试在两个节点间添加边（WALK/JUMP/DROP/WALL_CLIMB）。</summary>
     private static void TryAddEdge(WaypointGraph graph, in TerrainBitmap bitmap, int i, int j, Body? body = null)
     {
@@ -1581,13 +2013,28 @@ public static class NpcPathfinder
         }
 
         // DROP：目标更低（v2: 水平距放宽到8，斜下落柱线检查本身支持任意dx）
-        if (dy < 0 && dy >= -MaxFallDepth && Mathf.Abs(dx) <= 8)
+        // v4: 深落差（MaxFallDepth~DeepFallMaxDepth）也建边但按超出量重罚——
+        // "玩家掉进深坑/竖井"（日志dy=-32出现16次）时NPC能跟下去，而不是站在崖边。
+        // 惩罚保证A*有浅落差/正常路线可选时不会主动跳坑。
+        if (dy < 0 && Mathf.Abs(dx) <= 8)
         {
-            if (CanDropBetween(bitmap, a, b))
+            var dropDist = -dy;
+            var deep = dropDist > MaxFallDepth;
+            if (dropDist <= (deep ? DeepFallMaxDepth : MaxFallDepth) &&
+                CanDropBetween(bitmap, a, b, deep ? 2 : 1))
             {
-                var cost = Mathf.Abs(dx) / GetWalkSpeedEstimate() + FallPenalty + Mathf.Abs(dy) * 0.2f + GetColumnHazardPenalty(bitmap, b.x, b.y);
+                var cost = Mathf.Abs(dx) / GetWalkSpeedEstimate() + FallPenalty + Mathf.Abs(dy) * 0.2f
+                           + GetColumnHazardPenalty(bitmap, b.x, b.y)
+                           + (deep ? (dropDist - MaxFallDepth) * 0.15f : 0f);
                 graph.AddEdge(i, j, PathAction.Drop, cost);
             }
+
+            // v5.4: 补建反向上行边。此处 dy<0 意味着 a 高、b 低，而 TryAddEdge 每个节点对
+            // 只被调用一次（主循环 j>i 去重）：当"高节点"恰好是索引更小的 i 时，这一对
+            // 只走到本分支就 return，上行方向（低->高）的 Jump/WallClimb 边永久缺失。
+            // 日志实证：起点(511,987) 对目标(507,999)（左上12格）的 4 条出边全是 dy=-1 的
+            // 右下向、一条向上都没有；玩家从 y≈496 的蹲行通道绕行，NPC 永远规划不到。
+            AppendReverseUpwardEdges(graph, bitmap, b, a, j, i, body);
             return;
         }
 
@@ -1601,13 +2048,82 @@ public static class NpcPathfinder
             if (wallDist > 0 && CanWallClimbBetween(bitmap, a, b, wallDist, wallSide))
             {
                 var compound = wallDist >= 2;
-                var maxDy = compound ? MaxWallClimbHeight + GetMaxJumpDy(body) : MaxWallClimbHeight;
+                var maxDy = compound
+                    ? Mathf.Min(MaxWallClimbHeight + GetMaxJumpDy(body), MaxWallClimbCompound)
+                    : MaxWallClimbHeight;
                 if (dy <= maxDy)
                 {
                     var action = compound ? PathAction.JumpWallClimb : PathAction.WallClimb;
                     var cost = WallClimbPenalty + (compound ? 0.35f : 0f) + dy * 0.5f;
                     graph.AddEdge(i, j, action, cost);
                     graph.AddEdge(j, i, PathAction.Drop, FallPenalty + dy * 0.2f);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// v5.4: 为"高节点 -> 低节点"的 DROP 对补建反向（低 -> 高）的上行边：阶梯 / 跳跃 /
+    /// 翻越 / 蹬墙。只建上行方向——下行 Drop 边由调用方写入，不能重复添加。
+    ///
+    /// 背景：BuildEdges 主循环对每个节点对只调用一次 TryAddEdge（j>i 去重），而 TryAddEdge
+    /// 内 dy = b.y - a.y 的符号完全由节点索引顺序决定。上行分支（WALK_STAIR/JUMP/LEDGE）在
+    /// JUMP 里是双向成对写入的（1884-1885：正向 Jump + 反向 Drop），但 DROP 分支只写了
+    /// 单向就 return：当"较高节点"恰好是索引更小的 i 时，这一对既走不到上行分支、也没人补
+    /// ——"从低处往上走"的边永久缺失，能否上行变成索引顺序的运气。
+    ///
+    /// 判定条件与 TryAddEdge 的上行分支保持逐条一致，避免两处口径漂移。
+    /// </summary>
+    private static void AppendReverseUpwardEdges(WaypointGraph graph, in TerrainBitmap bitmap,
+        Vector2Int low, Vector2Int high, int lowIdx, int highIdx, Body? body = null)
+    {
+        var dy = high.y - low.y;
+        var dx = high.x - low.x;
+        if (dy <= 0) return;
+
+        // WALK_STAIR：±1格高差，原生 TryStepUp 自动踏上
+        if (dy == 1 && Mathf.Abs(dx) <= 4 &&
+            CanWalkStairsBetween(bitmap, low, high, out var stairPenalty))
+        {
+            var stairCost = Mathf.Abs(dx) / GetWalkSpeedEstimate() + StairPenalty + stairPenalty;
+            graph.AddEdge(lowIdx, highIdx, PathAction.Walk, stairCost);
+            return;
+        }
+
+        // JUMP / LEDGE_JUMP
+        if (dy <= GetMaxJumpDy(body) && Mathf.Abs(dx) <= 8)
+        {
+            if (CanJumpBetween(bitmap, low, high, body))
+            {
+                var cost = JumpPenalty + Mathf.Abs(dx) / GetWalkSpeedEstimate() + dy * 0.3f
+                           + GetColumnHazardPenalty(bitmap, high.x, high.y);
+                graph.AddEdge(lowIdx, highIdx, PathAction.Jump, cost);
+                return;
+            }
+            if (dy >= 1 && Mathf.Abs(dx) >= 2 && CanLedgeJumpBetween(bitmap, low, high, body))
+            {
+                var cost = JumpPenalty + 0.4f + Mathf.Abs(dx) / GetWalkSpeedEstimate() + dy * 0.4f
+                           + GetColumnHazardPenalty(bitmap, high.x, high.y);
+                graph.AddEdge(lowIdx, highIdx, PathAction.Jump, cost);
+                return;
+            }
+        }
+
+        // WALL_CLIMB / JUMP_WALL_CLIMB
+        if (Mathf.Abs(dx) <= 3)
+        {
+            var wallDist = FindWallDistance(bitmap, low.x, low.y, out var wallSide);
+            if (wallDist > 0 && CanWallClimbBetween(bitmap, low, high, wallDist, wallSide))
+            {
+                var compound = wallDist >= 2;
+                var maxDy = compound
+                    ? Mathf.Min(MaxWallClimbHeight + GetMaxJumpDy(body), MaxWallClimbCompound)
+                    : MaxWallClimbHeight;
+                if (dy <= maxDy)
+                {
+                    var action = compound ? PathAction.JumpWallClimb : PathAction.WallClimb;
+                    var cost = WallClimbPenalty + (compound ? 0.35f : 0f) + dy * 0.5f;
+                    graph.AddEdge(lowIdx, highIdx, action, cost);
                 }
             }
         }
@@ -1713,6 +2229,7 @@ public static class NpcPathfinder
 
     private static bool CanJumpBetween(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b, Body? body = null)
     {
+        // ── 第一级：几何预筛（廉价）──
         // 起跳点+着陆点上方空间（Fix 7.1: 含宽度 - 本列+跳跃方向邻列）
         var jumpDirX = b.x >= a.x ? 1 : -1;
         if (!bitmap.IsAir(a.x, a.y + 1) || !bitmap.IsAir(a.x, a.y + 2) ||
@@ -1729,18 +2246,50 @@ public static class NpcPathfinder
         var vy = jumpSpeed;  // actualJumpSpeed已含1.45x倍率，不再额外乘
         var vx = Mathf.Sign(b.x - a.x) * maxSpeed;
 
+        // ── 第二级：解析抛物线预筛（廉价，允许宽松）──
+        // v5.2: 同时算出"保守估计"（水平速度按 70% 计）——保守估计也通过的直接接受，
+        // 跳过昂贵的物理仿真。只有"边界情况"才进第三级，把建图开销从 O(全部候选)
+        // 降到 O(边界候选)（这正是"仿真让建图变慢、NPC 看起来僵硬"的优化点）。
+        var analyticOk = false;
+        var conservativeOk = false;
         var multipliers = new[] { 1.0f, 0.75f, 0.5f };
         foreach (var mult in multipliers)
         {
             var vyTry = vy * mult;
-            var tx = dx / Mathf.Abs(vx);
+            var tx = dx / Mathf.Max(0.1f, Mathf.Abs(vx));
             var yAtTx = vyTry * tx + 0.5f * g * tx * tx;
             if (yAtTx < dy - 0.5f) continue;
 
             if (TrajectoryClearBlocks(bitmap, a, b, vx, vyTry, g, tx))
-                return true;
+            {
+                analyticOk = true;
+                var txSlow = dx / Mathf.Max(0.1f, Mathf.Abs(vx) * 0.7f);
+                var yAtTxSlow = vyTry * txSlow + 0.5f * g * txSlow * txSlow;
+                if (yAtTxSlow >= dy - 0.5f) conservativeOk = true;
+                break;
+            }
         }
+        if (!analyticOk) return false;
+        if (conservativeOk) return true;   // 保守估计可达：无需仿真
 
+        // ── 第三级：统一物理仿真验证（方案B）──
+        // 解析式假设水平速度瞬间达到 maxSpeed，而 Body.FixedUpdate 是逐步施加
+        // actualMoveForce 加速的；仿真与执行层用同一套力模型。
+        // v5.1: 起跳初速取两种候选——助跑（NPC 走到起跳点时通常已有速度）与原地起步，
+        // 任一能落到目标即成立。只用原地起步会把大量"跑跳"误判为不可达
+        // （实测仿真接入后 astar-null 由 8 升到 32、起点出度由 5~7 降到 4，即漏判助跑跳）。
+        // 落点容差 x±2 / y±1（规划目标本身是格级近似）。
+        var p = NpcTraversalSim.Params.FromBody(body);
+        var startCenter = StandableBlockToBodyCenter(a);
+        var targetCenter = StandableBlockToBodyCenter(b);
+        foreach (var speedFactor in new[] { 0.7f, 0f })
+        {
+            var sim = NpcTraversalSim.Simulate(startCenter, jumpDirX, p.JumpSpeed, in p,
+                false, jumpDirX * p.MaxSpeed * speedFactor, targetCenter.x);
+            if (!sim.Grounded) continue;
+            var endBlock = BodyCenterToStandableBlock(sim.EndCenter);
+            if (Mathf.Abs(endBlock.x - b.x) <= 2 && Mathf.Abs(endBlock.y - b.y) <= 1) return true;
+        }
         return false;
     }
 
@@ -1826,27 +2375,69 @@ public static class NpcPathfinder
                bitmap.IsSolid(pos.x, pos.y - 2);
     }
 
-    private static bool CanDropBetween(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b)
+    private static bool CanDropBetween(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b, int stride = 1)
+    {
+        var dx = b.x - a.x;
+        if (dx != 0)
+            return CanDropPath(bitmap, a, b, dx > 0 ? 1 : -1, stride);
+        // v4.2: 正下方（同列）——NPC需先水平移出平台再落下，左右任一侧可通即可。
+        return CanDropPath(bitmap, a, b, -1, stride) || CanDropPath(bitmap, a, b, 1, stride);
+    }
+
+    /// <summary>
+    /// v4.2: 下落路径检查（起点列取悬崖外侧 a.x+side，随后斜线插值到 b.x）。
+    ///
+    /// 关键修正：可站立点 a 的正下方 (a.x, a.y-1) 是站立平台本身
+    /// （IsStandableWide 要求 (wx,wy-1) 实心），而旧版第一次采样 i=1 恰好
+    /// 检查该格 —— 必然命中地面返回 false。也就是说**旧版 CanDropBetween 对
+    /// 平台边缘的正常下落几乎恒为 false**，所有垂直/深落差下落边都建不出来，
+    /// 只能依赖 CanJumpBetween 的反向 Drop（且 dy 必须落在跳跃窗口内）。
+    /// 日志中"目标在正下方20~35格 → goalIn=0/图不连通 → astar-null"全部源于此，
+    /// 与 MaxFallDepth 取值无关（改大数值也不会生效）。
+    /// </summary>
+    private static bool CanDropPath(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b, int side, int stride)
     {
         var dropDist = a.y - b.y;
-        var step = b.x > a.x ? 1 : (b.x < a.x ? -1 : 0);
+        if (dropDist <= 0) return false;
+        var startX = a.x + side;
 
-        for (var i = 1; i <= dropDist; i++)
+        // v5.5: 采样步数必须覆盖"水平跨度"，不能只按垂直落差循环。
+        // 旧版循环 dropDist 次、checkX 由 t=i/dropDist 插值：当边是"几乎水平的长距离 Drop"
+        // （日志实证 (502,990)->(496,989)：dx=-6 却 dy=-1，dropDist=1）时只采样 1 个点，
+        // 且 t=1 直接落到终点列，中间 5 格里的墙完全漏检——于是建出"走出去必然撞墙"的
+        // 乐观 Drop 边。NPC 在崖边反复 GapJump/WallJump 被弹回原点直到 jump/wallcap suppress，
+        // 而玩家在同一缺口是跑出边缘、撞墙后沿墙垂直掉落 12 格下去。
+        var steps = Mathf.Max(dropDist, Mathf.Abs(b.x - a.x));
+        for (var i = 1; i <= steps; i += stride)
         {
-            var checkY = a.y - i;
-            var t = (float)i / dropDist;
-            var checkX = Mathf.RoundToInt(Mathf.Lerp(a.x, b.x, t));
-            if (!bitmap.IsAir(checkX, checkY)) return false;
-            if (!bitmap.IsAir(checkX, checkY + 1)) return false;
-            // Fix 7.1: 盒体宽度 - 下落方向邻列也需空气
-            if (step != 0)
-            {
-                if (!bitmap.IsAir(checkX + step, checkY)) return false;
-                if (!bitmap.IsAir(checkX + step, checkY + 1)) return false;
-            }
+            if (!DropColumnClear(bitmap, a, b, steps, side, startX, i)) return false;
+        }
+        // v4: 大步长（深落差）采样可能漏掉贴近落点的末段，补检
+        if (stride > 1)
+        {
+            for (var i = Mathf.Max(1, steps - stride + 1); i <= steps; i++)
+                if (!DropColumnClear(bitmap, a, b, steps, side, startX, i)) return false;
         }
 
         return HasLandingZone(bitmap, b);
+    }
+
+    /// <summary>v4.2: 下落柱线单点检查（本列+下落方向邻列各需2格空气）。</summary>
+    private static bool DropColumnClear(in TerrainBitmap bitmap, Vector2Int a, Vector2Int b,
+        int steps, int step, int startX, int i)
+    {
+        // v5.5: 沿"起点外侧 -> 落点"的直线参数化采样。旧版 checkY=a.y-i（按 i 逐格下移）、
+        // checkX 按 i/dropDist 插值，等于把水平跨度压缩到垂直落差的尺度上：dy=1 的
+        // 水平长边只采一个点且直接落在终点列，中段全部漏检。
+        var t = (float)i / steps;
+        var checkY = Mathf.RoundToInt(Mathf.Lerp(a.y, b.y, t));
+        var checkX = Mathf.RoundToInt(Mathf.Lerp(startX, b.x, t));
+        if (!bitmap.IsAir(checkX, checkY)) return false;
+        if (!bitmap.IsAir(checkX, checkY + 1)) return false;
+        // Fix 7.1: 盒体宽度 - 下落方向邻列也需空气
+        if (!bitmap.IsAir(checkX + step, checkY)) return false;
+        if (!bitmap.IsAir(checkX + step, checkY + 1)) return false;
+        return true;
     }
 
     /// <summary>
@@ -2011,10 +2602,26 @@ public static class NpcPathfinder
 
     // ─── A*搜索 ───
 
-    private static List<(int Node, PathAction Action)>? AStarSearch(WaypointGraph graph, int startIdx, int goalIdx)
+    /// <summary>v4: 部分路径最少前进量（启发式时间秒）。低于此值视为"原地不动"，仍按不可达处理，
+    /// 避免 NPC 在最近可达点反复规划出只有1-2个节点的碎片路径而抖动。</summary>
+    private const float PartialPathMinGain = 1.0f;
+
+    /// <summary>
+    /// A*搜索。v4: 搜索耗尽（open空/节点上限）但已探索到明显更接近目标的节点时，
+    /// 返回该节点的"部分路径"（reachedGoal=false），让NPC先走到最近可达点，
+    /// 到达后行为层会重新规划。旧版直接返回null -> astar-null -> 直扑 -> 站桩，
+    /// 是"玩家在NPC不可达处时NPC原地发呆"的主因（日志178次astar-null中goalIn=0占多数）。
+    /// </summary>
+    private static List<(int Node, PathAction Action)>? AStarSearch(
+        WaypointGraph graph, int startIdx, int goalIdx, out bool reachedGoal)
     {
+        reachedGoal = false;
         if (startIdx < 0 || goalIdx < 0) return null;
-        if (startIdx == goalIdx) return new List<(int, PathAction)> { (startIdx, PathAction.Walk) };
+        if (startIdx == goalIdx)
+        {
+            reachedGoal = true;
+            return new List<(int, PathAction)> { (startIdx, PathAction.Walk) };
+        }
 
         var open = new PriorityQueue();
         var cameFrom = new Dictionary<int, int>();
@@ -2022,7 +2629,11 @@ public static class NpcPathfinder
         var gScore = new Dictionary<int, float> { [startIdx] = 0 };
         var closed = new HashSet<int>();
 
-        open.Enqueue(new PathNode(startIdx, Heuristic(graph, startIdx, goalIdx)));
+        var startH = Heuristic(graph, startIdx, goalIdx);
+        var bestIdx = startIdx;
+        var bestH = startH;
+
+        open.Enqueue(new PathNode(startIdx, startH));
 
         var nodeCount = 0;
         while (open.Count > 0 && nodeCount < MaxSearchNodes)
@@ -2030,11 +2641,27 @@ public static class NpcPathfinder
             nodeCount++;
             var current = open.Dequeue();
 
-            if (current.Pos == goalIdx)
+            // v4.3: 同坐标不同姿态（Grounded/Crouched孪生节点）也算到达。
+            // 旧版只比较节点索引，A*走到目标坐标的"另一姿态"版本时不算到达
+            // （日志实证：partial path -> (514,981) (target (514,981) unreachable)），
+            // 导致每次寻路都返回部分路径 → 不入缓存 → 反复重规划。
+            if (current.Pos == goalIdx ||
+                graph.Nodes[current.Pos].BlockPos == graph.Nodes[goalIdx].BlockPos)
+            {
+                reachedGoal = true;
                 return ReconstructPath(cameFrom, cameAction, current.Pos);
+            }
 
             if (closed.Contains(current.Pos)) continue;
             closed.Add(current.Pos);
+
+            // v4: 记录已探索到的最接近目标节点（部分路径候选）
+            var currentH = Heuristic(graph, current.Pos, goalIdx);
+            if (currentH < bestH)
+            {
+                bestH = currentH;
+                bestIdx = current.Pos;
+            }
 
             if (!graph.Edges.TryGetValue(current.Pos, out var edges)) continue;
 
@@ -2060,6 +2687,10 @@ public static class NpcPathfinder
                 }
             }
         }
+
+        // v4: 搜索耗尽。有实质进展时返回部分路径（未达目标）。
+        if (bestIdx != startIdx && bestH < startH - PartialPathMinGain)
+            return ReconstructPath(cameFrom, cameAction, bestIdx);
 
         return null;
     }
@@ -2174,16 +2805,18 @@ public static class NpcPathfinder
     }
 
     /// <summary>
-    /// Fix 7.3: 动态跳跃高度窗口。maxDy = floor(vy²/2|g|) - 1格安全余量，clamp[1,6]。
-    /// NPC恒全高跳（无法短跳），健康NPC理论跳高~7格 -> 窗口6格；受伤/超重NPC自动收缩。
-    /// 天花板撞头风险由Fix 7.2盒体扫掠兜住。
+    /// Fix 7.3: 动态跳跃高度窗口。maxDy = floor(vy²/2|g|) - 1格安全余量，clamp[1,MaxJumpRise]。
+    /// v4: 上限 6 -> 12。反编译确认NPC恒全高跳（endedJump不会被原生设置，见Body.FixedUpdate:2556），
+    /// jumpSpeed=26时理论跳高约34格；旧上限6把7~12格的平台跳跃全判成不可达。
+    /// 天花板撞头风险由TrajectoryClearBlocks的5格盒体扫掠兜住（会拒绝顶不住的跳跃）。
+    /// 受伤/超重NPC的actualJumpSpeed下降时窗口自动收缩。
     /// </summary>
     private static int GetMaxJumpDy(Body? body)
     {
         var (jumpSpeed, _) = GetActualJumpParams(body);
         var g = Mathf.Abs(GetGravity());
         var maxDy = Mathf.FloorToInt(jumpSpeed * jumpSpeed / (2f * g)) - 1;
-        return Mathf.Clamp(maxDy, 1, 6);
+        return Mathf.Clamp(maxDy, 1, MaxJumpRise);
     }
 
     /// <summary>
@@ -2607,7 +3240,13 @@ public readonly struct PathStep
 
 // ─── 路点图数据结构 ───
 
-internal enum WaypointStance { Grounded, Crouched }
+/// <summary>
+/// 路点姿态（状态空间搜索的"状态"维度）。
+/// v5 方案B-2: 新增 OnWall —— 贴墙悬空态，使"连续蹬墙任意高度"可被 A* 表达。
+/// v5 方案B-3: 新增 OnRope —— 绳上中继态，使"爬到绳中段跳向平台/换绳"可被表达。
+/// 这两类状态节点都不参与常规建边（BuildEdges），由各自的 Build*Nodes 专门连接。
+/// </summary>
+internal enum WaypointStance { Grounded, Crouched, OnWall, OnRope }
 
 internal sealed class WaypointGraph
 {
@@ -2694,11 +3333,14 @@ public sealed class NpcPathFollower
     private Vector2 _lastPos;
     private float _actionTimer;
     private Vector2 _actionStartPos;
+    private float _standBeforeTimer;   // v4: "先站起再跳"等待计时，超时放弃等待（避免贴墙时死等）
     private const float WaypointReachDist = 1.2f;
     private const float StuckTimeout = 2.5f;
     private const float StuckTimeoutClimb = 4f;
     private const float BaseActionTime = 4f;
-    private const float MaxMobilityActionTime = 12f;
+    // v4.4: 12 -> 30。爬绳/蹬墙按 |Δy|/1.2+2 计时，24格蹬墙需22s、36格绳需14s，
+    // 旧上限12s会让长攀爬在完成前被判TIMEOUT（边禁用->重规划->再超时的死循环）。
+    private const float MaxMobilityActionTime = 30f;
     private const int MaxPositionCorrections = 3;
     private const float CrouchPreDist = 2f;   // Fix 6.4: 预蹲距离（crouchAmount lerp 6/s，达0.88需~0.35s，6格/s行走->2格）
     private const float CrouchPostDist = 2f;  // Fix 6.4: 延迟起身距离（离开低矮区后保持蹲下直到安全距离）
@@ -2810,6 +3452,7 @@ public sealed class NpcPathFollower
         _wpWasAirborne = false;
         _blockedTimer = 0f;
         _progressActive = false;
+        _standBeforeTimer = 0f;
         _motor.Reset();
         NpcNativeSuppressor.SetCrouchRequested(_body, false);
     }
@@ -3020,6 +3663,15 @@ public sealed class NpcPathFollower
                     _path[_currentIndex + 1].Action is PathAction.WallClimb or PathAction.JumpWallClimb;
                 reachOk = reachOk && pos.y >= target.y - 1.0f && (nextIsClimb || _body.grounded);
             }
+            else if (step.Action == PathAction.Drop && _body.grounded && reachOk)
+            {
+                // v4.4: Drop允许"沿地面走到低处"完成。地形连续时NPC沿坡/台阶走过去，
+                // 全程没有滞空，而旧版要求"曾滞空（_wpWasAirborne）"——导致这类Drop
+                // 永远无法完成（日志实证：6/7次action failed都是Drop TIMEOUT，例如
+                // (18.5,348.5)->(26.5,344.5)仅低4格横8格，NPC走到位但判不了完成，
+                // 4s后TIMEOUT->禁用该边->重规划->再次超时）。距离已达标且在地面即视为完成。
+                // （真正的悬空下落仍会置_wpWasAirborne，由下面的分支保证必须先滞空。）
+            }
             else if (!_body.grounded || !_wpWasAirborne)
             {
                 // 滞空期间不按距离切换（横越路点附近提前切换会掐断动作链）；
@@ -3034,14 +3686,18 @@ public sealed class NpcPathFollower
                 ExecuteAction(step, dt);
                 return true;
             }
-            if (step.Action == PathAction.Stand && (!HasStandingClearance(pos) || _body.crouchAmount > 0.15f))
+            if (step.Action == PathAction.Stand && (!HasStandingHeadroom(pos) || _body.crouchAmount > 0.15f))
             {
                 ExecuteAction(step, dt);
                 return true;
             }
-            // v3.1: 只有上爬时"接近路点"才允许跳离绳索；下爬到底由绳端处理推进。
+            // v3.1: 接近路点跳离绳索。
+            // v4.1: 原条件要求路点不低于当前位置（target.y >= pos.y-0.2），导致
+            // "路点在绳顶侧下方/绳中段侧出口"时只会推进路点、下一段松手掉落
+            // （玩家反馈"不会通过跳跃离开绳索"）。现在路点有横向偏移也直接跳过去。
             if (step.Action == PathAction.Climb && _body.currentClimbable != null &&
-                target.y >= pos.y - 0.2f && TryJumpFromRope(pos))
+                (target.y >= pos.y - 0.2f || Mathf.Abs(target.x - pos.x) >= 0.9f) &&
+                TryJumpFromRope(pos))
                 return true;
 
             AdvanceWaypoint();
@@ -3148,7 +3804,7 @@ public sealed class NpcPathFollower
 
         // Fix 6.4: 智能蹲下管理 - 预蹲+延迟起身，确保crouchAmount有足够渐变时间
         // 游戏原生crouchAmount lerp速率6/s，达0.88（通过3格通道）需~0.35s，NPC约6格/s行走 -> 需2格预蹲
-        var standingClearance = HasStandingClearance(pos);
+        var standingClearance = HasStandingHeadroom(pos);   // v5.4: 头顶净空口径（旧版整个身体盒恒 true，兜底永不触发）
         var wantsCrouch = step.Action != PathAction.Stand &&
                           (step.Action == PathAction.Crouch || step.Action == PathAction.CrouchJump || !standingClearance);
         // 预蹲/延迟起身属于地面姿态过渡；真实头顶净空不足时，无论路点语义都保持蹲姿。
@@ -3172,16 +3828,26 @@ public sealed class NpcPathFollower
         var mobilityAction = step.Action is PathAction.Jump or PathAction.WallClimb or PathAction.Drop or PathAction.Bounce
             or PathAction.CrouchJump or PathAction.JumpWallClimb;
         // v3: CrouchJump必须保持蹲姿起跳，绝不进入"先站起再跳"流程。
+        // v4: 等待加超时——贴墙/贴坡时原生OverlapBox会把crouchAmount持续顶到1，
+        // 旧版无条件原地等待会永久冻结（与Motor侧同一死锁）。超时后直接交给Motor，
+        // Motor现在允许蹲姿起跳（原生Jump()无蹲姿限制）。
         if (mobilityAction && step.Action != PathAction.CrouchJump &&
             standingClearance && _body.grounded && _body.crouchAmount > 0.3f)
         {
-            // Postfix已收到取消蹲下请求；原生碰撞体以6/s恢复。站稳后再交给Motor起跳，
-            // 避免蹲姿碰撞体尚未恢复时向墙内起跳或被canJump门控吞掉。
-            _body.moveDir = Vector2.zero;
-            _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
-            DebugTools.NpcDbg.LogThrottled($"stand-jump-{_body.GetInstanceID()}", 0.5f,
-                $"[PathFollower] stand before {step.Action} crouch={_body.crouchAmount:F2} pos={pos} target={target}");
-            return MotorStatus.Moving;
+            _standBeforeTimer += dt;
+            if (_standBeforeTimer < 0.35f)
+            {
+                // Postfix已收到取消蹲下请求；原生碰撞体以6/s恢复。站稳后再交给Motor起跳。
+                _body.moveDir = Vector2.zero;
+                _body.targetLookPos = new Vector3(pos.x + horizontalDir * 5f, pos.y, 0f);
+                DebugTools.NpcDbg.LogThrottled($"stand-jump-{_body.GetInstanceID()}", 0.5f,
+                    $"[PathFollower] stand before {step.Action} crouch={_body.crouchAmount:F2} wait={_standBeforeTimer:F2} pos={pos} target={target}");
+                return MotorStatus.Moving;
+            }
+        }
+        else
+        {
+            _standBeforeTimer = 0f;
         }
 
         if (step.Action is PathAction.CrouchJump or PathAction.JumpWallClimb)
@@ -3225,6 +3891,11 @@ public sealed class NpcPathFollower
                 Mathf.Clamp(Mathf.Abs(step.Position.y - _actionStartPos.y) / 1.2f + 2f,
                     BaseActionTime, MaxMobilityActionTime),
             PathAction.Bounce => Mathf.Clamp(distance / 5f + 3f, BaseActionTime, 8f),
+            // v4: Drop按自由落体时间给超时。旧版恒4s，深落差（96格需4.4s+）
+            // 会在落地前超时判失败 -> 边禁用 -> 重新寻路 -> 再次超时（死循环）。
+            PathAction.Drop => Mathf.Clamp(
+                Mathf.Sqrt(2f * Mathf.Abs(step.Position.y - _actionStartPos.y) / 9.81f) + 2.5f,
+                BaseActionTime, MaxMobilityActionTime),
             _ => BaseActionTime,
         };
     }
@@ -3284,15 +3955,18 @@ public sealed class NpcPathFollower
             return true;
         }
 
-        // v3.1: 先设moveDir再StopClimbing/Jump。原生Jump的currentClimbable分支会
-        // 用moveDir.x*actualMaxSpeed*0.5给水平初速；这里随后用更强的水平速度覆盖x，
-        // 但**保留Jump()设置的y速度**（旧代码用_body.jumpSpeed覆盖会丢掉装备跳跃
-        // 倍率和liquidSlipTime修正，且可能与actualJumpSpeed不一致）。
+        // v4.1: 顺序修正——必须先设 moveDir 再 Jump()（currentClimbable 仍在，走原生
+        // 绳分支：StopClimbing + 水平速度 + jumpCooldown=0.25 + 装备跳跃倍率），
+        // 之后再用更强的水平速度覆盖 x、保留 Jump() 的 y 速度。旧版先 StopClimbing
+        // 会让 Jump() 落到蹬墙分支（Body.Jump:2423 无墙时直接 return），丢失全部原生
+        // 语义，只能靠手写速度兜底，且漏了 endedJump 的短跳残留清除。
+        var ropeBefore = _body.currentClimbable;
         _body.moveDir = new Vector2(exitDir, 0f);
         _body.targetLookPos = new Vector3(exitTarget.x, exitTarget.y, 0f);
-        try { _body.StopClimbing(); } catch { }
+        _body.endedJump = false;
         try { _body.Jump(); } catch { }
-        _motor.NotifyJumpedOffRope();  // v3.1: 防空中TryGrabRope立刻抓回同一根绳
+        if (_body.currentClimbable != null) { try { _body.StopClimbing(); } catch { } }  // Jump未执行时的兜底
+        _motor.NotifyJumpedOffRope(ropeBefore);  // v4.1: 只禁重抓这一根（允许空中换抓其他绳）
         if (_body.rb != null)
         {
             var v = _body.rb.velocity;
@@ -3336,7 +4010,10 @@ public sealed class NpcPathFollower
                 var climbablePos = climbable.bounds.ClosestPoint(pos);
                 var dirToClimbable = Mathf.Sign(climbablePos.x - pos.x);
                 if (dirToClimbable == 0f) dirToClimbable = horizontalDir;
-                _body.moveDir = new Vector2(dirToClimbable, 1f);
+                // v4.1: 只有贴近绳索（<2格）才带向上输入触发抓取；远距离时正常走过去，
+                // 避免长时间 moveDir.y=1 干扰其他移动语义（跳跃/落地/蹬墙判定）。
+                var nearRope = Vector2.Distance(pos, climbablePos) < 2f;
+                _body.moveDir = new Vector2(dirToClimbable, nearRope ? 1f : 0f);
             }
             else
             {
@@ -3367,6 +4044,23 @@ public sealed class NpcPathFollower
         var size = _colSize * 0.9f;
         var center = bodyPos + _colOffset;
         return Physics2D.OverlapBox(center, size, 0f, NpcPathfinder.GroundMask) == null;
+    }
+
+    /// <summary>
+    /// v5.4: 头顶净空判定——只问"头顶之上是否有东西"，用于姿态（蹲/站）决策。
+    /// 与原生 Body.HandlePhysics:3304 同源（判断"要不要蹲"用的是上半身净空），
+    /// 但把探测盒收到身体中段宽度、抬到头顶之上：这样贴墙/贴坡时侧面的墙不算数，
+    /// 只有真正的低矮天花板才算"站不起来"。
+    /// 旧版直接复用 HasStandingClearance（整个身体盒无碰撞），在低顶隧道里永远返回
+    /// true——导致 wantsCrouch 的兜底分支永不触发，日志实证 req=True 出现 0 次，
+    /// 原生已把 crouchAmount 推到 0.96 却被 Postfix 按 req=False 强制站起（该蹲不蹲）。
+    /// </summary>
+    private bool HasStandingHeadroom(Vector2 bodyPos)
+    {
+        var height = _colSize.y;
+        var aboveHead = bodyPos + new Vector2(0f, height * 0.65f);
+        var size = new Vector2(_colSize.x * 0.8f, height * 0.3f);
+        return Physics2D.OverlapBox(aboveHead, size, 0f, NpcPathfinder.GroundMask) == null;
     }
 
     private bool IsCorrectionTargetFree(Vector2 targetPos)
@@ -3458,6 +4152,7 @@ public sealed class NpcPathFollower
         _correctionCount = 0;
         _wpWasAirborne = !_body.grounded;  // v2.1: 继承当前滞空状态（Climb出绳跳等衔接场景）
         _blockedTimer = 0f;
+        _standBeforeTimer = 0f;
 
         // v2.1: 操作链衔接--只在动作语义族变化时Reset Motor。
         // 旧版每次换路点都Reset，清掉蹬墙锁存(_wallClingTimer)与空中控制承诺
