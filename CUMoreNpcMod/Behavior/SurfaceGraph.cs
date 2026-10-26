@@ -1,0 +1,398 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace CUMoreNpcMod.Behavior;
+
+/// <summary>
+/// 地面段：x 连续、相邻列高度差 ≤1 且台阶可由原生 TryStepUp 通过的站立格链。
+/// 段内移动隐式完成（朝目标按方向即可），规划层不生成段内 Walk 边。按 64×64 区块切分。
+/// </summary>
+internal sealed class Span
+{
+    public readonly int XMin, XMax, Cx, Cy;
+    private readonly short[] _h;
+    public bool Stale;          // 所在区块已重建，本对象作废
+    public bool Toxic;          // 段内含有毒地面
+    public bool HasCrouch;      // 段内含蹲姿格
+    internal readonly Dictionary<int, List<Maneuver>> Edges = new(); // 按能力档缓存
+
+    public Span(int xMin, short[] heights, int cx, int cy)
+    {
+        XMin = xMin; XMax = xMin + heights.Length - 1; _h = heights; Cx = cx; Cy = cy;
+    }
+
+    public int Width => _h.Length;
+    public int HeightAt(int x) => _h[Mathf.Clamp(x - XMin, 0, _h.Length - 1)];
+    public bool Contains(int x, int y) => x >= XMin && x <= XMax && _h[x - XMin] == y;
+
+    /// <summary>段两端格中心的世界 x。</summary>
+    public float WorldXMin => WorldGrid.CellToWorld(XMin, 0).x;
+    public float WorldXMax => WorldGrid.CellToWorld(XMax, 0).x;
+    public float ClampWorldX(float x) => Mathf.Clamp(x, WorldXMin, WorldXMax);
+
+    /// <summary>世界 x 处站立的身体中心（x 超出段时按端点高度）。</summary>
+    public Vector2 BodyCenterAt(float worldX)
+    {
+        int cx = WorldGrid.WorldToCell(new Vector2(worldX, 0f)).x;
+        var c = WorldGrid.StandCellToBodyCenter(cx, HeightAt(cx));
+        return new Vector2(worldX, c.y);
+    }
+
+    /// <summary>几何键（区块重建后新旧 Span 对象可比较）。</summary>
+    public long GeoKey
+    {
+        get { unchecked { return ((long)XMin << 40) ^ ((long)_h[0] << 20) ^ XMax; } }
+    }
+
+    public bool SameAs(Span? o) => o != null && o.XMin == XMin && o.XMax == XMax && o._h[0] == _h[0];
+    public override string ToString() => $"S(x{XMin}..{XMax} y{_h[0]}{(_h.Length > 1 ? $"~{_h[_h.Length - 1]}" : "")})";
+}
+
+internal enum ManeuverKind : byte { Walk, Jump, WalkOff, WallChain, Rope, Recover }
+
+/// <summary>
+/// 图边 = 一段可直接回放的逐 FixedUpdate 操作脚本。
+/// Jump/WallChain/Rope：在 [LaunchXMin, LaunchXMax] 内、|vx-RequiredVx| ≤ VxTol 时从 Script[0] 开始回放。
+/// WalkOff：持续朝 Dir 走，离地那一帧起回放 Script。
+/// Walk：无脚本，朝 To 走（仅连接区块接缝或 TryStepUp 判定不通的相邻段）。
+/// 所有脚本都经过仿真器回放验证：从窗口内任意采样点、容差内速度起跳都落在 To 上。
+/// </summary>
+internal sealed class Maneuver
+{
+    public Span From = null!, To = null!;
+    public ManeuverKind Kind;
+    public sbyte Dir;                  // 起跳/走出方向
+    public byte Variant;               // 原语参数编码（统计与去重）
+    public float LaunchXMin, LaunchXMax;
+    public float RequiredVx, VxTol;
+    public InputFrame[] Script = System.Array.Empty<InputFrame>();
+    public Vector2[] Trajectory = System.Array.Empty<Vector2>(); // [0]=起跳前，[i+1]=第 i 帧后
+    public int[] WallJumpFrames = System.Array.Empty<int>();
+    public int GrabFrame = -1, ReleaseFrame = -1, RopeId;
+    public int CorrectFromFrame;       // 此帧之后允许闭环纠偏（蹬墙/绳上阶段不纠偏）
+    public float LandX;
+    public float Duration, Cost, FallDamage, Stamina;
+    public int Bucket;
+
+    public float LaunchCenter => (LaunchXMin + LaunchXMax) * 0.5f;
+
+    public long StatKey
+    {
+        get
+        {
+            unchecked
+            {
+                long h = From.GeoKey * 1000003L;
+                h ^= To.GeoKey * 7919L;
+                h ^= ((long)Kind << 56) ^ ((long)(Dir + 1) << 52) ^ ((long)Variant << 44) ^ ((long)Bucket << 8);
+                return h;
+            }
+        }
+    }
+
+    public override string ToString() =>
+        $"{Kind}{(Dir > 0 ? "R" : Dir < 0 ? "L" : "V")}v{Variant} {From}->{To} win[{LaunchXMin:F1},{LaunchXMax:F1}] vx{RequiredVx:F1}±{VxTol:F1} f{Script.Length} c{Cost:F2}";
+}
+
+/// <summary>
+/// 表面图：WorldGrid → 地面段 + 带输入脚本的机动边（边由 <see cref="ManeuverGen"/> 仿真生成）。
+/// 段按区块惰性构建并随 WorldGrid 区块版本失效；边按 (段, 能力档) 惰性生成并缓存。
+/// </summary>
+internal static class SurfaceGraph
+{
+    private const int CS = WorldGrid.ChunkSize;
+
+    private sealed class ChunkSpans
+    {
+        public int Version = int.MinValue;
+        public readonly List<Span> All = new();
+        public readonly short[] Map = new short[CS * CS]; // 站立格 → 段下标+1
+    }
+
+    private static readonly Dictionary<long, ChunkSpans> _chunks = new();
+    private static readonly Dictionary<int, NpcTraversalSim.Params> _bucketParams = new();
+    private static readonly Dictionary<int, float[]> _runwayCache = new();
+    private static readonly Dictionary<long, (int tries, int fails)> _outcomes = new();
+    private static readonly List<short> _scratchH = new();
+
+    // 全局执行统计（新旧对比用，npcnav 命令输出）
+    public static int StatLaunches, StatSuccess, StatWrongSpan, StatRejected, StatAborted, StatRecovered;
+    public static int StatEdgeBuilds, StatSims;
+    public static double StatEdgeBuildMs;
+
+    static SurfaceGraph()
+    {
+        WorldGrid.ChunkInvalidated += OnChunkInvalidated;
+    }
+
+    private static long Key(int cx, int cy) => ((long)cx << 32) | (uint)cy;
+
+    public static int ChunkCount => _chunks.Count;
+
+    public static void ClearAll()
+    {
+        foreach (var c in _chunks.Values)
+            foreach (var s in c.All) s.Stale = true;
+        _chunks.Clear();
+        _bucketParams.Clear();
+        _runwayCache.Clear();
+        _outcomes.Clear();
+        StatLaunches = StatSuccess = StatWrongSpan = StatRejected = StatAborted = StatRecovered = 0;
+        StatEdgeBuilds = StatSims = 0;
+        StatEdgeBuildMs = 0;
+    }
+
+    /// <summary>清空全部边缓存（绳索表变化等全局事件）。</summary>
+    public static void ClearAllEdges()
+    {
+        foreach (var c in _chunks.Values)
+            foreach (var s in c.All) s.Edges.Clear();
+    }
+
+    private static void OnChunkInvalidated(int cx, int cy)
+    {
+        // 机动边可跨越到相邻区块：3×3 范围内的段边全部作废
+        ClearEdgesAround(cx, cy);
+        if (_chunks.TryGetValue(Key(cx, cy), out var self))
+        {
+            foreach (var s in self.All) s.Stale = true;
+            self.Version = int.MinValue;
+        }
+    }
+
+    private static void ClearEdgesAround(int cx, int cy)
+    {
+        for (int dx = -1; dx <= 1; dx++)
+        for (int dy = -1; dy <= 1; dy++)
+            if (_chunks.TryGetValue(Key(cx + dx, cy + dy), out var c))
+                foreach (var s in c.All) s.Edges.Clear();
+    }
+
+    // ───────────────────────── 地面段 ─────────────────────────
+
+    private static ChunkSpans GetChunk(int cx, int cy)
+    {
+        var key = Key(cx, cy);
+        if (!_chunks.TryGetValue(key, out var c))
+        {
+            c = new ChunkSpans();
+            _chunks[key] = c;
+        }
+        int bx = cx << WorldGrid.ChunkShift, by = cy << WorldGrid.ChunkShift;
+        WorldGrid.Get(bx, by); // 确保 WorldGrid 区块已构建（可能触发版本递增）
+        int ver = WorldGrid.ChunkVersion(cx, cy);
+        if (ver == c.Version) return c;
+
+        foreach (var s in c.All) s.Stale = true;
+        c.All.Clear();
+        System.Array.Clear(c.Map, 0, c.Map.Length);
+
+        for (int lx = 0; lx < CS; lx++)
+        for (int ly = 0; ly < CS; ly++)
+        {
+            if (c.Map[lx * CS + ly] != 0) continue;
+            int x = bx + lx, y = by + ly;
+            var f = WorldGrid.Get(x, y);
+            if ((f & WorldGrid.Cell.Standable) == 0) continue;
+
+            // 向右延伸：同一列至多一个 ±1 邻格可站立（净空≥3 保证唯一），链是良定义的
+            short id = (short)(c.All.Count + 1);
+            _scratchH.Clear();
+            bool toxic = false, crouch = false;
+            int clx = lx, cy0 = y;
+            while (true)
+            {
+                var cf = WorldGrid.Get(bx + clx, cy0);
+                toxic |= (cf & WorldGrid.Cell.Toxic) != 0;
+                crouch |= (cf & WorldGrid.Cell.CrouchOnly) != 0;
+                _scratchH.Add((short)cy0);
+                c.Map[clx * CS + (cy0 - by)] = id;
+                if (clx + 1 >= CS) break;
+                int next = int.MinValue;
+                for (int k = 0; k < 3; k++)
+                {
+                    int y2 = cy0 + (k == 0 ? 0 : k == 1 ? 1 : -1);
+                    if (y2 < by || y2 >= by + CS) continue;
+                    if (c.Map[(clx + 1) * CS + (y2 - by)] != 0) continue;
+                    if (!WorldGrid.IsStandable(bx + clx + 1, y2)) continue;
+                    if (!StepPassable(bx + clx, cy0, y2)) continue;
+                    next = y2;
+                    break;
+                }
+                if (next == int.MinValue) break;
+                clx++;
+                cy0 = next;
+            }
+            var span = new Span(x, _scratchH.ToArray(), cx, cy) { Toxic = toxic, HasCrouch = crouch };
+            c.All.Add(span);
+        }
+        c.Version = WorldGrid.ChunkVersion(cx, cy);
+        ClearEdgesAround(cx, cy); // 邻区块的边可能指向本区块旧段
+        return c;
+    }
+
+    /// <summary>(x,y) → (x+1,y2) 能否靠原生 TryStepUp/自然下落连续走通（双向）。</summary>
+    internal static bool StepPassable(int x, int y, int y2)
+    {
+        if (y2 == y) return true;
+        // 上台阶需要抬升后的头顶净空（蹲姿高度即可，上半身被挡时原生会强制蹲下）
+        if (y2 == y + 1) return !WorldGrid.IsSolid(x, y + WorldGrid.CrouchClearance);
+        if (y2 == y - 1) return !WorldGrid.IsSolid(x + 1, y2 + WorldGrid.CrouchClearance);
+        return false;
+    }
+
+    public static Span? SpanAt(int x, int y)
+    {
+        if (!WorldGrid.Ready || !WorldGrid.InBounds(x, y)) return null;
+        var c = GetChunk(x >> WorldGrid.ChunkShift, y >> WorldGrid.ChunkShift);
+        int v = c.Map[(x & (CS - 1)) * CS + (y & (CS - 1))];
+        return v > 0 ? c.All[v - 1] : null;
+    }
+
+    /// <summary>身体中心 → 所站地面段（碰撞盒宽 1.6，允许邻列与 ±1 台阶过渡）。</summary>
+    public static Span? SpanUnderBody(Vector2 center)
+    {
+        if (!WorldGrid.Ready) return null;
+        var cell = WorldGrid.BodyCenterToStandCell(center);
+        var gx = WorldGrid.WorldToGridF(center).x;
+        int side = gx - Mathf.Floor(gx) >= 0.5f ? 1 : -1;
+        for (int k = 0; k < 3; k++)
+        {
+            int dy = k == 0 ? 0 : k == 1 ? 1 : -1;
+            var s = SpanAt(cell.x, cell.y + dy) ?? SpanAt(cell.x + side, cell.y + dy) ?? SpanAt(cell.x - side, cell.y + dy);
+            if (s != null) return s;
+        }
+        return null;
+    }
+
+    /// <summary>在 pos 附近（向下优先）找地面段。</summary>
+    public static Span? FindSpanNear(Vector2 bodyCenter, int radiusX = 2, int down = 8, int up = 2)
+    {
+        if (!WorldGrid.Ready) return null;
+        var cell = WorldGrid.BodyCenterToStandCell(bodyCenter);
+        for (int dy = 0; dy <= down; dy++)
+        for (int k = 0; k <= radiusX * 2; k++)
+        {
+            int dx = (k & 1) == 0 ? k / 2 : -(k + 1) / 2;
+            var s = SpanAt(cell.x + dx, cell.y - dy);
+            if (s != null) return s;
+        }
+        for (int dy = 1; dy <= up; dy++)
+        for (int dx = -radiusX; dx <= radiusX; dx++)
+        {
+            var s = SpanAt(cell.x + dx, cell.y + dy);
+            if (s != null) return s;
+        }
+        return null;
+    }
+
+    // ───────────────────────── 能力分档 ─────────────────────────
+
+    // 对数网格量化：相邻档差 8%，伤情/负重/装备变化后自动落到对应档，同档 NPC 共享整套边缓存
+    private const float BucketStep = 0.077f; // ln(1.08)
+
+    private static int Q(float v) => Mathf.RoundToInt(Mathf.Log(Mathf.Max(v, 0.01f)) / BucketStep);
+    private static float DQ(int q) => Mathf.Exp(q * BucketStep);
+
+    public static int BucketOf(in NpcTraversalSim.Params p)
+    {
+        unchecked
+        {
+            int b = Q(p.MaxSpeed) & 0xFF;
+            b = (b << 8) | (Q(p.JumpSpeed * p.JumpMult) & 0xFF);
+            b = (b << 7) | (Q(p.MoveForce / p.Mass) & 0x7F);
+            b = (b << 6) | (Q(p.LegSpeedMult * 4f) & 0x3F);
+            b = b * 31 + Q(p.BaseJumpSpeed);
+            return (b << 1) | (p.HasClimbingClaws ? 1 : 0);
+        }
+    }
+
+    /// <summary>登记能力档，返回档号。档参数取量化中心值（仿真用档参数而不是个体参数）。</summary>
+    public static int RegisterBucket(in NpcTraversalSim.Params p)
+    {
+        int b = BucketOf(in p);
+        if (_bucketParams.ContainsKey(b)) return b;
+        var q = p;
+        q.MaxSpeed = DQ(Q(p.MaxSpeed));
+        float jump = DQ(Q(p.JumpSpeed * p.JumpMult));
+        q.JumpSpeed = jump;
+        q.JumpMult = 1f;
+        q.MoveForce = DQ(Q(p.MoveForce / p.Mass)) * p.Mass;
+        q.LegSpeedMult = DQ(Q(p.LegSpeedMult * 4f)) / 4f;
+        q.BaseJumpSpeed = DQ(Q(p.BaseJumpSpeed));
+        _bucketParams[b] = q;
+        return b;
+    }
+
+    public static bool TryGetBucketParams(int bucket, out NpcTraversalSim.Params p) => _bucketParams.TryGetValue(bucket, out p);
+    public static int BucketCount => _bucketParams.Count;
+
+    /// <summary>从静止加速到 |vx| 所需的跑道长度（世界单位）。</summary>
+    public static float RunwayFor(int bucket, float vx)
+    {
+        vx = Mathf.Abs(vx);
+        if (vx < 0.01f || !_bucketParams.TryGetValue(bucket, out var p)) return 0f;
+        if (!_runwayCache.TryGetValue(bucket, out var table))
+        {
+            table = new float[11];
+            float v = 0f, d = 0f, a = p.MoveForce / p.Mass * NpcTraversalSim.Dt;
+            for (int i = 1; i <= 10; i++)
+            {
+                float target = p.MaxSpeed * i / 10f;
+                int guard = 0;
+                while (v < target - 1e-3f && guard++ < 2000)
+                {
+                    v = Mathf.Min(v + a, p.MaxSpeed);
+                    d += v * NpcTraversalSim.Dt;
+                }
+                table[i] = d;
+            }
+            _runwayCache[bucket] = table;
+        }
+        int idx = Mathf.Clamp(Mathf.CeilToInt(vx / p.MaxSpeed * 10f), 0, 10);
+        return table[idx];
+    }
+
+    // ───────────────────────── 成功率代价（不永久禁边） ─────────────────────────
+
+    public static float FailurePenalty(Maneuver m)
+    {
+        if (!_outcomes.TryGetValue(m.StatKey, out var o) || o.fails == 0) return 1f;
+        float rate = (o.fails + 0.5f) / (o.tries + 1f); // 拉普拉斯平滑
+        return 1f + 6f * rate;
+    }
+
+    public static void RecordOutcome(Maneuver m, bool success)
+    {
+        if (m.Kind == ManeuverKind.Recover) return;
+        _outcomes.TryGetValue(m.StatKey, out var o);
+        o.tries++;
+        if (!success) o.fails++;
+        // 衰减：成功逐步抵消旧失败，边不会被永久禁用
+        if (success && o.fails > 0 && o.tries > 4) { o.fails--; o.tries--; }
+        _outcomes[m.StatKey] = o;
+    }
+
+    // ───────────────────────── 边 ─────────────────────────
+
+    /// <summary>取段的出边（未缓存则同步仿真生成，调用方负责预算）。</summary>
+    public static List<Maneuver> GetEdges(Span s, int bucket)
+    {
+        if (s.Stale) return new List<Maneuver>();
+        if (s.Edges.TryGetValue(bucket, out var list))
+        {
+            // 目标段已作废（远距跨区块边）：丢弃整组，下次重建
+            foreach (var m in list)
+                if (m.To.Stale) { s.Edges.Remove(bucket); list = null; break; }
+            if (list != null) return list;
+        }
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        list = ManeuverGen.Build(s, bucket);
+        StatEdgeBuildMs += sw.Elapsed.TotalMilliseconds;
+        StatEdgeBuilds++;
+        if (!s.Stale) s.Edges[bucket] = list;
+        return list;
+    }
+
+    public static bool HasEdges(Span s, int bucket) => s.Edges.ContainsKey(bucket);
+}

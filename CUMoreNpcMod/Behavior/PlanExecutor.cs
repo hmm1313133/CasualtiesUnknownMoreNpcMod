@@ -1,0 +1,536 @@
+using System;
+using CUMoreNpcMod.Patches;
+using UnityEngine;
+
+namespace CUMoreNpcMod.Behavior;
+
+internal enum ExecStatus
+{
+    Running,
+    /// <summary>计划完成并停在 GoalX。</summary>
+    Arrived,
+    /// <summary>需要从当前位置重新规划（落到别的段、空中恢复落地等），不算执行失败。</summary>
+    Replan,
+    /// <summary>执行失败（被挡、超时、原生拒绝起跳），上层计入失败次数。</summary>
+    Failed,
+}
+
+/// <summary>
+/// 计划执行层：逐帧回放机动边的输入脚本，只做小幅闭环纠偏，不做任何"该不该跳"的地形判断。
+///
+///   Approach : 在起点段内走到 [LaunchXMin, LaunchXMax]，按 RequiredVx 调速（不足时先后退拉开助跑）
+///   Launch   : 窗口内、速度达标、jumpCooldown ≤ 0 时执行 Script[0]（含 Jump()），记录 t0
+///   Replay   : 第 i 个 FixedUpdate 应用 Script[i]；蹬墙帧等待贴墙最多 5 帧；抓绳帧校验 currentClimbable
+///   Correct  : CorrectFromFrame 之后比较 Trajectory[i]，|dx|>0.2 朝轨迹加力，超阈值中止
+///   Land     : 着地落在 To 上 → 下一步；落到其他段 → Replan（记一次边失败）
+///   Recover  : 中止后从当前速度/位置仿真若干空中策略，选落点最好的回放；落地后 Replan
+/// </summary>
+internal sealed class PlanExecutor
+{
+    private enum Phase { Idle, Approach, Replay, Recover }
+
+    private const float AbortErrX = 1.6f;
+    private const float AbortErrY = 3.0f;
+    private const float CoarseAbortErr = 4.5f;
+    private const float CorrectDeadband = 0.2f;
+    private const int WallWaitFrames = 5;
+    private const float StepTimeout = 10f;
+    private const float BlockedTimeout = 1.5f;
+    private const int ReplayTimeoutFrames = 90;
+    private const float MaxCommittedTime = 7f;
+    private const float NoLandingWait = 2.5f;
+
+    private readonly Body _body;
+    private SurfacePlan? _plan;
+    private int _idx;
+    private Phase _phase;
+    private Maneuver? _active;
+    private float _t0;
+    private int _shift, _lastIdx = -1, _lastJumpFrame = -1;
+    private int _waitStartRaw = -1, _holdI;
+    private bool _backingUp, _runningUp;
+    private float _stepTimer, _blockedTimer, _committedTime, _noLandingTimer;
+
+    public string LastEvent { get; private set; } = "";
+
+    public PlanExecutor(Body body) { _body = body; }
+
+    public bool HasPlan => _plan != null;
+    /// <summary>正在回放脚本（空中/绳上）：上层不得在此期间替换计划或切换模式。</summary>
+    public bool IsCommitted => _phase is Phase.Replay or Phase.Recover;
+    public SurfacePlan? Plan => _plan;
+    public Maneuver? CurrentStep => _plan != null && _idx < _plan.Steps.Count ? _plan.Steps[_idx] : null;
+
+    public void SetPlan(SurfacePlan plan)
+    {
+        _plan = plan;
+        _idx = 0;
+        _phase = Phase.Approach;
+        ResetStep();
+        _committedTime = 0f;
+    }
+
+    public void Clear()
+    {
+        _plan = null;
+        _phase = Phase.Idle;
+        ResetStep();
+        try { NpcNativeSuppressor.SetCrouchRequested(_body, false); } catch { }
+    }
+
+    private void ResetStep()
+    {
+        _active = null;
+        _stepTimer = _blockedTimer = 0f;
+        _backingUp = _runningUp = false;
+        _shift = 0;
+        _lastIdx = _lastJumpFrame = -1;
+        _waitStartRaw = -1;
+        _noLandingTimer = 0f;
+        // _committedTime 不在这里清零：中止→空中恢复→再中止 必须累计到同一个硬上限
+    }
+
+    private void Log(string msg)
+    {
+        LastEvent = msg;
+        DebugTools.NpcDbg.Log($"[PlanExec] {_body.name} {msg}");
+    }
+
+    public ExecStatus Tick(float dt)
+    {
+        if (_plan == null || _phase == Phase.Idle) return ExecStatus.Failed;
+        var rb = _body.rb;
+        if (rb == null) return ExecStatus.Failed;
+        _body.endedJump = false; // NPC 永不松跳：物理模型就是单一抛物线（gravityScale 恒 1）
+        var pos = rb.position;
+        var vel = rb.velocity;
+        if (_phase is Phase.Replay or Phase.Recover)
+        {
+            // 硬上限：回放/恢复阶段会阻塞上层所有模式切换，任何意外（落在别的 NPC/建筑上 grounded 不置位、
+            // 进水、被卡在缝里）都不能让它无限持续
+            _committedTime += dt;
+            if (_committedTime > MaxCommittedTime || _body.inWater)
+            {
+                Log($"committed bailout t={_committedTime:F1}s water={_body.inWater} step={_active}");
+                if (_active != null && _active.Kind != ManeuverKind.Recover) SurfaceGraph.RecordOutcome(_active, false);
+                _phase = Phase.Approach;
+                ResetStep();
+                _body.moveDir = Vector2.zero;
+                return ExecStatus.Failed;
+            }
+            return TickReplay(pos, vel);
+        }
+        return TickApproach(dt, pos, vel);
+    }
+
+    // ───────────────────────── Approach ─────────────────────────
+
+    private ExecStatus TickApproach(float dt, Vector2 pos, Vector2 vel)
+    {
+        var plan = _plan!;
+        SurfaceGraph.TryGetBucketParams(plan.Bucket, out var p);
+        if (_body.currentClimbable != null) { Log("on rope outside plan"); return ExecStatus.Replan; }
+
+        var cur = CurrentStep;
+        var under = SurfaceGraph.SpanUnderBody(pos);
+        if (!_body.grounded)
+        {
+            if (cur != null && cur.Kind == ManeuverKind.WalkOff && WalkOffLifted(cur, pos))
+            {
+                SurfaceGraph.StatLaunches++;
+                BeginReplay(cur);
+                return ExecStatus.Running;
+            }
+            // ±1 台阶下落等短暂离地仍在段上；真正掉出段才进入空中恢复
+            if (under == null && _body.timeSinceGrounded > 0.2f)
+            {
+                _committedTime = 0f; // 计划外离地：开始新的空中段
+                return BeginRecover(pos, cur);
+            }
+            return ExecStatus.Running;
+        }
+
+        _stepTimer += dt;
+        if (_stepTimer > StepTimeout) { Log($"step timeout {cur}"); return ExecStatus.Failed; }
+
+        if (cur == null)
+        {
+            // 终段：在目标段内走到 GoalX
+            if (under != null && !under.SameAs(plan.Goal)) { Log($"final off goal {under}"); return ExecStatus.Replan; }
+            float dx = plan.GoalX - pos.x;
+            if (Mathf.Abs(dx) < 0.6f) { Drive(0, pos); return ExecStatus.Arrived; }
+            return Drive(dx > 0f ? (sbyte)1 : (sbyte)-1, pos, vel, dt);
+        }
+
+        if (under != null && !under.SameAs(cur.From))
+        {
+            // 原生 StepUp 提前完成 Walk 边、或被推到了后续步骤的起点：直接对齐
+            for (int j = _idx; j < plan.Steps.Count; j++)
+            {
+                if (under.SameAs(plan.Steps[j].To)) { _idx = j + 1; ResetStep(); return ExecStatus.Running; }
+                if (j > _idx && under.SameAs(plan.Steps[j].From)) { _idx = j; ResetStep(); return ExecStatus.Running; }
+            }
+            Log($"off plan: on {under}, expected {cur.From}");
+            return ExecStatus.Replan;
+        }
+
+        switch (cur.Kind)
+        {
+            case ManeuverKind.Walk:
+                return Drive(cur.Dir, pos, vel, dt);
+            case ManeuverKind.WalkOff:
+                return ApproachWalkOff(cur, pos, vel, in p, dt);
+            default:
+                return ApproachLaunch(cur, pos, vel, in p, dt);
+        }
+    }
+
+    private static bool WalkOffLifted(Maneuver m, Vector2 pos)
+    {
+        float edgeX = m.Dir > 0 ? m.From.WorldXMax : m.From.WorldXMin;
+        return (pos.x - edgeX) * m.Dir >= ManeuverGen.WalkOffLiftMargin - 0.15f;
+    }
+
+    private ExecStatus ApproachWalkOff(Maneuver m, Vector2 pos, Vector2 vel, in NpcTraversalSim.Params p, float dt)
+    {
+        sbyte d = m.Dir;
+        if (m.VxTol < p.MaxSpeed * 0.5f)
+        {
+            // 该边要求接近满速离地：助跑距离不够先后退
+            float edgeX = d > 0 ? m.From.WorldXMax : m.From.WorldXMin;
+            float need = SurfaceGraph.RunwayFor(_plan!.Bucket, m.RequiredVx) + 0.5f;
+            if (_backingUp)
+            {
+                float startX = m.From.ClampWorldX(edgeX - d * need);
+                if ((pos.x - startX) * d <= 0.05f || AtSpanEnd(m.From, pos.x, (sbyte)-d)) { _backingUp = false; _runningUp = true; }
+                else return Drive((sbyte)-d, pos, vel, dt);
+            }
+            else if (!_runningUp)
+            {
+                float remain = (edgeX - pos.x) * d + 1.2f;
+                if (vel.x * d < Mathf.Abs(m.RequiredVx) - m.VxTol && remain < need) { _backingUp = true; return Drive((sbyte)-d, pos, vel, dt); }
+                _runningUp = true;
+            }
+        }
+        return Drive(d, pos, vel, dt);
+    }
+
+    private static bool AtSpanEnd(Span s, float x, sbyte dir)
+        => dir > 0 ? x >= s.WorldXMax - 0.1f : x <= s.WorldXMin + 0.1f;
+
+    private ExecStatus ApproachLaunch(Maneuver m, Vector2 pos, Vector2 vel, in NpcTraversalSim.Params p, float dt)
+    {
+        float x = pos.x, vx = vel.x;
+        float lo = m.LaunchXMin, hi = m.LaunchXMax, c = m.LaunchCenter;
+        float req = m.RequiredVx, tol = m.VxTol;
+        bool inWin = x >= lo - 0.05f && x <= hi + 0.05f;
+        bool vOk = Mathf.Abs(vx - req) <= tol;
+        if (inWin && vOk && _body.jumpCooldown <= 0f) return Launch(m);
+
+        if (Mathf.Abs(req) < 0.1f * p.MaxSpeed)
+        {
+            // 静止起跳：走到窗口中心，窗口内松方向刹停（地面阻尼 1-slowdown*leg/帧）
+            if (!inWin) return Drive(c > x ? (sbyte)1 : (sbyte)-1, pos, vel, dt);
+            Drive(0, pos);
+            return ExecStatus.Running;
+        }
+
+        sbyte d = req > 0f ? (sbyte)1 : (sbyte)-1;
+        float front = d > 0 ? hi : lo;
+        int bucket = _plan!.Bucket;
+        if (_backingUp)
+        {
+            float need = SurfaceGraph.RunwayFor(bucket, req) + 0.3f;
+            float startX = m.From.ClampWorldX(c - d * need);
+            if ((x - startX) * d <= 0.05f || AtSpanEnd(m.From, x, (sbyte)-d)) { _backingUp = false; _runningUp = true; }
+            else return Drive((sbyte)-d, pos, vel, dt);
+        }
+        if ((x - front) * d > 0.05f)
+        {
+            _backingUp = true; // 冲过窗口：退回去重新助跑
+            _runningUp = false;
+            return Drive((sbyte)-d, pos, vel, dt);
+        }
+        if (!_runningUp)
+        {
+            float remain = (front - x) * d;
+            float have = vx * d > 0f ? SurfaceGraph.RunwayFor(bucket, vx) : 0f;
+            if (SurfaceGraph.RunwayFor(bucket, req) - have > remain + 0.2f)
+            {
+                _backingUp = true;
+                return Drive((sbyte)-d, pos, vel, dt);
+            }
+            _runningUp = true;
+        }
+        // 速度控制：低于目标就加力，高于目标松手靠阻尼减速
+        bool push = vx * d < Mathf.Abs(req) - tol * 0.3f;
+        return Drive(push ? d : (sbyte)0, pos, vel, dt);
+    }
+
+    private ExecStatus Launch(Maneuver m)
+    {
+        var f0 = m.Script.Length > 0 ? m.Script[0] : default;
+        _body.moveDir = new Vector2(f0.X, f0.MoveY);
+        try { NpcNativeSuppressor.SetCrouchRequested(_body, false); } catch { }
+        if (f0.Jump)
+        {
+            _body.endedJump = false;
+            try { _body.Jump(); } catch { }
+            if (_body.jumpCooldown <= 0f)
+            {
+                // Body.Jump 提前 return（!standing / forceWalk / !movingAllowed 等）
+                SurfaceGraph.StatRejected++;
+                Log($"launch rejected {m}");
+                return ExecStatus.Failed;
+            }
+            _lastJumpFrame = 0;
+        }
+        SurfaceGraph.StatLaunches++;
+        BeginReplay(m);
+        return ExecStatus.Running;
+    }
+
+    private void BeginReplay(Maneuver m)
+    {
+        int lastJump = _lastJumpFrame;
+        if (m.Kind != ManeuverKind.Recover) _committedTime = 0f; // 从地面新起跳/走出：新的空中段
+        _active = m;
+        _phase = m.Kind == ManeuverKind.Recover ? Phase.Recover : Phase.Replay;
+        _t0 = Time.fixedTime;
+        _shift = 0;
+        _lastIdx = 0;
+        _waitStartRaw = -1;
+        _lastJumpFrame = lastJump;
+        DebugTools.NpcDbg.Log($"[PlanExec] {_body.name} replay {m}");
+    }
+
+    // ───────────────────────── Replay / Correct / Land ─────────────────────────
+
+    private ExecStatus TickReplay(Vector2 pos, Vector2 vel)
+    {
+        var m = _active;
+        bool onRope = _body.currentClimbable != null;
+        if (m == null)
+        {
+            // 无可用恢复策略：松手等落地后重规划；速度近零却不 grounded（卡在 NPC/建筑上）也视为落地
+            _body.moveDir = Vector2.zero;
+            _noLandingTimer = Mathf.Abs(vel.y) < 0.3f ? _noLandingTimer + Time.deltaTime : 0f;
+            if (_body.grounded || onRope || _noLandingTimer > 0.3f || _committedTime > NoLandingWait)
+            {
+                _phase = Phase.Approach;
+                ResetStep();
+                return ExecStatus.Replan;
+            }
+            return ExecStatus.Running;
+        }
+
+        int raw = Mathf.RoundToInt((Time.fixedTime - _t0) / NpcTraversalSim.Dt);
+        int i = _waitStartRaw >= 0 ? _holdI : Mathf.Max(0, raw - _shift);
+
+        if (i < m.Script.Length)
+        {
+            var inp = m.Script[i];
+
+            // 跳帧补偿：渲染帧率低于物理帧率时可能跨过脚本里的 Jump 帧
+            int jumpFrame = -1;
+            for (int k = Mathf.Max(1, _lastIdx + 1); k <= i; k++)
+                if (m.Script[k].Jump && k != _lastJumpFrame) { jumpFrame = k; break; }
+            if (inp.Jump && i > 0 && i != _lastJumpFrame) jumpFrame = i;
+
+            if (jumpFrame > 0)
+            {
+                bool isWall = Array.IndexOf(m.WallJumpFrames, jumpFrame) >= 0;
+                if (isWall)
+                {
+                    bool ready = (_body.slidingLeft || _body.slidingRight
+                                  || _body.timeSinceSlidLeft < 0.21f || _body.timeSinceSlidRight < 0.21f)
+                                 && _body.jumpCooldown <= 0f;
+                    if (!ready)
+                    {
+                        if (_waitStartRaw < 0) { _waitStartRaw = raw; _holdI = jumpFrame; }
+                        if (raw - _waitStartRaw <= WallWaitFrames)
+                        {
+                            sbyte press = m.Script[Mathf.Max(0, jumpFrame - 1)].X;
+                            _body.moveDir = new Vector2(press, 0f);
+                            return ExecStatus.Running;
+                        }
+                        return Abort(pos, "wall contact missing");
+                    }
+                    if (_waitStartRaw >= 0) { _shift = raw - _holdI; _waitStartRaw = -1; }
+                }
+                else if (!onRope && m.Kind != ManeuverKind.Recover)
+                {
+                    return Abort(pos, "rope jump-off but not on rope");
+                }
+
+                _body.moveDir = new Vector2(m.Script[jumpFrame].X, m.Script[jumpFrame].MoveY);
+                _body.endedJump = false;
+                try { _body.Jump(); } catch { }
+                _lastJumpFrame = jumpFrame;
+                if (_body.jumpCooldown <= 0f) return Abort(pos, $"jump rejected at f{jumpFrame}");
+                i = jumpFrame;
+                onRope = _body.currentClimbable != null;
+            }
+            _lastIdx = Mathf.Max(_lastIdx, i);
+
+            // 抓绳校验
+            if (m.GrabFrame >= 0 && i > m.GrabFrame + 8 && (m.ReleaseFrame < 0 || i < m.ReleaseFrame) && !onRope)
+                return Abort(pos, "rope grab missed");
+
+            float x = inp.X;
+            if (!onRope && m.Trajectory.Length > 0)
+            {
+                var exp = m.Trajectory[Mathf.Min(i, m.Trajectory.Length - 1)];
+                var err = exp - pos;
+                if (i >= m.CorrectFromFrame)
+                {
+                    if (Mathf.Abs(err.x) > AbortErrX || Mathf.Abs(err.y) > AbortErrY)
+                        return Abort(pos, $"drift f{i} err={err}");
+                    if (Mathf.Abs(err.x) > CorrectDeadband) x = Mathf.Sign(err.x);
+                }
+                else if (err.magnitude > CoarseAbortErr)
+                {
+                    return Abort(pos, $"coarse drift f{i} err={err}");
+                }
+            }
+            _body.moveDir = new Vector2(x, inp.MoveY);
+            _body.targetLookPos = new Vector3(pos.x + (x != 0f ? x : m.Dir) * 5f, pos.y, 0f);
+        }
+        else
+        {
+            sbyte tail = m.Script.Length > 0 ? m.Script[m.Script.Length - 1].X : (sbyte)0;
+            _body.moveDir = new Vector2(tail, 0f);
+            if (i > m.Script.Length + ReplayTimeoutFrames) return Abort(pos, "replay timeout");
+        }
+
+        if (_body.grounded && !onRope && i > 2 && vel.y <= 0.5f) return Land(m, pos);
+        return ExecStatus.Running;
+    }
+
+    private ExecStatus Land(Maneuver m, Vector2 pos)
+    {
+        var under = SurfaceGraph.SpanUnderBody(pos);
+        _phase = Phase.Approach;
+        if (m.Kind == ManeuverKind.Recover)
+        {
+            SurfaceGraph.StatRecovered++;
+            ResetStep();
+            Log($"recovered on {under}");
+            return ExecStatus.Replan;
+        }
+        if (under != null && under.SameAs(m.To))
+        {
+            SurfaceGraph.RecordOutcome(m, true);
+            SurfaceGraph.StatSuccess++;
+            _idx++;
+            ResetStep();
+            return ExecStatus.Running;
+        }
+        SurfaceGraph.RecordOutcome(m, false);
+        SurfaceGraph.StatWrongSpan++;
+        Log($"landed on {under?.ToString() ?? "?"} instead of {m.To} via {m}");
+        ResetStep();
+        return ExecStatus.Replan;
+    }
+
+    private ExecStatus Abort(Vector2 pos, string reason)
+    {
+        var m = _active;
+        if (m != null && m.Kind != ManeuverKind.Recover)
+        {
+            SurfaceGraph.RecordOutcome(m, false);
+            SurfaceGraph.StatAborted++;
+        }
+        Log($"abort ({reason}) {m}");
+        if (_body.grounded || _body.currentClimbable != null)
+        {
+            _phase = Phase.Approach;
+            ResetStep();
+            return ExecStatus.Replan;
+        }
+        return BeginRecover(pos, m);
+    }
+
+    /// <summary>空中重规划：从当前位置/速度仿真若干空中策略，选最接近原目标（或后续步骤）的落点。</summary>
+    private ExecStatus BeginRecover(Vector2 pos, Maneuver? failed)
+    {
+        var plan = _plan!;
+        ResetStep();
+        _phase = Phase.Recover;
+        if (_body.currentClimbable != null || !SurfaceGraph.TryGetBucketParams(plan.Bucket, out var p))
+        {
+            _phase = Phase.Approach;
+            return ExecStatus.Replan;
+        }
+        var st = NpcTraversalSim.State.FromBody(_body);
+        var want = failed?.To ?? CurrentStep?.To ?? plan.Goal;
+        var wantPos = want.BodyCenterAt(failed != null && failed.Kind != ManeuverKind.Recover ? failed.LandX : want.ClampWorldX(pos.x));
+        bool canWall = (st.SinceSlidLeft < 0.21f || st.SinceSlidRight < 0.21f) && st.JumpCooldown <= 0f;
+
+        Maneuver? best = null;
+        float bestScore = float.MaxValue;
+        for (sbyte hx = -1; hx <= 1; hx++)
+        for (int wj = 0; wj < (canWall ? 2 : 1); wj++)
+        {
+            var c = ManeuverGen.RecoverCandidate(st, hx, wj == 1, in p, plan.Bucket);
+            if (c == null) continue;
+            float score = c.To.SameAs(want) ? 0f : 5f + Vector2.Distance(c.To.BodyCenterAt(c.LandX), wantPos) * 0.5f;
+            for (int j = _idx; j < plan.Steps.Count; j++)
+            {
+                if (c.To.SameAs(plan.Steps[j].To)) score = Mathf.Min(score, 0.5f);
+                else if (c.To.SameAs(plan.Steps[j].From)) score = Mathf.Min(score, j > _idx ? 1f : 2f);
+            }
+            if (c.To.SameAs(plan.Goal)) score = Mathf.Min(score, 0.5f);
+            score += c.FallDamage * 2f + c.Duration * 0.2f;
+            if (score < bestScore) { bestScore = score; best = c; }
+        }
+
+        if (best == null)
+        {
+            Log("recover: no landing found, releasing input");
+            _active = null;
+            return ExecStatus.Running;
+        }
+        if (best.Script.Length > 0 && best.Script[0].Jump)
+        {
+            _body.moveDir = new Vector2(best.Script[0].X, 0f);
+            _body.endedJump = false;
+            try { _body.Jump(); } catch { }
+            _lastJumpFrame = 0;
+        }
+        Log($"recover -> {best.To} score={bestScore:F1}");
+        BeginReplay(best);
+        return ExecStatus.Running;
+    }
+
+    // ───────────────────────── 地面驱动 ─────────────────────────
+
+    private void Drive(sbyte x, Vector2 pos)
+    {
+        _body.moveDir = new Vector2(x, 0f);
+        if (x != 0) _body.targetLookPos = new Vector3(pos.x + x * 5f, pos.y, 0f);
+        // 预蹲：脚下或前方 1~2 格是蹲姿格时提前蹲下（站姿碰撞盒会被低顶边缘挡住进不去）
+        var cell = WorldGrid.BodyCenterToStandCell(pos);
+        bool crouch = WorldGrid.IsCrouchOnly(cell.x, cell.y);
+        if (!crouch && x != 0)
+            for (int k = 1; k <= 2 && !crouch; k++)
+                for (int dy = -1; dy <= 1 && !crouch; dy++)
+                    crouch = WorldGrid.IsCrouchOnly(cell.x + x * k, cell.y + dy);
+        try { NpcNativeSuppressor.SetCrouchRequested(_body, crouch); } catch { }
+    }
+
+    private ExecStatus Drive(sbyte x, Vector2 pos, Vector2 vel, float dt)
+    {
+        Drive(x, pos);
+        // 有输入但长期不动：被动态障碍（建筑/其他 NPC）挡住，交给上层重规划/让行
+        if (x != 0 && Mathf.Abs(vel.x) < 0.3f) _blockedTimer += dt;
+        else _blockedTimer = 0f;
+        if (_blockedTimer > BlockedTimeout)
+        {
+            Log($"blocked at {pos} step={CurrentStep}");
+            _blockedTimer = 0f;
+            return ExecStatus.Failed;
+        }
+        return ExecStatus.Running;
+    }
+}

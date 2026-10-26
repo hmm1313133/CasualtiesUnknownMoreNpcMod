@@ -39,6 +39,8 @@ public abstract class NpcBehaviorBase
     protected readonly NpcCombatHandler Combat;
     protected readonly NpcDialogueHandler Dialogue;
     protected readonly NpcPathFollower PathFollower;
+    /// <summary>输入序列规划导航（路径模式首选；不可用时回退 PathFollower 旧管线）。</summary>
+    private readonly SurfaceNavigator _surfaceNav;
     private readonly NpcSelfTreatment _selfTreatment;
     private readonly NpcTrapAwareness _trapAwareness;
 
@@ -111,6 +113,7 @@ public abstract class NpcBehaviorBase
         Combat = new NpcCombatHandler(npcBody, def.AttackRange, def.AttackDamage);
         Dialogue = new NpcDialogueHandler(npcBody, def.Key);
         PathFollower = new NpcPathFollower(npcBody);
+        _surfaceNav = new SurfaceNavigator(npcBody);
         _selfTreatment = new NpcSelfTreatment(npcBody);
         _trapAwareness = new NpcTrapAwareness(npcBody, def.DetectionRange);
         _baseMaxSpeed = npcBody.maxSpeed;
@@ -534,6 +537,8 @@ public abstract class NpcBehaviorBase
             _pathSearchNotBefore = Time.time + ChasePathWarmup + stagger;
         }
         PathFollower.Clear();
+        if (!_surfaceNav.IsCommitted) _surfaceNav.Clear(); // 空中回放中不打断，落地后按新目标重规划
+        _surfaceNav.ResetCounters();
         // v2架构: 状态切换时重置寻路/直扑/不可达状态
         _targetUnreachable = false;
         _pathFailCount = 0;
@@ -619,6 +624,13 @@ public abstract class NpcBehaviorBase
         // Motor 反应层在障碍前自然停下（Blocked）并持续尝试翻越（障碍跳/蹬墙），
         // 视觉上是"在墙根/崖边尝试突破"而非僵死驻守（旧版 moveDir=0 是"NPC经常不动"的根因）。
         // 锚点只在 2s 复查节奏上更新为最新目标，避免每帧追踪玩家水平位置的横跳抖动。
+        // 输入序列回放中（空中/绳上）：任何模式切换都等这段脚本播完
+        if (_surfaceNav.IsCommitted)
+        {
+            _surfaceNav.Tick(target, dt, float.MaxValue, float.MaxValue);
+            return;
+        }
+
         if (_targetUnreachable)
         {
             _unreachableRecheckTimer -= dt;
@@ -627,7 +639,19 @@ public abstract class NpcBehaviorBase
             if (_unreachableRecheckTimer <= 0f)
             {
                 _unreachableRecheckTimer = UnreachableRecheckInterval;
-                if (NpcPathfinder.CanReachDirectly(npcPos, target, NpcBody))
+                if (SurfaceNavigator.Enabled && NpcBody.grounded && !NpcBody.inWater && NpcBody.currentClimbable == null
+                    && SurfacePlanner.GoalSpanFor(target) != null)
+                {
+                    // 新规划器的搜索是增量的且边已缓存：直接退出不可达协议，让路径模式重新搜一次。
+                    // 真的不可达时它会在 NoPathLimit 次后再报 Unreachable 回到这里，不会原地冻结。
+                    _targetUnreachable = false;
+                    _pathFailCount = 0;
+                    _execFailCount = 0;
+                    _surfaceNav.Clear();
+                    _surfaceNav.ResetCounters();
+                    _unreachableTarget = target;
+                }
+                else if (NpcPathfinder.CanReachDirectly(npcPos, target, NpcBody))
                 {
                     _targetUnreachable = false;
                     _pathFailCount = 0;
@@ -660,6 +684,10 @@ public abstract class NpcBehaviorBase
         {
             _directReachTimer = 0f;
             var canDirect = NpcPathfinder.CanReachDirectly(npcPos, target, NpcBody);
+            // 有高差（下跳/上跳）时交给输入序列规划：直扑走 NpcMotor 反应式崖边保护，常在崖边犹豫不下
+            if (canDirect && SurfaceNavigator.Enabled && Mathf.Abs(target.y - npcPos.y) >= 1.5f
+                && SurfacePlanner.GoalSpanFor(target) != null)
+                canDirect = false;
             if (canDirect != _directMode)
             {
                 var needConfirm = canDirect ? 2 : 3;
@@ -667,7 +695,7 @@ public abstract class NpcBehaviorBase
                 {
                     _directMode = canDirect;
                     _modeDesireCount = 0;
-                    if (_directMode) PathFollower.Clear();
+                    if (_directMode) { PathFollower.Clear(); _surfaceNav.Clear(); }
                     else _repathTimer = RepathInterval; // 切路径模式立即寻路
                 }
             }
@@ -689,8 +717,40 @@ public abstract class NpcBehaviorBase
             return;
         }
 
-        // ── 路径模式（L2 RegionGraph全局 + L1局部A*） ──
         var repathInterval = State is NpcState.Chase or NpcState.Investigate ? 0.5f : RepathInterval;
+
+        // ── 路径模式首选：输入序列规划（规划层与执行层共用同一仿真器，执行层只回放脚本） ──
+        if (SurfaceNavigator.Enabled && !PathFollower.IsCommittedMobilityAction)
+        {
+            var ns = _surfaceNav.Tick(target, dt, GetPathTargetDriftThreshold(), repathInterval);
+            switch (ns)
+            {
+                case NavStatus.Driving:
+                    if (!PathFollower.IsFinished) PathFollower.Clear();
+                    return;
+                case NavStatus.Arrived:
+                    if (Vector2.Distance(npcPos, target) < 2f)
+                    {
+                        HasMoveTarget = false;
+                        _execFailCount = 0;
+                    }
+                    return;
+                case NavStatus.Unreachable:
+                    _surfaceNav.Clear();
+                    _surfaceNav.ResetCounters();
+                    if (OnTargetUnreachable())
+                    {
+                        _targetUnreachable = true;
+                        _unreachableTarget = target;
+                        _unreachableRecheckTimer = UnreachableRecheckInterval;
+                        DebugTools.NpcDbg.Log($"[FollowPath] {Definition.Key} UNREACHABLE(surface) pos={npcPos} target={target}");
+                    }
+                    return;
+                // Unavailable：落到下方旧管线（绳上/不在地面段/目标附近无段）
+            }
+        }
+
+        // ── 旧管线：L2 RegionGraph全局 + L1局部A* + PathFollower/NpcMotor ──
         var targetDrift = PathFollower.IsFinished
             ? float.MaxValue
             : Vector2.Distance(target, PathFollower.PathEnd);

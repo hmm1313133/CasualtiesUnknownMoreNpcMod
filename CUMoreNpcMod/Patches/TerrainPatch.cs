@@ -19,6 +19,7 @@ public static class TerrainPatch
         public static void Postfix(Vector2Int pos)
         {
             NpcPathfinder.InvalidateRegion(pos.x, pos.y);
+            WorldGrid.InvalidateCell(pos.x, pos.y);
         }
     }
 
@@ -29,6 +30,7 @@ public static class TerrainPatch
         public static void Postfix(Vector2Int pos)
         {
             NpcPathfinder.InvalidateRegion(pos.x, pos.y);
+            WorldGrid.InvalidateCell(pos.x, pos.y);
         }
     }
 }

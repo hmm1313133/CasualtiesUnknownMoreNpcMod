@@ -67,6 +67,10 @@ public sealed class Plugin : BaseUnityPlugin
             "是否输出NPC详细诊断日志（寻路/蹬墙/传送决策细节）。排查问题时开启。");
         NpcDbg.Enabled = VerboseLogsEntry.Value;
 
+        // 输入序列规划（地面段图 + 仿真生成的机动边 + 脚本回放执行）。关闭后路径模式回到旧的 PathFollower/NpcMotor 管线，便于对比
+        CUMoreNpcMod.Behavior.SurfaceNavigator.Enabled = Config.Bind("Pathfinding", "InputSequencePlanner", true,
+            "路径跟随使用输入序列规划器（规划逐帧操作脚本，执行层回放）。关闭则使用旧的反应式管线。控制台 npcnav on/off 可临时切换。").Value;
+
         // 悬停 NPC 按 R 查看其健康菜单（可对 NPC 用药）
         NpcWoundViewPatch.EnabledEntry = Config.Bind("General", "NpcHealthView", true,
             "悬停 NPC 按 R 查看其健康菜单，可对 NPC 使用药品。");

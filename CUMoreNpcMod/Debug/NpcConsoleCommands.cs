@@ -59,6 +59,13 @@ public static class NpcConsoleCommands
             ListCmd,
             null));
 
+        TryRegister("npcnav", () => new Command(
+            "npcnav",
+            "Input-sequence planner: npcnav [on|off|clear|stats]. Shows launch/landing success rate and edge build cost. (CUMoreNpcMod)",
+            NavCmd,
+            new Dictionary<int, List<string>> { { 0, new List<string> { "stats", "on", "off", "clear" } } },
+            ("string action", "Optional: on, off, clear, stats (default)")));
+
         TryRegister("ecologystatus", () => new Command(
             "ecologystatus",
             "Shows NPC ecology phase, timers, population and placement diagnostics. (CUMoreNpcMod)",
@@ -243,6 +250,37 @@ public static class NpcConsoleCommands
             return $"{n.Definition.Key} fitness={fitness}% pos=({pos.x:F0},{pos.y:F0}) alive={n.IsAlive}";
         });
         Echo($"Active NPCs ({NpcController.Count}):\n" + string.Join("\n", lines));
+    }
+
+    // ─── npcnav ───
+
+    private static void NavCmd(string[] args)
+    {
+        var action = args.Length > 0 ? args[0].ToLowerInvariant() : "stats";
+        switch (action)
+        {
+            case "on":
+                Behavior.SurfaceNavigator.Enabled = true;
+                Echo("Input-sequence planner ON");
+                return;
+            case "off":
+                Behavior.SurfaceNavigator.Enabled = false;
+                Echo("Input-sequence planner OFF (legacy PathFollower/NpcMotor)");
+                return;
+            case "clear":
+                Behavior.NpcPathfinder.ClearAllCaches();
+                Echo("Pathfinding caches cleared (WorldGrid, SurfaceGraph, legacy caches)");
+                return;
+        }
+
+        int launches = Behavior.SurfaceGraph.StatLaunches;
+        int ok = Behavior.SurfaceGraph.StatSuccess;
+        float rate = launches > 0 ? 100f * ok / launches : 0f;
+        Echo($"planner={(Behavior.SurfaceNavigator.Enabled ? "ON" : "OFF")} chunks={Behavior.SurfaceGraph.ChunkCount} buckets={Behavior.SurfaceGraph.BucketCount} ropes={Behavior.NpcTraversalSim.Ropes.Length}");
+        Echo($"maneuvers: launched={launches} landedOnTarget={ok} ({rate:F0}%) wrongSpan={Behavior.SurfaceGraph.StatWrongSpan} aborted={Behavior.SurfaceGraph.StatAborted} recovered={Behavior.SurfaceGraph.StatRecovered} rejected={Behavior.SurfaceGraph.StatRejected}");
+        int builds = Behavior.SurfaceGraph.StatEdgeBuilds;
+        Echo($"edge builds={builds} sims={Behavior.SurfaceGraph.StatSims} total={Behavior.SurfaceGraph.StatEdgeBuildMs:F0}ms avg={(builds > 0 ? Behavior.SurfaceGraph.StatEdgeBuildMs / builds : 0):F2}ms/span");
+        Echo($"plans={Behavior.SurfacePlanner.StatPlans} found={Behavior.SurfacePlanner.StatFound} partial={Behavior.SurfacePlanner.StatPartial} noPath={Behavior.SurfacePlanner.StatNoPath} budget={Behavior.SurfacePlanner.StatBudget} total={Behavior.SurfacePlanner.StatPlanMs:F0}ms");
     }
 
     private static void EcologyStatusCmd(string[] args)

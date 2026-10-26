@@ -3510,6 +3510,8 @@ public static class NpcPathfinder
     {
         TileCache.ClearAll();
         RegionGraph.ClearAll();
+        WorldGrid.ClearAll();
+        SurfaceGraph.ClearAll();
         ClearCache();
     }
 
