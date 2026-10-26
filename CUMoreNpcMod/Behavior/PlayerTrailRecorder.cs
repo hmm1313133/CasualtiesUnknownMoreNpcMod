@@ -39,7 +39,9 @@ public static class PlayerTrailRecorder
         if (cam == null || cam.body != __instance) return;
 
         var pos = (Vector2)__instance.transform.position;
-        var block = NpcPathfinder.WorldToBlockPos(pos);
+        // v5.7: 足迹必须与路点图同口径——记录脚下可站立格，而不是身体中心格。
+        // 旧版 EndBlock 比可站立格高 2 格，TrailStillPassable 的 IsStandableWide 恒 false。
+        var block = NpcPathfinder.BodyCenterToStandableBlock(pos);
         // 抓绳同样视作"稳定"——绳顶/绳底也是合法的规划起终点
         var stable = __instance.grounded || __instance.currentClimbable != null;
 

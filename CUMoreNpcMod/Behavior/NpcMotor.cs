@@ -151,8 +151,19 @@ public sealed class NpcMotor
     /// </summary>
     public PathAction? PlannedAction { get; private set; }
 
+    /// <summary>v5.7: 规划器选中的墙侧/墙距/绳索实例。0=未知，回退到反应式最近搜索。</summary>
+    public sbyte PlannedWallSide { get; private set; }
+    public int PlannedWallDist { get; private set; }
+    public int PlannedRopeId { get; private set; }
+
     /// <summary>v3: 设置本帧计划动作；null=Auto（直扑兜底）。</summary>
-    public void SetPlannedAction(PathAction? action) => PlannedAction = action;
+    public void SetPlannedAction(PathAction? action, sbyte wallSide = 0, int wallDist = 0, int ropeId = 0)
+    {
+        PlannedAction = action;
+        PlannedWallSide = wallSide;
+        PlannedWallDist = wallDist;
+        PlannedRopeId = ropeId;
+    }
 
     /// <summary>v3.1: 路径跟随器自行跳离绳索后通知Motor，启动重新抓绳冷却。
     /// v4.1: jumpedFrom 指定要禁止重抓的那根绳（null=不禁抓，兼容旧调用）。</summary>
@@ -376,7 +387,7 @@ public sealed class NpcMotor
 
             // 宽坑底目标近正上方：先靠向最近且向上延伸的墙，再起跳建立贴墙状态。
             // v3: 计划WallClimb/JumpWallClimb时，即使目标横向偏差>1.5格也先执行靠墙。
-            if (targetAbove && (Mathf.Abs(dir.x) < 1.5f || plannedWallClimb) && TryApproachClimbWall(pos, out var approachDir))
+            if (targetAbove && (Mathf.Abs(dir.x) < 1.5f || plannedWallClimb) && TryApproachClimbWall(pos, PlannedWallSide, out var approachDir))
             {
                 _lastDir = approachDir;
                 _lastWallSide = approachDir;
@@ -511,7 +522,7 @@ public sealed class NpcMotor
         //    targetAbove 门控导致单面墙前永远只原地跳）
         float wallDir = 0f;
         if (rightWall && leftWall)
-            wallDir = _reattachWallSide;
+            wallDir = PlannedWallSide != 0 ? PlannedWallSide : _reattachWallSide;
         else if (rightWall) wallDir = 1f;
         else if (leftWall) wallDir = -1f;
 
@@ -914,23 +925,31 @@ public sealed class NpcMotor
             || Physics2D.Raycast(center + new Vector2(wallDir * WallProbeOffset, 2.5f), dir, WallProbeDist, mask);
     }
 
-    /// <summary>宽坑内搜索左右最近且连续向上延伸的墙面，先靠墙再启动蹬墙循环。</summary>
-    private static bool TryApproachClimbWall(Vector2 pos, out float direction)
+    /// <summary>宽坑内搜索左右最近且连续向上延伸的墙面，先靠墙再启动蹬墙循环。
+    /// v5.7: preferredSide 来自规划器；优先该侧，找不到再回退另一侧。</summary>
+    private static bool TryApproachClimbWall(Vector2 pos, sbyte preferredSide, out float direction)
     {
         direction = 0f;
         var mask = NpcPathfinder.GroundMask;
         var bestDistance = float.MaxValue;
-        foreach (var side in new[] { -1f, 1f })
+        var sides = preferredSide != 0
+            ? new[] { (float)preferredSide, -(float)preferredSide }
+            : new[] { -1f, 1f };
+        foreach (var side in sides)
         {
             var hit = Physics2D.Raycast(pos, Vector2.right * side, WallApproachRange, mask);
-            if (hit.collider == null || hit.distance < 1.4f || hit.distance >= bestDistance) continue;
+            if (hit.collider == null || hit.distance < 1.4f) continue;
 
             var wallX = hit.point.x - side * 0.1f;
             var upperOrigin = new Vector2(wallX - side * 0.25f, pos.y + 3f);
             var upperHit = Physics2D.Raycast(upperOrigin, Vector2.right * side, 0.6f, mask);
             if (upperHit.collider == null) continue;
 
-            bestDistance = hit.distance;
+            // 规划器指定墙侧时优先该侧；对侧仍可作为动态地形下的兜底，但要排在后面。
+            var score = hit.distance + (preferredSide != 0 && side != preferredSide ? 1000f : 0f);
+            if (score >= bestDistance) continue;
+
+            bestDistance = score;
             direction = side;
         }
         return direction != 0f;
@@ -956,6 +975,15 @@ public sealed class NpcMotor
     private Climbable? FindGrabbableRope(Vector2 pos)
     {
         if (Climbable.allClimbables == null) return null;
+
+        // v5.7: 规划器指定了绳索实例时优先抓那一根（并排绳/换绳场景不会抓错）。
+        var planned = NpcPathfinder.FindClimbableById(PlannedRopeId);
+        if (planned != null && !(_ropeReattachCooldown > 0f && planned == _ropeReattachBan))
+        {
+            var plannedDist = Vector2.Distance(pos, planned.bounds.ClosestPoint(pos));
+            if (plannedDist <= RopeGrabRange) return planned;
+        }
+
         Climbable? best = null;
         var bestDist = float.MaxValue;
         foreach (var c in Climbable.allClimbables)

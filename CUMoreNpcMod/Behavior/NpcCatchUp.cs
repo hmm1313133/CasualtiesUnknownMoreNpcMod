@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using CUMoreNpcMod.Ecology;
 using UnityEngine;
 
@@ -181,9 +182,9 @@ public sealed class NpcCatchUp
             return false;
 
         var playerBlock = NpcPathfinder.BodyCenterToStandableBlock(playerPos);
-        Vector2? best = null;
-        var bestDist = float.MaxValue;
-        for (var i = 0; i < SampleCount * 2 && best == null; i++)
+        var hiddenCandidates = new List<(Vector2 pos, float dist)>();
+        var visibleCandidates = new List<(Vector2 pos, float dist)>();
+        for (var i = 0; i < SampleCount * 2; i++)
         {
             var side = i % 2 == 0 ? -1f : 1f;
             var candidate = playerPos + new Vector2(
@@ -200,32 +201,49 @@ public sealed class NpcCatchUp
                 !IsLandingBoxFree(standable) ||
                 !NpcPathfinder.IsRegionReachable(block, playerBlock))
                 continue;
-            bestDist = distance;
-            best = standable;
+            // v5.7: 紧急救援优先离屏/无 LOS 落点；若整片地形找不到隐藏点，
+            // 允许在玩家濒死时使用可见落点作为救援例外（日志会标记 visible=true）。
+            var hidden = IsHiddenFromPlayer(standable, playerPos);
+            (hidden ? hiddenCandidates : visibleCandidates).Add((standable, distance));
         }
 
-        if (best == null)
+        if (hiddenCandidates.Count == 0 && visibleCandidates.Count == 0)
         {
             _emergencyTeleportCooldown = EmergencyTeleportCooldown;
             return false;
         }
-        if (!HasApproachPath(best.Value, playerPos))
-        {
-            _emergencyTeleportCooldown = NpcPathfinder.LastFindPathBudgetLimited
-                ? 0.1f
-                : EmergencyTeleportCooldown;
-            DebugTools.NpcDbg.Log($"[CatchUp] emergency candidate rejected reason=NO_EXECUTABLE_PATH landing={best.Value}");
-            return false;
-        }
-        _emergencyTeleportCooldown = EmergencyTeleportCooldown;
 
-        var from = (Vector2)_npcBody.transform.position;
-        _npcBody.transform.position = new Vector3(best.Value.x, best.Value.y, _npcBody.transform.position.z);
-        if (_npcBody.rb != null) _npcBody.rb.velocity = Vector2.zero;
-        _behavior.FaceTowards(playerPos);
-        _behavior.ResetPathState();
-        DebugTools.NpcDbg.Log($"[CatchUp] EMERGENCY RESCUE {from} -> {best.Value} (dist={bestDist:F1})");
-        return true;
+        foreach (var (list, hidden) in new[] { (hiddenCandidates, true), (visibleCandidates, false) })
+        {
+            list.Sort((x, y) => x.dist.CompareTo(y.dist));
+            var limit = Mathf.Min(list.Count, 8);
+            for (var i = 0; i < limit; i++)
+            {
+                var (landing, dist) = list[i];
+                if (!HasApproachPath(landing, playerPos, out var budgetLimited))
+                {
+                    if (budgetLimited)
+                    {
+                        _emergencyTeleportCooldown = 0.1f;
+                        return false;
+                    }
+                    DebugTools.NpcDbg.Log($"[CatchUp] emergency candidate rejected reason=NO_EXECUTABLE_PATH landing={landing}");
+                    continue;
+                }
+
+                _emergencyTeleportCooldown = EmergencyTeleportCooldown;
+                var from = (Vector2)_npcBody.transform.position;
+                _npcBody.transform.position = new Vector3(landing.x, landing.y, _npcBody.transform.position.z);
+                if (_npcBody.rb != null) _npcBody.rb.velocity = Vector2.zero;
+                _behavior.FaceTowards(playerPos);
+                _behavior.ResetPathState();
+                DebugTools.NpcDbg.Log($"[CatchUp] EMERGENCY RESCUE {from} -> {landing} (dist={dist:F1}, hidden={hidden})");
+                return true;
+            }
+        }
+
+        _emergencyTeleportCooldown = EmergencyTeleportCooldown;
+        return false;
     }
 
     /// <summary>
@@ -282,18 +300,54 @@ public sealed class NpcCatchUp
         return Physics2D.OverlapBox(pos + ColOffset, size, 0f, NpcPathfinder.GroundMask) == null;
     }
 
-    private bool HasApproachPath(Vector2 landing, Vector2 playerPos)
+    private bool HasApproachPath(Vector2 landing, Vector2 playerPos, out bool budgetLimited)
     {
+        budgetLimited = false;
         var offsets = new[] { Vector2.zero, Vector2.left * 2f, Vector2.right * 2f };
         foreach (var offset in offsets)
         {
             if (!NpcPathfinder.TryFindStandableNear(playerPos + offset, 3, out var approach)) continue;
-            if (NpcPathfinder.HasCompletePath(landing, approach, _npcBody, out var path))
+            if (HasDirectionalPath(landing, approach, out var limited))
             {
-                DebugTools.NpcDbg.Log($"[CatchUp] executable landing={landing} approach={approach} steps={path.Count}");
+                DebugTools.NpcDbg.Log($"[CatchUp] executable landing={landing} approach={approach}");
                 return true;
             }
-            if (NpcPathfinder.LastFindPathBudgetLimited) return false;
+            if (limited)
+            {
+                budgetLimited = true;
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// v5.7: 方向性多段路径校验。落点到玩家的距离可能超过局部图 30 格半径，
+    /// FindPath 会先返回“到 relay 的部分路径”；旧 HasCompletePath 会把这种长路线
+    /// 直接判失败（离屏传送落点常在 30 格外），这里沿 relay 继续搜索，最多 4 段。
+    /// </summary>
+    private bool HasDirectionalPath(Vector2 from, Vector2 to, out bool budgetLimited)
+    {
+        budgetLimited = false;
+        var current = from;
+        var seen = new HashSet<Vector2Int>();
+        for (var segment = 0; segment < 4; segment++)
+        {
+            var path = NpcPathfinder.FindPath(current, to, _npcBody);
+            if (NpcPathfinder.LastFindPathBudgetLimited)
+            {
+                budgetLimited = true;
+                return false;
+            }
+            if (path.Count == 0) return false;
+
+            var end = path[path.Count - 1];
+            // 完整路径也要校验实际终点：目标块被投影到 5 格外时，末点不是请求坐标。
+            if (NpcPathfinder.LastFindPathReachedGoal)
+                return Vector2.Distance(end.Position, to) <= 3f;
+            if (Vector2.Distance(end.Position, current) < 1f) return false;
+            if (!seen.Add(end.ToBlock)) return false;
+            current = end.Position;
         }
         return false;
     }
@@ -309,12 +363,13 @@ public sealed class NpcCatchUp
 
         var playerBlock = NpcPathfinder.BodyCenterToStandableBlock(playerPos);
 
-        Vector2? best = null;
-        var bestScore = float.MinValue;
+        // v5.7: 先收集通过基础过滤的候选，再对得分最高的若干个做方向性路径校验。
+        // 旧版只保存最高分的一个，路径不可执行时整轮直接放弃（或干脆不校验）。
+        var candidates = new List<(Vector2 pos, float score, int round)>();
 
         // 两轮采样：第1轮真离屏环（视口对角线+2~8格，开阔环境首选——从屏幕外跑进来）；
         // 全失败则第2轮近环10-16格（要求厚墙≥2格遮挡，地下洞穴环境兜底）。
-        for (var round = 0; round < 2 && best == null; round++)
+        for (var round = 0; round < 2; round++)
         {
             float rMin, rMax, maxDy;
             if (round == 0)
@@ -375,41 +430,63 @@ public sealed class NpcCatchUp
                 var routeHeightPenalty = Mathf.Abs(standable.y - _lockedApproachHeight) * 0.12f;
                 var playerHeightPenalty = Mathf.Abs(standable.y - playerPos.y) * 0.08f;
                 var score = directionScore - routeHeightPenalty - playerHeightPenalty;
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    best = standable;
-                }
+                candidates.Add((standable, score, round));
             }
 
-            DebugTools.NpcDbg.Log($"[CatchUp] round{round} r={rMin:F0}-{rMax:F0} rejects: stand={rejStand} dy={rejDy} hidden={rejHidden} hazard={rejHazard} region={rejRegion} box={rejBox} best={(best.HasValue ? best.Value.ToString() : "none")}");
+            DebugTools.NpcDbg.Log($"[CatchUp] round{round} r={rMin:F0}-{rMax:F0} rejects: stand={rejStand} dy={rejDy} hidden={rejHidden} hazard={rejHazard} region={rejRegion} box={rejBox} accept={candidates.Count}");
         }
 
-        if (best == null)
+        if (candidates.Count == 0)
         {
-            _teleportCooldown = FailRetryInterval; // 全失败 1s 重试（玩家停下后自然可传）
-            // v5.6: 同侧连续失败则换侧。approachSide 锁定的初衷是防"从墙里钻出来"的穿帮，
-            // 但若该侧整片地形不可用（深层岩层/虚空），锁定会让普通传送永远失败——日志实证
-            // side=-1 连续三轮 eval 全部 best=none（rejStand 高达 8~12/12，该带无任何落脚点）。
-            if (++_sameSideFailCount >= MaxSameSideFails)
-            {
-                _sameSideFailCount = 0;
-                _lockedApproachSide = _lockedApproachSide == 0f ? 1f : -_lockedApproachSide;
-                DebugTools.NpcDbg.Log($"[CatchUp] side locked exhausted, flip to {_lockedApproachSide:F0}");
-            }
+            FailTeleportSearch();
             return;
         }
-        _sameSideFailCount = 0;
-        // 普通追赶传送用于打破远距离寻路失败，不能再以完整 A* 路径作为硬门槛。
-        // 落点此前已通过同区域、站立、危害和碰撞检查，传送后会立即重新寻路。
 
-        // ── 传送后处理（§5.6） ──
-        var from = (Vector2)_npcBody.transform.position;
-        _npcBody.transform.position = new Vector3(best.Value.x, best.Value.y, _npcBody.transform.position.z);
-        if (_npcBody.rb != null) _npcBody.rb.velocity = Vector2.zero;
-        _behavior.FaceTowards(playerPos);
-        _behavior.ResetPathState(); // ForceRepath + 清不可达/卡住计数
-        _pantTimer = PantDelay;
-        DebugTools.NpcDbg.Log($"[CatchUp] TELEPORT {from} -> {best.Value} (distToPlayer={Vector2.Distance(best.Value, playerPos):F1}, dy={best.Value.y - playerPos.y:F1}, offscreen={IsOffScreen(best.Value)})");
+        // 离屏轮优先于近环；同一轮内按方向/高度得分排序。
+        candidates.Sort((x, y) => x.round != y.round
+            ? x.round.CompareTo(y.round)
+            : y.score.CompareTo(x.score));
+        var limit = Mathf.Min(candidates.Count, 16);
+        for (var i = 0; i < limit; i++)
+        {
+            var landing = candidates[i].pos;
+            if (!HasApproachPath(landing, playerPos, out var budgetLimited))
+            {
+                if (budgetLimited)
+                {
+                    // 本帧寻路预算用完：不要判定失败，也不要消耗 15s 冷却，稍后重试。
+                    _teleportCooldown = 0.25f;
+                    return;
+                }
+                DebugTools.NpcDbg.Log($"[CatchUp] candidate rejected reason=NO_EXECUTABLE_PATH landing={landing}");
+                continue;
+            }
+
+            _sameSideFailCount = 0;
+            var from = (Vector2)_npcBody.transform.position;
+            _npcBody.transform.position = new Vector3(landing.x, landing.y, _npcBody.transform.position.z);
+            if (_npcBody.rb != null) _npcBody.rb.velocity = Vector2.zero;
+            _behavior.FaceTowards(playerPos);
+            _behavior.ResetPathState(); // ForceRepath + 清不可达/卡住计数
+            _pantTimer = PantDelay;
+            DebugTools.NpcDbg.Log($"[CatchUp] TELEPORT {from} -> {landing} (distToPlayer={Vector2.Distance(landing, playerPos):F1}, dy={landing.y - playerPos.y:F1}, offscreen={IsOffScreen(landing)})");
+            return;
+        }
+
+        FailTeleportSearch();
+    }
+
+    private void FailTeleportSearch()
+    {
+        _teleportCooldown = FailRetryInterval; // 全失败 3s 重试（玩家停下后自然可传）
+        // v5.6: 同侧连续失败则换侧。approachSide 锁定的初衷是防"从墙里钻出来"的穿帮，
+        // 但若该侧整片地形不可用（深层岩层/虚空），锁定会让普通传送永远失败——日志实证
+        // side=-1 连续三轮 eval 全部 best=none（rejStand 高达 8~12/12，该带无任何落脚点）。
+        if (++_sameSideFailCount >= MaxSameSideFails)
+        {
+            _sameSideFailCount = 0;
+            _lockedApproachSide = _lockedApproachSide == 0f ? 1f : -_lockedApproachSide;
+            DebugTools.NpcDbg.Log($"[CatchUp] side locked exhausted, flip to {_lockedApproachSide:F0}");
+        }
     }
 }

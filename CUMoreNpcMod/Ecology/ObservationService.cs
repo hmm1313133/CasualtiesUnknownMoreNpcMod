@@ -74,7 +74,23 @@ public static class ObservationService
                  viewport.y >= -ViewportMargin && viewport.y <= 1f + ViewportMargin);
     }
 
+    // v5.7: 覆盖整个身体截面的遮挡探测点（中心 + 双肩 + 上/下），
+    // 单条中心射线无法证明“整个人都被墙挡住”。
+    private static readonly Vector2[] ThickWallProbeOffsets =
+    {
+        Vector2.zero,
+        new(-0.55f, 0f), new(0.55f, 0f),
+        new(0f, -1.4f), new(0f, 1.4f),
+    };
+
     public static bool IsThickWallHidden(Vector2 from, Vector2 to)
+    {
+        foreach (var offset in ThickWallProbeOffsets)
+            if (!IsThickWallHiddenOne(from + offset, to + offset)) return false;
+        return true;
+    }
+
+    private static bool IsThickWallHiddenOne(Vector2 from, Vector2 to)
     {
         var delta = to - from;
         var distance = delta.magnitude;
@@ -84,8 +100,12 @@ public static class ObservationService
         var forward = Physics2D.Raycast(from, direction, distance, NpcPathfinder.GroundMask);
         if (forward.collider == null) return false;
 
+        // v5.7: 反向射线未命中时旧版把剩余整段距离都算成墙厚，1格薄墙也会通过。
+        // 必须两侧都命中同一个连续实心段，才能用“之间的距离”测厚度。
         var backward = Physics2D.Raycast(to, -direction, distance, NpcPathfinder.GroundMask);
-        var thickness = distance - forward.distance - (backward.collider != null ? backward.distance : 0f);
+        if (backward.collider == null) return false;
+
+        var thickness = distance - forward.distance - backward.distance;
         return thickness >= ThickWallMin;
     }
 }

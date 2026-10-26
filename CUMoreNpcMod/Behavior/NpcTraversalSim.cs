@@ -29,11 +29,11 @@ internal static class NpcTraversalSim
     public const float Dt = 1f / 60f;
 
     /// <summary>
-    /// 单次仿真的最大步数（0.85s）。跳跃/下落在此内基本完成；
-    /// 更长的余量由调用方的"保守估计捷径"覆盖（那类边不进入仿真），
-    /// 保证建图耗时可控（仿真已接入 CanJumpBetween，每步 2 次物理查询）。
+    /// 单次仿真的硬上限（7s）。v5.7: 旧版固定 50 步 = 0.83s，而正常跳跃滞空
+    /// 约 2.5-3.5s+，仿真在顶点前就 TimedOut，导致所有需要进入仿真的边界跳跃
+    /// （尤其近垂直上跳）被误判不可达。现在按 2*vy/g 动态算步数，只保留硬上限。
     /// </summary>
-    public const int MaxSteps = 50;
+    public const int MaxSteps = 420;
 
     // 碰撞盒尺寸（运行时日志确认 origColSize≈(1.6, 5.0)）
     private const float BodyHalfWidth = 0.8f;
@@ -52,14 +52,15 @@ internal static class NpcTraversalSim
         public float MoveForce;     // actualMoveForce
         public float Mass;          // rb.mass
         public float GravityY;      // Physics2D.gravity.y
-        public float GravityScale;  // 1（NPC恒不使用endedJump短跳）
+        public float GravityScale;  // 运行时 rb.gravityScale（NPC通常=1）
 
         public static Params FromBody(Body? body)
         {
             if (body == null)
                 return new Params
                 {
-                    MaxSpeed = 6f, JumpSpeed = 26f, MoveForce = 400f,
+                    // 与 NpcPathfinder.GetActualJumpParams 的 fallback 对齐（12 * 1.45）。
+                    MaxSpeed = 8f, JumpSpeed = 12f * 1.45f, MoveForce = 400f,
                     Mass = 10f, GravityY = -9.81f, GravityScale = 1f,
                 };
 
@@ -71,7 +72,7 @@ internal static class NpcTraversalSim
                 MoveForce = Mathf.Max(1f, body.actualMoveForce),
                 Mass = rb != null ? Mathf.Max(0.1f, rb.mass) : 10f,
                 GravityY = Physics2D.gravity.y < -0.01f ? Physics2D.gravity.y : -9.81f,
-                GravityScale = 1f,
+                GravityScale = rb != null ? Mathf.Max(0.1f, rb.gravityScale) : 1f,
             };
         }
     }
@@ -109,7 +110,12 @@ internal static class NpcTraversalSim
         var maxRise = 0;
         var hitCeiling = false;
 
-        for (var step = 0; step < MaxSteps; step++)
+        // v5.7: 按 2*vy/g 估算完整滞空时间，不再用固定 50 步（0.83s）截断。
+        var gAbs = Mathf.Abs(p.GravityY * p.GravityScale);
+        var flight = 2f * Mathf.Max(1f, Mathf.Abs(vy0)) / Mathf.Max(0.1f, gAbs);
+        var maxSteps = Mathf.Clamp(Mathf.CeilToInt((flight + 1.5f) / Dt), 60, MaxSteps);
+
+        for (var step = 0; step < maxSteps; step++)
         {
             // ── 水平驱动（Body.FixedUpdate:2557-2564）──
             // v5.3: 接近目标水平位置后停止推进并主动减速——模拟执行层到点时的
