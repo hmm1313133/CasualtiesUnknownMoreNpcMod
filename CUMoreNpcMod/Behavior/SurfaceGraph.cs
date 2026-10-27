@@ -16,9 +16,13 @@ internal sealed class Span
     public bool HasCrouch;      // 段内含蹲姿格
     internal readonly Dictionary<int, List<Maneuver>> Edges = new(); // 按能力档缓存
 
+    public readonly int YMin, YMax;
+
     public Span(int xMin, short[] heights, int cx, int cy)
     {
         XMin = xMin; XMax = xMin + heights.Length - 1; _h = heights; Cx = cx; Cy = cy;
+        YMin = YMax = heights[0];
+        foreach (var h in heights) { if (h < YMin) YMin = h; if (h > YMax) YMax = h; }
     }
 
     public int Width => _h.Length;
@@ -71,7 +75,10 @@ internal sealed class Maneuver
     public int GrabFrame = -1, ReleaseFrame = -1, RopeId;
     public int CorrectFromFrame;       // 此帧之后允许闭环纠偏（蹬墙/绳上阶段不纠偏）
     public float LandX;
-    public float Duration, Cost, FallDamage, Stamina;
+    /// <summary>Cost 不含落地伤害；伤害按 Impact 与 NPC 当前伤情在搜索时计算（FallRisk）。</summary>
+    public float Duration, Cost, Stamina;
+    /// <summary>落地冲击比 |vy| / body.jumpSpeed。</summary>
+    public float Impact;
     public int Bucket;
 
     public float LaunchCenter => (LaunchXMin + LaunchXMax) * 0.5f;
@@ -247,6 +254,21 @@ internal static class SurfaceGraph
         var c = GetChunk(x >> WorldGrid.ChunkShift, y >> WorldGrid.ChunkShift);
         int v = c.Map[(x & (CS - 1)) * CS + (y & (CS - 1))];
         return v > 0 ? c.All[v - 1] : null;
+    }
+
+    /// <summary>收集与格矩形 [x0,x1]×[y0,y1]（站立格坐标）相交的地面段（会按需构建区块）。</summary>
+    public static void CollectSpans(int x0, int x1, int y0, int y1, List<Span> result)
+    {
+        result.Clear();
+        if (!WorldGrid.Ready) return;
+        x0 = Mathf.Max(0, x0); y0 = Mathf.Max(0, y0);
+        x1 = Mathf.Min(WorldGrid.Width - 1, x1); y1 = Mathf.Min(WorldGrid.Height - 1, y1);
+        if (x0 > x1 || y0 > y1) return;
+        for (int cx = x0 >> WorldGrid.ChunkShift; cx <= x1 >> WorldGrid.ChunkShift; cx++)
+        for (int cy = y0 >> WorldGrid.ChunkShift; cy <= y1 >> WorldGrid.ChunkShift; cy++)
+            foreach (var s in GetChunk(cx, cy).All)
+                if (s.XMax >= x0 && s.XMin <= x1 && s.YMax >= y0 && s.YMin <= y1)
+                    result.Add(s);
     }
 
     /// <summary>身体中心 → 所站地面段（碰撞盒宽 1.6，允许邻列与 ±1 台阶过渡）。</summary>

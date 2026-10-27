@@ -19,7 +19,10 @@ public sealed class NpcSelfTreatment
     private const float InfusionDoseMl = 80f;
     private const float InfusionBloodThreshold = 35f;
 
+    private const float NoSupplyRetry = 2f;
+
     private readonly Body _body;
+    private readonly Behavior.NpcInventoryCache _inventory;
     private float _channel = -1f;
     private float _cooldown;
     private TaskKind _task;
@@ -27,9 +30,70 @@ public sealed class NpcSelfTreatment
     private Item? _item;
     private WaterContainerItem? _fluid;
 
-    public NpcSelfTreatment(Body body)
+    public NpcSelfTreatment(Body body, Behavior.NpcInventoryCache inventory)
     {
         _body = body;
+        _inventory = inventory;
+    }
+
+    /// <summary>是否正在施放。</summary>
+    public bool IsChanneling => _channel >= 0f;
+
+    /// <summary>冷却递减（行为层每帧无条件调用，B13）。</summary>
+    public void TickCooldown(float dt)
+    {
+        if (_cooldown > 0f) _cooldown -= dt;
+    }
+
+    /// <summary>
+    /// 是否值得尝试开始自疗（无副作用、不扫描背包）：冷却就绪、无威胁、权威端、存在可处理的伤情。
+    /// 物资是否齐备由 <see cref="TryBegin"/> 判定（缺物资时进入 2s 重试冷却，避免每帧查询）。
+    /// </summary>
+    public bool CanAttempt(bool hasActiveThreat)
+    {
+        if (IsChanneling || _cooldown > 0f || hasActiveThreat || !_body.alive || !NpcKrokMpCompat.IsSpawnAuthority())
+            return false;
+        if (_body.bloodVolume < InfusionBloodThreshold) return true;
+        var limbs = _body.limbs;
+        if (limbs == null) return false;
+        foreach (var limb in limbs)
+        {
+            if (limb == null || limb.dismembered) continue;
+            if (limb.bleedAmount >= MinBleed) return true;
+            if (limb.broken && !limb.isHead && !limb.isVital && !limb.splinted) return true;
+            if (limb.infected && limb.disinfectionTime <= 0f) return true;
+        }
+        return false;
+    }
+
+    /// <summary>选择伤情与物资并开始施放；物资不足返回 false 并进入短重试冷却。</summary>
+    public bool TryBegin()
+    {
+        if (IsChanneling) return true;
+        if (TrySelectTask())
+        {
+            _body.moveDir = Vector2.zero;
+            return true;
+        }
+        _cooldown = Mathf.Max(_cooldown, NoSupplyRetry);
+        return false;
+    }
+
+    /// <summary>推进施放：Running = 进行中；Succeeded = 本帧完成；Failed = 被威胁/伤情失效中断。</summary>
+    public Behavior.Arbiter.TaskStatus TickChannel(float dt, bool hasActiveThreat)
+    {
+        if (!IsChanneling) return Behavior.Arbiter.TaskStatus.Failed;
+        if (!_body.alive || hasActiveThreat || !IsTaskStillValid())
+        {
+            Cancel(InterruptedCooldown);
+            return Behavior.Arbiter.TaskStatus.Failed;
+        }
+
+        _body.moveDir = Vector2.zero;
+        _channel -= dt;
+        if (_channel > 0f) return Behavior.Arbiter.TaskStatus.Running;
+        Complete();
+        return Behavior.Arbiter.TaskStatus.Succeeded;
     }
 
     public void OnHit()
@@ -38,35 +102,19 @@ public sealed class NpcSelfTreatment
             Cancel(InterruptedCooldown);
     }
 
-    /// <summary>返回 true 表示本帧由自疗接管移动和行为。</summary>
+    /// <summary>被更高优先级任务抢占时中断进行中的施放（与受击同样进入中断冷却）。</summary>
+    public void Interrupt()
+    {
+        if (_channel >= 0f)
+            Cancel(InterruptedCooldown);
+    }
+
+    /// <summary>旧链路入口：返回 true 表示本帧由自疗接管移动和行为（冷却由 TickCooldown 单独递减）。</summary>
     public bool Tick(float dt, bool hasActiveThreat)
     {
-        if (_cooldown > 0f)
-            _cooldown -= dt;
-
-        if (_channel >= 0f)
-        {
-            if (!_body.alive || hasActiveThreat || !IsTaskStillValid())
-            {
-                Cancel(InterruptedCooldown);
-                return false;
-            }
-
-            _body.moveDir = Vector2.zero;
-            _channel -= dt;
-            if (_channel <= 0f)
-                Complete();
-            return true;
-        }
-
-        if (_cooldown > 0f || hasActiveThreat || !_body.alive || !NpcKrokMpCompat.IsSpawnAuthority())
-            return false;
-
-        if (!TrySelectTask())
-            return false;
-
-        _body.moveDir = Vector2.zero;
-        return true;
+        if (IsChanneling)
+            return TickChannel(dt, hasActiveThreat) != Behavior.Arbiter.TaskStatus.Failed;
+        return CanAttempt(hasActiveThreat) && TryBegin();
     }
 
     private bool TrySelectTask()
@@ -121,7 +169,7 @@ public sealed class NpcSelfTreatment
 
         if (infectedLimb != null)
         {
-            var disinfectant = FindFluid("disinfectant", DisinfectDoseMl);
+            var disinfectant = FindDisinfectant();
             if (disinfectant != null)
                 return Start(TaskKind.Disinfect, infectedLimb, disinfectant.GetComponent<Item>(), disinfectant, ChannelTime);
         }
@@ -204,7 +252,10 @@ public sealed class NpcSelfTreatment
         }
 
         if (applied)
+        {
             NpcKrokMpCompat.QueueBodyHealthSync(_body);
+            _inventory.MarkDirty();
+        }
         Cancel(RetryCooldown);
     }
 
@@ -245,45 +296,14 @@ public sealed class NpcSelfTreatment
         return true;
     }
 
-    private Item? FindBandage()
-    {
-        foreach (var item in _body.GetAllItemsThorough())
-            if (item != null && item.id == "bandage" && item.condition > 0f)
-                return item;
-        return null;
-    }
+    // 物资查询走共享背包缓存（1s 节流 + 消耗后置脏），不再每次调用 GetAllItemsThorough
+    private Item? FindBandage() => _inventory.Bandage;
 
-    private Item? FindSplint()
-    {
-        foreach (var item in _body.GetAllItemsThorough())
-            if (item != null && item.condition > 0f &&
-                (item.id == "splint" || item.id == "carcasssplint"))
-                return item;
-        return null;
-    }
+    private Item? FindSplint() => _inventory.Splint;
 
-    private WaterContainerItem? FindFluid(string liquidId, float minimumMl)
-    {
-        foreach (var item in _body.GetAllItemsThorough())
-        {
-            var fluid = item?.GetComponent<WaterContainerItem>();
-            if (fluid != null && fluid.stack != null && fluid.stack.Count == 1 &&
-                fluid.stack[0].liquidId == liquidId && fluid.AmountOf(liquidId) >= minimumMl)
-                return fluid;
-        }
-        return null;
-    }
+    private WaterContainerItem? FindDisinfectant() => _inventory.Disinfectant;
 
-    private WaterContainerItem? FindInfusion()
-    {
-        foreach (var item in _body.GetAllItemsThorough())
-        {
-            var fluid = item?.GetComponent<WaterContainerItem>();
-            if (fluid != null && fluid.stack != null && fluid.stack.Count == 1 && HasInfusionDose(fluid))
-                return fluid;
-        }
-        return null;
-    }
+    private WaterContainerItem? FindInfusion() => _inventory.Infusion;
 
     private static bool HasInfusionDose(WaterContainerItem fluid) =>
         fluid.AmountOf("saline") >= InfusionDoseMl ||

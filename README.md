@@ -2,9 +2,42 @@
 
 为《Casualties: Unknown Demo》添加更多 NPC 的 BepInEx 模组。NPC 使用游戏原生角色系统（克隆 Experiment 对象），具备完整的肢体物理、动画、血液循环、战斗与智能寻路。
 
-**版本：v0.9.0** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
+**版本：v0.10.0** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
 
 ## 更新日志
+
+### v0.10.0 - 行为层重构：意图单出口与任务仲裁器
+
+**新增**
+
+- **意图单出口 (NpcIntent)**：行为层不再直接写 `Body.moveDir`/`targetLookPos`，只提交移动/朝向/蹲姿意图，由 `NpcBehaviorBase.Apply` 在 Tick 末尾统一写入；朝向改为优先级通道（Ambient < Task < Combat），同帧多个分支不再互相覆盖
+- **任务仲裁器 (NpcTaskArbiter)**：行为决策从"固定优先级 if 链"改为任务竞标
+  - 每个任务声明档位 `band` 与护盾档位 `shieldBand`：低档任务永远抢不动高档任务，护盾内的当前任务只被"更高档且 ≥ 护盾"的任务打断
+  - 同档滞回：挑战者需超过当前任务分数 25%，且当前任务已运行 ≥0.5s 才切换，消除来回抖
+  - 生命周期 `Score → Enter → Tick → Exit`，退出原因区分成功/失败/被抢占/超时/外部取消/重置
+  - 超时 + 重试延迟、切换环形日志（`npcai log` 查看）
+- **集中冷却表 (CooldownTable)**：冷却/限时统一登记、每帧无条件递减，支持"取较大值"与清零，替代散落在分支内的计时器
+- **感知层 (Perception)**：`NpcBlackboard` 统一只读视图、`ThreatBook` 威胁表（受击攻击者 / 主人受击 / 可见敌对 NPC / 动物，带权重、记忆与视线校验）、`NpcInventoryCache` 背包缓存、`CompanionOwnerView` 归属者视角
+- **伤害事件桥接**：原生伤害结算后按伤害快照差分计算严重度（皮肤 / 肌肉 / 出血 / 失血 / 脑损伤 / 内出血），分发给行为层；玩家受伤会通知其伙伴，动物攻击同样记账到威胁表
+- **突击者任务集**：投降(100) / 撤退(90) / 交战(70) / 动物(60) / 搜索(50) / 自疗(30) / 游荡(10)
+- **伙伴任务集**：紧急救援(90) / 止血(90) / 自残干预(85) / 自卫(70) / 自疗(65) / 崩溃(60) / 护理(50) / 拥抱·安慰(40) / 分享药品 / 守夜(30) / 命令(10)
+- **寻路输入序列规划器**：`WorldGrid`（直读 `worldBlocks` 的 64×64 区块缓存 + 动态障碍叠加）、`SurfaceGraph`（地面段图）、`ManeuverGen`（按离散输入原语前向仿真生成机动边，含起跳窗口与速度容差）、`SurfacePlanner`（段图 A\*，跨帧增量推进）、`PlanExecutor`（逐帧回放输入脚本 + 闭环纠偏 + 落地恢复）、`SurfaceNavigator`（入口，处理不了时回落旧反应式管线）
+- **配置**：`Behavior > TaskArbiter`、`Behavior > RaiderTargetCompanions`、`Behavior > RaiderCompanionTargetWeight`、`Pathfinding > InputSequencePlanner`
+- **控制台**：`npcai [status|log [n]|arbiter on|off|config]`
+
+**改进**
+
+- **伙伴代码拆分**：`CompanionBehavior` 按职责拆为 partial（核心 / 情绪 / 物品）+ `CompanionMedical` + `CompanionTask` + 独立任务类，不再是单个超长方法
+- **伙伴自卫**：目标取威胁表中得分最高的可见威胁，交战距离取"到伙伴 / 到主人"的较小值（靠近主人的目标一定处理）；血量 <30% 或无枪遇长老刺背时撤到主人身后
+- **突击者目标选择**：可把伙伴当作目标（默认开启，权重 0.8），被打会记住攻击者并还击
+- **联机**：威胁判定不再读本地玩家 `PlayerCamera.main`，改用归属者 Body，远端主人的伙伴不再误判敌人
+- **寻路可靠性**：同高 1-4 格缺口补 Jump / CrouchJump 边；仿真步数按 `2*vy/g` 动态给足；玩家足迹坐标统一为脚下可站立格；传送补方向性多段路径校验与真实到达标记；禁边按 Body 实例隔离并在 30s 无复发后衰减；`PathStep` 带真实起止格、墙侧/墙距、绳索实例；墙链 / 悬空换乘 / 绳侧出口补空气通道校验；BFS 上限 2000→6000 且长距离失败换第二个 relay；修 `CanFallLandSafely` 坐标口径
+
+**修复**
+
+- Mindwipe 后崩溃阶段未归零，伙伴苏醒后永久蜷缩原地
+- 自疗冷却只在分支执行到才递减（战斗中永不冷却）
+- 感知补充"最近存活玩家"与可见玩家 / 敌对 NPC 列表，威胁表不再各自扫世界
 
 ### v0.9.0 - 寻路 v3：动作契约、绳操作与玩家足迹学习
 
@@ -118,19 +151,25 @@
 - **战术撤退**：血量低于 25% 时按地下深度概率逃跑（深层 35% / 浅层 70%），弹尽劣势也会撤离
 - **投降机制**：血量低于 20% 时有概率投降（丢武器进入待机），玩家走近 6 格可按 E 搜身
 - **动物反击**：感知到敌对动物进入射程时自动开火
+- **威胁表目标选择**：优先处理刚打自己的目标；可把伙伴也列为目标（`Behavior > RaiderTargetCompanions`，权重可调）
 
 ### 同伴 (Companion)
 
 - **命令菜单**：悬停 NPC 按 E 打开命令菜单（跟随/待命/集合/急救/给予物品/喂食/拥抱/安慰/解脱/取名）
 - **战场急救**：检测到玩家失血/疼痛/昏迷时自动接近施放（2.5s 引导），消耗绷带止血镇痛，扩展夹板/消毒任务
 - **追赶传送**：距离 20-45 格冲刺追赶（×1.6 速度），超过 45 格且离屏时安全传送至玩家附近
-- **自卫战斗**：感知到威胁时近战交战（12 格限），血量低于 30% 撤至玩家身后
+- **自卫战斗**：威胁表取最高分可见威胁，交战距离取"到伙伴 / 到主人"的较小值（持枪取射程），血量低于 30% 或无枪遇长老刺背时撤至玩家身后
+- **任务仲裁**：急救 / 救援 / 自卫 / 自疗 / 情绪崩溃 / 社交 / 守夜 / 命令按档位竞争，高优先级动作不再被固定分支顺序挡住
 - **情感系统**：双量情绪模型（Mood/Trauma），陪伴光环/孤独/崩溃进程驱动行为变化；主动安慰玩家、拥抱互动、自残干预；绝望时可"解脱"（Mindwipe，永久麻木）
 - **好感度系统**：急救成功/喂食/拥抱积累好感度，解锁深情遗言、深夜交心等台词
 - **自定义命名**：给伙伴取专属名字，跨层持久化不丢失
 
-### 寻路系统 (v3 架构)
+### 寻路系统 (v3.2 架构)
 
+- **SurfaceNavigator**：输入序列规划管线（默认管线），规划一段逐帧输入脚本交给执行层回放；无法处理时回落旧反应式管线
+- **WorldGrid**：规划层唯一地形源（直读 `worldBlocks` 的 64×64 区块缓存 + 动态障碍叠加 + 液体实时查询）
+- **SurfaceGraph / ManeuverGen**：地面段图 + 用离散输入原语（Jump / WalkOff / WallChain / Rope）前向仿真生成带脚本的机动边
+- **SurfacePlanner / PlanExecutor**：段图 A\*（跨帧增量）→ 逐帧回放 + 闭环纠偏 + 空中恢复 + 落地换段重规划
 - **NpcMotor**：按"计划动作"执行的运动层，统一处理障碍跳/跨隙跳/蹲跳（CrouchJump）/蹬墙攀爬/助跑跳墙（JumpWallClimb）/空中抓绳/坠落保护/自动蹲下
 - **NpcPathfinder**：A\* 路点图寻路引擎（节点 = block + 姿态，边 = 动作原语），TerrainBitmap 固体缓存 + 空间网格建边 + LRU 路径缓存 + 失败负缓存
 - **NpcTraversalSim**：统一物理仿真器，用与原生 Body 同口径的物理语义校验跳跃/落差可达性
@@ -167,18 +206,41 @@ CUMoreNpcMod/
 │   ├── NpcSpawnManager.cs        # 生成管理器（世界生成注入、运行时补充、场景生命周期）
 │   └── NpcCommandMenu.cs         # 命令菜单（E 键交互、OnGUI 自绘）
 ├── Behavior/                     # 行为系统
-│   ├── NpcBehaviorBase.cs        # FSM 基类（模板化 TickState + 寻路 + 感知 + 战斗 + 对话）
+│   ├── NpcBehaviorBase.cs        # 行为基类（意图单出口 Apply + 感知/威胁表/冷却 + 任务仲裁分发 + 旧 FSM 回退）
+│   ├── NpcIntent.cs              # 意图单出口（Move 持久 / Look 优先级 / Crouch 逐帧）
 │   ├── NpcBehaviorFactory.cs     # 行为工厂（注册表模式，支持外部 Mod 注册自定义行为）
 │   ├── NpcTarget.cs              # 统一目标抽象（ITarget: 玩家/NPC/动物 + 阵营警报广播）
+│   ├── Arbiter/                  # 任务仲裁器
+│   │   ├── NpcTask.cs            # 任务基类（Score/Enter/Tick/Exit + 档位 + 护盾 + 超时）
+│   │   ├── NpcTaskArbiter.cs     # 仲裁循环（档位降序 + 同档滞回 + 抢占退出 + 切换日志）
+│   │   └── CooldownTable.cs      # 集中冷却表（每帧无条件递减）
+│   ├── Perception/               # 感知层
+│   │   ├── NpcBlackboard.cs      # 行为统一只读视图（Senses/Combat/Threats/Inventory）
+│   │   ├── ThreatBook.cs         # 威胁表（受击/护主/可见敌对 NPC/动物 + 权重与记忆）
+│   │   ├── NpcDamageEvent.cs     # 伤害事件（攻击者/动物/来源/严重度）
+│   │   ├── NpcInventoryCache.cs  # 背包缓存（按需失效）
+│   │   └── CompanionOwnerView.cs # 伙伴归属者视角（联机按主人 Body 判定）
+│   ├── SurfaceNavigator.cs       # 输入序列规划入口（规划 + 回放，Unavailable 回落旧管线）
+│   ├── WorldGrid.cs              # 区块地形缓存（直读 worldBlocks + 动态障碍）
+│   ├── SurfaceGraph.cs           # 地面段图（Span 采样与邻接）
+│   ├── SurfacePlanner.cs         # 段图 A*（跨帧增量 + Partial 最近可达段）
+│   ├── ManeuverGen.cs            # 机动边生成（输入原语前向仿真 + 起跳窗口）
+│   ├── PlanExecutor.cs           # 输入脚本回放（Approach/Replay/Recover/Land）
 │   ├── NpcMotor.cs               # 运动层（按计划动作执行：障碍跳/蹲跳/蹬墙/助跑跳墙/抓绳/坠落保护/自动蹲下）
 │   ├── NpcPathfinder.cs          # A* 寻路引擎（动作原语边）+ 路径跟随 + RegionGraph 区域连通性分析
 │   ├── NpcTraversalSim.cs        # 统一寻路物理仿真器（可达性与执行层同口径）
 │   ├── PlayerTrailRecorder.cs    # 玩家足迹采集（离地 → 落地 段）
 │   ├── PlayerTrailRegistry.cs    # 玩家足迹经验边注册表（注入建图 / 失败淘汰）
-│   ├── NpcSenses.cs              # 感知系统（玩家/动物扫描 + LOS + 记忆 + 战斗处理器）
+│   ├── NpcSenses.cs              # 感知系统（玩家/动物/敌对 NPC 扫描 + LOS + 记忆 + 战斗处理器）
 │   ├── NpcCatchUp.cs             # 同伴追赶/离屏传送
-│   ├── RaiderBehavior.cs         # 突击者（持枪战斗/换弹/投降/撤退/动物反击）
-│   ├── CompanionBehavior.cs      # 同伴（命令/急救/喂食/追赶/自卫/情感/拥抱/自残干预/Mindwipe）
+│   ├── RaiderBehavior.cs         # 突击者（任务集：投降/撤退/交战/动物/搜索/自疗/游荡）
+│   ├── CompanionBehavior.cs      # 同伴核心（命令/追赶/装备/任务集注册）
+│   ├── Companion/                # 同伴任务与子系统
+│   │   ├── CompanionBehavior.Emotion.cs  # 情绪行为分支
+│   │   ├── CompanionBehavior.Items.cs    # 物品/喂食/分享药品
+│   │   ├── CompanionMedical.cs           # 医疗动作（绷带/夹板/消毒/输液）
+│   │   ├── CompanionTask.cs              # 任务基类 + 档位定义
+│   │   └── Tasks/                        # 救援/止血/干预/自卫/自疗/崩溃/护理/拥抱/守夜/命令
 │   ├── CompanionEmotion.cs       # 伙伴情绪模型（Mood/Trauma 双量 + 崩溃进程）
 │   ├── CompanionMindwipe.cs      # Mindwipe（解脱）流程驱动器
 │   ├── PatrolBehavior.cs         # 巡逻行为
@@ -217,21 +279,34 @@ CUMoreNpcMod/
 3. **血液循环**：放行原生 `HandleBody`/`HandleCirculation`，NPC 享受原生的失血/疼痛/休克/意识/Ragdoll 系统
 4. **装备分配**：`NpcEquipment` 按行为类型从装备池按权重随机分配（攀爬爪保证至少装备），通过原生 `WearWearable`/`PickUpItem` 装备
 5. **皮肤替换**：`NpcAppearance` 为白名单渲染器挂载 `NpcSkinReplacer`，惰性复制被替换原版 sprite 的 ppu + 归一化 pivot，不依赖 Resources 模板
-6. **AI 驱动**：通过 `NpcMotor.SetDestination` + `Body.moveDir` + `Body.targetLookPos` 控制移动和朝向，由游戏原生 `Body.Update()` 处理物理和动画
+6. **AI 驱动**：行为层只提交 `NpcIntent`（移动 / 朝向 / 蹲姿），由基类 `Apply` 统一写入 `Body.moveDir` / `Body.targetLookPos`；移动执行走 `SurfaceNavigator`（输入序列规划）或 `NpcMotor`（反应式），物理与动画仍由原生 `Body.Update()` 处理
 
-### 寻路 v3 架构
+### 寻路 v3.2 架构
 
-规划层与执行层通过"动作原语"建立显式契约：A\* 的每条边都是一个动作（Walk / Jump / CrouchJump / WallClimb / JumpWallClimb / Drop / Climb / Bounce），运动层按当前计划动作执行，不再只按目标点临场发挥。
+两层规划并存：默认走"输入序列"管线（仿真生成的机动边 + 逐帧输入脚本回放），"动作契约"路点图仍作为回落管线与区域可达性判定使用。
 
 | 层级 | 组件 | 职责 |
 |------|------|------|
+| 数据 | `WorldGrid` | 地形唯一数据源：64×64 区块缓存（直读 `worldBlocks`）+ 动态障碍叠加 + 液体实时查询 |
 | L0 | 原生 `Body` | 唯一真实运动入口：`Jump()` / `moveDir` / `climbingclaws` 连蹬 |
-| L1 | `NpcMotor` | 按 PlannedAction 执行：障碍跳/跨隙跳/蹲跳/蹬墙/助跑跳墙/空中抓绳/坠落保护/自动蹲下/无进展抑制 |
-| L2 | `NpcPathfinder`（`WaypointGraph`） | A\* 路点图：节点 = block + 姿态，边 = 动作原语；TerrainBitmap + 空间网格建边 + LRU 缓存 + 失败负缓存；建边用 `NpcTraversalSim` 做物理仿真校验 |
-| L2' | `NpcTraversalSim` | 与 Body 同口径的逐帧物理仿真（重力/驱动力/碰撞盒扫掠/台阶抬升），统一"规划可达性"与"执行能力" |
-| L2'' | `PlayerTrailRegistry` | 玩家足迹经验边：采集玩家实测路线注入图中，失败 3 次自动淘汰 |
-| L3 | `RegionGraph` | 32×32 区域 flood fill（2 列宽 × 3 格高身体截面感知）+ portal 配对 + BFS 可达性判定 |
-| L4 | `NpcPathFollower` | 动作链推进与完成判定 + 直扑优先 + 双向驻留 + 失败边禁用 + 不可达协议（锚定守望 + 定期复查） |
+| L1 | `PlanExecutor` / `NpcMotor` | 执行层：前者逐帧回放脚本（Approach / Replay / 纠偏 / 空中恢复 / 落地换段），后者按 PlannedAction 执行反应式动作 |
+| L2 | `SurfacePlanner` / `ManeuverGen` | 规划层：段图 A\*（跨帧增量、Partial 返回最近可达段）+ 离散输入原语（Jump / WalkOff / WallChain / Rope）前向仿真生成带脚本的机动边 |
+| L2' | `NpcPathfinder`（`WaypointGraph`） | 动作契约路点图：节点 = block + 姿态，边 = 动作原语；LRU 缓存 + 失败负缓存（回落管线） |
+| L2'' | `NpcTraversalSim` | 与 Body 同口径的逐帧物理仿真（重力 / 驱动力 / 碰撞盒扫掠 / 台阶抬升），统一"规划可达性"与"执行能力" |
+| L2''' | `PlayerTrailRegistry` | 玩家足迹经验边：采集玩家实测路线注入图中，失败 3 次自动淘汰 |
+| L3 | `SurfaceGraph` / `RegionGraph` | 地面段图（站立段采样与邻接）/ 32×32 区域 flood fill（2 列宽 × 3 格高身体截面感知）+ portal 配对 + BFS 可达性判定 |
+| L4 | `SurfaceNavigator` / `NpcPathFollower` | 导航入口：搜索与执行状态机、失败计数移交不可达协议；动作链推进 + 直扑优先 + 双向驻留 + 锚定守望（定期复查） |
+
+### 行为层架构 (v0.10 任务仲裁)
+
+| 层级 | 组件 | 职责 |
+|------|------|------|
+| 感知 | `NpcSenses` + `ThreatBook` + `NpcInventoryCache` | 每帧刷新可见玩家 / 最近存活玩家，0.25s 节流扫描动物与敌对 NPC；威胁表按"受击 / 护主 / 可见"生成带权重与记忆的威胁条目 |
+| 黑板 | `NpcBlackboard` | 行为只读视图（Senses / Combat / Threats / Inventory），任务不再各自扫世界 |
+| 决策 | `NpcTaskArbiter` + `NpcTask` | 任务按档位竞标：`Score → Enter → Tick → Exit`；护盾防低档抢占，同档 1.25× 分数 + 0.5s 驻留防抖，超时 / 重试延迟 / 环形切换日志 |
+| 任务 | Raider / Companion 任务集 | 每个任务只负责一种意图（交战 / 急救 / 崩溃 / 拥抱 / 守夜 …），进入与退出各自清理运行态 |
+| 输出 | `NpcIntent` + `Apply` | 移动（持久）/ 朝向（优先级 Ambient < Task < Combat）/ 蹲姿（逐帧）在 Tick 末尾一次性写入 Body |
+| 回退 | 旧优先级链 / FSM | `Behavior > TaskArbiter` 关闭时，同一组任务按旧固定顺序驱动，Patrol / Guard / Wander / Defensive 仍走原 FSM |
 
 ### 伤害与死亡
 
@@ -276,6 +351,11 @@ NPC 复用原生血液循环系统，完整的伤害链：
 | `Distribution > MaxConcurrentNpcs` | `20` | 同时存在于世界中的最大 NPC 数量 |
 | `Distribution > Seed` | `0` | 确定性随机种子（0=运行时随机） |
 | `Debug > LogGeneratedPlans` | `true` | 启动时是否在日志中输出生成计划 |
+| `Debug > VerboseNpcLogs` | `false` | 详细诊断日志（寻路/蹬墙/传送/威胁决策，F10 切换） |
+| `Pathfinding > InputSequencePlanner` | `true` | 输入序列规划管线（关闭回退旧反应式 `NpcMotor` 管线，`npcnav on/off` 可临时切换） |
+| `Behavior > TaskArbiter` | `true` | 任务仲裁器（关闭回退旧优先级链/FSM，`npcai arbiter on/off` 可临时切换） |
+| `Behavior > RaiderTargetCompanions` | `true` | 突击者是否把伙伴当攻击目标 |
+| `Behavior > RaiderCompanionTargetWeight` | `0.8` | 伙伴作为目标时相对玩家的权重（0-2） |
 
 ### NPC 属性调参
 
@@ -330,6 +410,8 @@ dotnet build CUMoreNpcMod/CUMoreNpcMod.csproj
 | `npcspawn [type] [count] [position]` | 生成指定类型 NPC（无参列出类型，position 支持 cursor/player/random/#,#） |
 | `npcremove [type\|all] [count]` | 删除指定类型 NPC（按离玩家距离从近到远） |
 | `npclist` | 列出当前活动 NPC（类型/血量/坐标/存活） |
+| `npcnav [stats\|on\|off\|clear]` | 输入序列规划器开关与统计（规划/命中/部分/无路/预算，默认 stats） |
+| `npcai [status\|log [n]\|arbiter on\|off\|config]` | 最近 NPC 的任务仲裁状态、切换日志（默认 8 条）、仲裁器开关/统计 |
 | `npcemotion <sub> [args]` | 伙伴情绪调试：`mood <val>` / `trauma <val>` / `affection <val>` / `trigger <comfort\|hug\|crisis\|despair\|intervene\|mindwipe>` |
 
 ## API 扩展

@@ -52,6 +52,8 @@ internal sealed class PlanExecutor
     private float _stepTimer, _blockedTimer, _committedTime, _noLandingTimer;
 
     public string LastEvent { get; private set; } = "";
+    public float RiskTolerance = 1f;
+    private Vector2 _launchOffset; // 实际起跳点相对脚本轨迹起点的偏移（窗口内任意点起跳都合法）
 
     public PlanExecutor(Body body) { _body = body; }
 
@@ -301,7 +303,9 @@ internal sealed class PlanExecutor
         _lastIdx = 0;
         _waitStartRaw = -1;
         _lastJumpFrame = lastJump;
-        DebugTools.NpcDbg.Log($"[PlanExec] {_body.name} replay {m}");
+        var rb = _body.rb;
+        _launchOffset = m.Trajectory.Length > 0 && rb != null ? rb.position - m.Trajectory[0] : Vector2.zero;
+        DebugTools.NpcDbg.Log($"[PlanExec] {_body.name} replay {m} offset={_launchOffset}");
     }
 
     // ───────────────────────── Replay / Correct / Land ─────────────────────────
@@ -380,7 +384,8 @@ internal sealed class PlanExecutor
             float x = inp.X;
             if (!onRope && m.Trajectory.Length > 0)
             {
-                var exp = m.Trajectory[Mathf.Min(i, m.Trajectory.Length - 1)];
+                // 窗口内偏离采样点起跳时，开环回放的轨迹整体平移（ComputeWindow 已验证平移后仍落在 To 上）
+                var exp = m.Trajectory[Mathf.Min(i, m.Trajectory.Length - 1)] + _launchOffset;
                 var err = exp - pos;
                 if (i >= m.CorrectFromFrame)
                 {
@@ -469,11 +474,10 @@ internal sealed class PlanExecutor
 
         Maneuver? best = null;
         float bestScore = float.MaxValue;
-        for (sbyte hx = -1; hx <= 1; hx++)
-        for (int wj = 0; wj < (canWall ? 2 : 1); wj++)
+        var risk = NpcTraversalSim.FallRisk.FromBody(_body, RiskTolerance);
+        void Consider(Maneuver? c)
         {
-            var c = ManeuverGen.RecoverCandidate(st, hx, wj == 1, in p, plan.Bucket);
-            if (c == null) continue;
+            if (c == null) return;
             float score = c.To.SameAs(want) ? 0f : 5f + Vector2.Distance(c.To.BodyCenterAt(c.LandX), wantPos) * 0.5f;
             for (int j = _idx; j < plan.Steps.Count; j++)
             {
@@ -481,9 +485,23 @@ internal sealed class PlanExecutor
                 else if (c.To.SameAs(plan.Steps[j].From)) score = Mathf.Min(score, j > _idx ? 1f : 2f);
             }
             if (c.To.SameAs(plan.Goal)) score = Mathf.Min(score, 0.5f);
-            score += c.FallDamage * 2f + c.Duration * 0.2f;
+            // 已经在空中：超限落差也只能接受，但强烈偏好更轻的落点
+            score += risk.Cost(c.Impact) + (risk.Allowed(c.Impact) ? 0f : 60f) + c.Duration * 0.2f;
             if (score < bestScore) { bestScore = score; best = c; }
         }
+
+        // 定向转向：瞄准原落点 / 后续步骤的落点（与边生成同一控制律）
+        Consider(ManeuverGen.RecoverSteer(st, wantPos.x, wantPos.y, in p, plan.Bucket));
+        for (int j = _idx + 1; j < Mathf.Min(plan.Steps.Count, _idx + 3); j++)
+        {
+            var sj = plan.Steps[j];
+            var tp = sj.From.BodyCenterAt(sj.From.ClampWorldX(sj.LaunchCenter));
+            Consider(ManeuverGen.RecoverSteer(st, tp.x, tp.y, in p, plan.Bucket));
+        }
+        // 固定方向（兜底；含首帧蹬墙）
+        for (sbyte hx = -1; hx <= 1; hx++)
+        for (int wj = 0; wj < (canWall ? 2 : 1); wj++)
+            Consider(ManeuverGen.RecoverCandidate(st, hx, wj == 1, in p, plan.Bucket));
 
         if (best == null)
         {

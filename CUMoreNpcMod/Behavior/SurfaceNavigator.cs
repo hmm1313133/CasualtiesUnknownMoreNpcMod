@@ -55,6 +55,13 @@ internal sealed class SurfaceNavigator
     public bool HasPlan => _exec.HasPlan;
     public PlanExecutor Executor => _exec;
 
+    /// <summary>落地受伤容忍度（行为层每帧设置；1=默认）。</summary>
+    public float RiskTolerance
+    {
+        get => _exec.RiskTolerance;
+        set => _exec.RiskTolerance = value;
+    }
+
     public void Clear()
     {
         _exec.Clear();
@@ -98,7 +105,7 @@ internal sealed class SurfaceNavigator
 
             if (_body.grounded || _body.timeSinceGrounded <= 0.2f)
             {
-                var r = _planner.Plan(_body, pos, target, out var plan);
+                var r = _planner.Plan(_body, pos, target, out var plan, RiskTolerance);
                 switch (r)
                 {
                     case PlanResult.Budget:

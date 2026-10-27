@@ -1,4 +1,4 @@
-Version: 0.9.0.0
+Version: 0.10.0.0
 Author: hmm1313133
 Mod GUID: com.cu.morenpcmod
 
@@ -8,7 +8,7 @@ Mod GUID: com.cu.morenpcmod
 
   /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\
 
-   This is an EARLY PREVIEW release (v0.9.0.0).
+   This is an EARLY PREVIEW release (v0.10.0.0).
 
    - It is a work-in-progress build, NOT a finished product.
    - You WILL encounter bugs, glitches, and rough edges.
@@ -71,6 +71,9 @@ Armed enemies that spawn in the world and hunt you down.
 - **Animal combat**: Proactively hunts hostile animals (Wall Biters, Sand
   Stalkers, Elder Thornbacks) at any range; other animals are engaged on
   proximity or retaliation. Keeps priority on visible players during combat.
+- **Threat memory**: Remembers who has hit them (players, Companions, animals)
+  and retaliates. Companions are valid targets too - toggleable via
+  Behavior/RaiderTargetCompanions, with a configurable relative weight.
 
 ------------------------------------------------------------
 COMPANION (Friendly)
@@ -90,8 +93,10 @@ A friendly NPC that follows you and watches your back.
   own wounds - bandaging bleeding, splinting fractures, disinfecting
   infections, and saline infusion for blood loss. Uses items from their
   inventory. Interrupted immediately if attacked.
-- **Self-defense**: Engages threats in melee range, or at range (18 tiles)
-  if equipped with a gun. Falls back behind you when badly hurt.
+- **Self-defense**: Picks the highest-scoring visible threat from its threat
+  table and engages in melee range, or at range (18 tiles) if equipped with a
+  gun. Engagement distance is measured to both the Companion and its owner, so
+  anything closing on you gets handled; falls back behind you when badly hurt.
   Companions hold fire if the player or another friendly NPC is in the line
   of fire. Proactively engages hostile animals (Wall Biters, Sand Stalkers,
   Elder Thornbacks); flees from Elder Thornbacks if unarmed.
@@ -270,6 +275,8 @@ Open the game console with ` (backtick):
 | npcemotion <sub> [args]              | Companion emotion debug: mood/trauma/affection     |
 |                                      |   set, or trigger: comfort/hug/crisis/despair/     |
 |                                      |   intervene/mindwipe                               |
+| npcnav [stats|on|off|clear]           | Input-sequence planner toggle and stats            |
+| npcai [status|log [n]|arbiter ...]    | Task arbiter state / switch log / on-off-config    |
 
 ------------------------------------------------------------
 CONFIGURATION
@@ -281,7 +288,9 @@ Key settings: EnableMod, FeatureMode (World/Event/Both/Off), MaxConcurrentNpcs,
 WorldSpawn min/max, EventSpawn min/max, SpawnCheckInterval, NpcHealthView,
 NpcHealthViewUnconsciousOnly, NpcInventoryView, NpcHealthViewMaxDistance,
 NpcPlayerCollision, PlayerCompanionDamage,
-CompatibilityMode (AutoSafe/ForceEnable/Disable for KrokMP), VerboseNpcLogs.
+CompatibilityMode (AutoSafe/ForceEnable/Disable for KrokMP), VerboseNpcLogs,
+Pathfinding/InputSequencePlanner, Behavior/TaskArbiter,
+Behavior/RaiderTargetCompanions, Behavior/RaiderCompanionTargetWeight.
 
 Per-NPC-type entries for Enabled, SpawnWeight, MinCount, MaxCount.
 
@@ -337,7 +346,7 @@ INSTALLATION
 ===========================================================
 
 1. Install BepInEx 5.x if not already installed.
-2. Download CUMoreNpcMod_v0.9.0.0.zip
+2. Download CUMoreNpcMod_v0.10.0.0.zip
 3. Extract into BepInEx/plugins/CUMoreNpcMod/
    BepInEx/
    └── plugins/
@@ -363,6 +372,82 @@ Enable Debug > VerboseNpcLogs or press F10 in-game for detailed diagnostics.
 ===========================================================
 CHANGELOG
 ===========================================================
+
+v0.10.0.0 (2026-10-28)
+----------------------
+Behavior layer rebuild (single intent output + task arbiter) and the
+input-sequence pathfinding planner.
+
+- Single intent output (NpcIntent): behaviors no longer write Body.moveDir or
+  targetLookPos directly; they submit move / look / crouch intents and the base
+  class applies them once at the end of the tick. Look is now a priority
+  channel (Ambient < Task < Combat), so branches no longer overwrite each other
+  in the same frame.
+- Task arbiter (NpcTaskArbiter): decision making moved from a fixed priority
+  if-chain to bidding tasks. Each task declares a band and a shield band, so
+  low-band tasks cannot preempt high-band ones and a shielded task is only
+  interrupted by a higher band that also clears the shield. Same-band
+  challenges need 1.25x the running score plus a 0.5s minimum dwell, which
+  stops flip-flopping. Lifecycle is Score -> Enter -> Tick -> Exit with explicit
+  exit reasons (succeeded / failed / preempted / timeout / aborted / reset),
+  per-task timeouts and retry delays, and a ring log of switches (npcai log).
+- Cooldown table: cooldowns live in one table and tick unconditionally every
+  frame (with "extend to at least" and clear), replacing timers that only
+  advanced when their branch happened to run.
+- Perception layer: NpcBlackboard (read-only view of senses / combat / threats /
+  inventory), ThreatBook (damage-to-me / damage-to-owner / visible hostile NPCs /
+  animals, with weights, memory and LOS checks), NpcInventoryCache, and
+  CompanionOwnerView for multiplayer ownership.
+- Damage event bridge: after native damage resolves, a snapshot diff (skin /
+  muscle / bleeding / blood / brain / internal bleeding) yields a severity value
+  that is dispatched to the behavior layer. Hits on the player are forwarded to
+  their Companion; animal attacks are recorded as well.
+- Raider task set: Surrender(100) / Flee(90) / Engage(70) / Animal(60) /
+  Investigate(50) / SelfTreat(30) / Wander(10).
+- Companion task set: EmergencyRescue(90) / BleedAid(90) / Intervention(85) /
+  Defend(70) / SelfTreat(65) / Breakdown(60) / Care(50) / Hug and Comfort(40) /
+  MedShare / NightWatch(30) / Order(10).
+- Input-sequence pathfinding planner: WorldGrid (64x64 chunk cache read from
+  worldBlocks plus dynamic obstacles), SurfaceGraph (ground spans), ManeuverGen
+  (forward simulation of discrete input primitives with launch windows and
+  speed tolerance), SurfacePlanner (span-graph A* with incremental cross-frame
+  search), PlanExecutor (frame-by-frame script replay with closed-loop
+  correction and mid-air recovery), and SurfaceNavigator (entry point that falls
+  back to the old reactive pipeline when it cannot handle a request).
+- New config: Behavior/TaskArbiter, Behavior/RaiderTargetCompanions,
+  Behavior/RaiderCompanionTargetWeight, Pathfinding/InputSequencePlanner.
+- New console command: npcai [status|log [n]|arbiter on|off|config].
+
+Improvements:
+
+- Companion code split by responsibility (core / emotion / items, plus medical
+  and per-task classes) instead of one oversized update method.
+- Companion self-defense takes the highest-scoring visible threat and measures
+  engagement distance to both the Companion and its owner (targets closing on
+  you are always handled); retreats behind you below 30% health, or when unarmed
+  against an Elder Thornback.
+- Raiders can target Companions (weight 0.8 by default) and retaliate against
+  whoever hit them.
+- Multiplayer: threat evaluation no longer reads the local PlayerCamera.main
+  player; it uses the owner body, so Companions owned by remote players no
+  longer misjudge threats.
+- Pathfinding reliability: jump / crouch-jump edges for 1-4 block gaps at the
+  same height, simulation step budget derived from 2*vy/g, player-trail
+  coordinates normalized to the standable block, directional multi-segment
+  validation and real-arrival flags for teleports, per-body banned edges with
+  30s decay, PathStep carrying real from/to blocks plus wall side/distance and
+  rope instance, air-passage checks for wall chains / ledge transfers / rope
+  exits, BFS cap 2000 -> 6000 with a second relay on long-distance failure, and
+  a fixed CanFallLandSafely coordinate frame.
+
+Fixes:
+
+- Mindwipe left the crisis stage set, so a revived Companion stayed crouched
+  forever.
+- Self-treatment cooldown only advanced while its branch ran (never cooled down
+  during combat).
+- Senses now expose the nearest alive player and visible player / hostile NPC
+  lists, so the threat book no longer scans the world on its own.
 
 v0.9.0.0 (2026-09-29)
 ---------------------

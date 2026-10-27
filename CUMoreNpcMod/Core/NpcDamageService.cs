@@ -31,6 +31,31 @@ namespace CUMoreNpcMod.Core
             public float Muscle { get; }
             public float Bleeding { get; }
             public float Pain { get; }
+
+            /// <summary>
+            /// 两次快照之间的伤害量（行为层威胁表用，非原生字段）：皮肤/肌肉损失 + 出血增量×10 +
+            /// 失血 + 脑损伤×2 + 内出血增量。只计伤害方向（治疗与自然恢复记 0）。
+            /// </summary>
+            public static float Severity(in DamageStamp before, in DamageStamp after) =>
+                Mathf.Max(0f, before.Skin - after.Skin)
+                + Mathf.Max(0f, before.Muscle - after.Muscle)
+                + 10f * Mathf.Max(0f, after.Bleeding - before.Bleeding)
+                + Mathf.Max(0f, before.Blood - after.Blood)
+                + 2f * Mathf.Max(0f, before.Brain - after.Brain)
+                + Mathf.Max(0f, after.InternalBleeding - before.InternalBleeding);
+        }
+
+        /// <summary>
+        /// 把一次已结算的伤害分发给行为层（行为层重构方案 §4.3）：
+        /// 受害者是 NPC → NpcController.OnHit → Behavior.OnDamaged；受害者是玩家 → 以其为主人的伙伴 OnProtecteeDamaged。
+        /// </summary>
+        private static void DispatchDamage(Body target, int attackerInstanceId, string source, float amount)
+        {
+            var controller = target.GetComponent<NpcController>();
+            if (controller != null)
+                controller.OnHit(attackerInstanceId, source, amount);
+            else
+                NpcController.NotifyPlayerDamaged(target, attackerInstanceId, source, amount);
         }
 
         internal static bool ShouldBlockPlayerDamage(Body? attacker, Body? target)
@@ -67,9 +92,10 @@ namespace CUMoreNpcMod.Core
                     if (hitBody != target) continue;
                     var limb = Body.LimbFromObject(hit.transform.gameObject, hit.point);
                     var attackPower = CalculateAttackPower(attacker, attack);
+                    var before = CaptureNativeDamage(target);
                     if (limb == null || !ApplyMeleeWound(limb, attack.damage, attackPower)) continue;
 
-                    CompleteAuthoritativeHit(attacker, target, "melee");
+                    CompleteAuthoritativeHit(attacker, target, "melee", before);
                     Sound.Play("gore3", target.transform.position);
                     return true;
                 }
@@ -108,8 +134,10 @@ namespace CUMoreNpcMod.Core
                 if (limb == null)
                     return false;
 
+                // 单机（!IsNetworkRunning 已在入口判定）：常规玩家枪击只可能来自本地玩家
+                var before = CaptureNativeDamage(target);
                 ApplyNativeGunshotWound(target, limb, fireInfo.dir, fireInfo.playerDamageMultiplier);
-                CompleteAuthoritativeHit(PlayerCamera.main != null ? PlayerCamera.main.body : null, target, "gunshot");
+                CompleteAuthoritativeHit(player, target, "gunshot", before);
                 return true;
             }
             return false;
@@ -167,7 +195,9 @@ namespace CUMoreNpcMod.Core
                 && Mathf.Approximately(before.Pain, after.Pain))
                 return false;
 
-            target.GetComponent<NpcController>()?.OnHit();
+            // 透传攻击者：击杀经验归属（NpcController.OnNpcDeath）与行为层威胁表都依赖它；
+            // 受害者是玩家时分发给其伙伴（主人受击 → 威胁表 DamageToProtectee）
+            DispatchDamage(target, attackerInstanceId, source, DamageStamp.Severity(before, after));
             if (queueHealthSync)
                 NpcKrokMpCompat.QueueBodyHealthSync(target);
 
@@ -200,10 +230,10 @@ namespace CUMoreNpcMod.Core
             return Mathf.Max(0f, power);
         }
 
-        private static void CompleteAuthoritativeHit(Body? attacker, Body target, string source)
+        private static void CompleteAuthoritativeHit(Body? attacker, Body target, string source, DamageStamp before)
         {
             var attackerId = attacker != null ? attacker.GetInstanceID() : 0;
-            target.GetComponent<NpcController>()?.OnHit(attackerId);
+            DispatchDamage(target, attackerId, source, DamageStamp.Severity(before, CaptureNativeDamage(target)));
             NpcKrokMpCompat.QueueBodyHealthSync(target);
             NpcDbg.LogThrottled($"damage-{attackerId}-{target.GetInstanceID()}-{source}", 0.1f,
                 $"[DamageBridge] {source} attacker={attackerId} target={target.GetInstanceID()} " +

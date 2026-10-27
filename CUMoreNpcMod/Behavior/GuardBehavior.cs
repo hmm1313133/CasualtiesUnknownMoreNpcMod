@@ -42,7 +42,7 @@ public sealed class GuardBehavior : NpcBehaviorBase
         switch (State)
         {
             case NpcState.Idle:
-                NpcBody.moveDir = Vector2.zero;
+                // Idle 状态由 Apply 门控停步（停用行为，仅保持可编译与原语义）
                 // 在锚点附近小范围巡逻（阈值进入Idle时固定）
                 if (StateTimer > _nextIdleWanderTime)
                 {

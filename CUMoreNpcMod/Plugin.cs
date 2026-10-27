@@ -20,7 +20,7 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string ModGuid = "com.cu.morenpcmod";
     public const string ModName = "Casualties: Unknown - More NPCs Mod";
-    public const string ModVersion = "0.9.0.0";
+    public const string ModVersion = "0.10.0.0";
 
     internal static ManualLogSource Log = null!;
 
@@ -32,6 +32,15 @@ public sealed class Plugin : BaseUnityPlugin
 
     /// <summary>玩家对友好同伴伤害开关（设置菜单行内切换用，Awake 时绑定）。</summary>
     internal static BepInEx.Configuration.ConfigEntry<bool>? PlayerCompanionDamageEntry;
+
+    /// <summary>行为层任务仲裁器开关（阶段 2；关闭回到旧优先级链/FSM，控制台 npcai arbiter on/off 可临时切换）。</summary>
+    internal static BepInEx.Configuration.ConfigEntry<bool>? TaskArbiterEntry;
+
+    /// <summary>控制台临时覆盖（npcai arbiter on/off，不写回配置文件；null = 使用配置）。</summary>
+    internal static bool? TaskArbiterOverride;
+
+    /// <summary>Raider/Companion 是否使用任务仲裁器（配置未绑定时默认开启）。</summary>
+    internal static bool UseTaskArbiter => TaskArbiterOverride ?? TaskArbiterEntry?.Value ?? true;
 
     private NpcFramework _framework = null!;
     private NpcDebugHotkeys _debugHotkeys = null!;
@@ -70,6 +79,17 @@ public sealed class Plugin : BaseUnityPlugin
         // 输入序列规划（地面段图 + 仿真生成的机动边 + 脚本回放执行）。关闭后路径模式回到旧的 PathFollower/NpcMotor 管线，便于对比
         CUMoreNpcMod.Behavior.SurfaceNavigator.Enabled = Config.Bind("Pathfinding", "InputSequencePlanner", true,
             "路径跟随使用输入序列规划器（规划逐帧操作脚本，执行层回放）。关闭则使用旧的反应式管线。控制台 npcnav on/off 可临时切换。").Value;
+
+        // 行为层任务仲裁器（档位 + 护盾 + 抢占退出 + 超时）。关闭后 Raider/Companion 回到旧的优先级链/FSM，便于对比
+        TaskArbiterEntry = Config.Bind("Behavior", "TaskArbiter", true,
+            "Raider/伙伴使用任务仲裁器决策。关闭则使用旧的优先级链与状态机。控制台 npcai arbiter on/off 可临时切换。");
+
+        // 威胁表（行为层重构方案 §4.2）：Raider 是否把伙伴列为攻击目标及其相对玩家的权重（仅任务仲裁器模式生效）
+        CUMoreNpcMod.Behavior.ThreatBook.HostileTargetsCompanions = Config.Bind("Behavior", "RaiderTargetCompanions", true,
+            "Raider 会把伙伴当作攻击目标（受击还击、主动交战）。关闭后 Raider 只攻击玩家，伙伴在对 Raider 作战中不会被还击。仅任务仲裁器模式生效。").Value;
+        CUMoreNpcMod.Behavior.ThreatBook.CompanionWeight = Config.Bind("Behavior", "RaiderCompanionTargetWeight", 0.8f,
+            new BepInEx.Configuration.ConfigDescription("Raider 选择伙伴作为目标时相对玩家的权重（1 = 与玩家相同）。",
+                new BepInEx.Configuration.AcceptableValueRange<float>(0f, 2f))).Value;
 
         // 悬停 NPC 按 R 查看其健康菜单（可对 NPC 用药）
         NpcWoundViewPatch.EnabledEntry = Config.Bind("General", "NpcHealthView", true,

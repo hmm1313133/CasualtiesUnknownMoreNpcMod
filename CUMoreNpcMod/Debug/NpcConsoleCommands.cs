@@ -66,6 +66,14 @@ public static class NpcConsoleCommands
             new Dictionary<int, List<string>> { { 0, new List<string> { "stats", "on", "off", "clear" } } },
             ("string action", "Optional: on, off, clear, stats (default)")));
 
+        TryRegister("npcai", () => new Command(
+            "npcai",
+            "Behavior task arbiter: npcai [status|log [n]|arbiter on|off|config]. Status/log target the NPC nearest to you. (CUMoreNpcMod)",
+            AiCmd,
+            new Dictionary<int, List<string>> { { 0, new List<string> { "status", "log", "arbiter" } } },
+            ("string action", "Optional: status (default), log, arbiter"),
+            ("string value", "log: count (default 8); arbiter: on, off, config")));
+
         TryRegister("ecologystatus", () => new Command(
             "ecologystatus",
             "Shows NPC ecology phase, timers, population and placement diagnostics. (CUMoreNpcMod)",
@@ -99,7 +107,7 @@ public static class NpcConsoleCommands
             ("position", "Optional spawn position (default: on ground near player)")));
 
         _registered = true;
-        Plugin.Log.LogInfo("[NpcCmd] Console commands registered: npcspawn / npcremove / npclist / ecologystatus / companion / npcrename / companionarmed");
+        Plugin.Log.LogInfo("[NpcCmd] Console commands registered: npcspawn / npcremove / npclist / npcnav / npcai / ecologystatus / companion / npcrename / companionarmed");
     }
 
     /// <summary>注册单条命令，已存在则跳过，构造/添加异常仅警告不中断其余命令。</summary>
@@ -281,6 +289,79 @@ public static class NpcConsoleCommands
         int builds = Behavior.SurfaceGraph.StatEdgeBuilds;
         Echo($"edge builds={builds} sims={Behavior.SurfaceGraph.StatSims} total={Behavior.SurfaceGraph.StatEdgeBuildMs:F0}ms avg={(builds > 0 ? Behavior.SurfaceGraph.StatEdgeBuildMs / builds : 0):F2}ms/span");
         Echo($"plans={Behavior.SurfacePlanner.StatPlans} found={Behavior.SurfacePlanner.StatFound} partial={Behavior.SurfacePlanner.StatPartial} noPath={Behavior.SurfacePlanner.StatNoPath} budget={Behavior.SurfacePlanner.StatBudget} total={Behavior.SurfacePlanner.StatPlanMs:F0}ms");
+    }
+
+    // ─── npcai（阶段 2 任务仲裁器调试） ───
+
+    private static void AiCmd(string[] args)
+    {
+        var action = args.Length > 0 ? args[0].ToLowerInvariant() : "status";
+        if (action == "arbiter")
+        {
+            var value = args.Length > 1 ? args[1].ToLowerInvariant() : "";
+            Plugin.TaskArbiterOverride = value switch
+            {
+                "on" => true,
+                "off" => false,
+                "config" => null,
+                _ => throw new Exception("Usage: npcai arbiter on|off|config"),
+            };
+            Echo($"Task arbiter {(Plugin.UseTaskArbiter ? "ON" : "OFF (legacy priority chain / FSM)")}" +
+                 (Plugin.TaskArbiterOverride.HasValue ? " (console override)" : " (from config)"));
+            return;
+        }
+
+        var ctrl = FindNearestNpcController()
+            ?? throw new Exception("No living NPC nearby.");
+        var behavior = ctrl.Behavior ?? throw new Exception("Nearest NPC has no behavior.");
+        var arbiter = behavior.TaskArbiter;
+        var header = $"{ctrl.Definition.Key}#{ctrl.Body.GetInstanceID()} state={behavior.State} " +
+                     $"arbiter={(Plugin.UseTaskArbiter ? "ON" : "OFF")}";
+        if (behavior is Behavior.CompanionBehavior companion)
+            header += $" order={companion.Order}";
+
+        switch (action)
+        {
+            case "status":
+                Echo(header);
+                Echo(arbiter != null ? arbiter.Describe(behavior.Cooldowns) : "arbiter not built (legacy path or not ticked yet)");
+                Echo(behavior.Threats.Describe());
+                if (behavior is Behavior.CompanionBehavior comp)
+                    Echo(comp.DescribeCompanion());
+                else if (behavior is Behavior.RaiderBehavior raider)
+                    Echo(raider.DescribeRaider());
+                return;
+            case "log":
+            {
+                var n = args.Length > 1 && int.TryParse(args[1], out var parsed) ? Mathf.Clamp(parsed, 1, 16) : 8;
+                Echo(header);
+                if (arbiter == null)
+                {
+                    Echo("arbiter not built (legacy path or not ticked yet)");
+                    return;
+                }
+                var lines = arbiter.RecentSwitches(n).ToList();
+                Echo(lines.Count > 0 ? string.Join("\n", lines) : "no task switches recorded");
+                return;
+            }
+            default:
+                throw new Exception("Usage: npcai [status|log [n]|arbiter on|off|config]");
+        }
+    }
+
+    private static NpcController? FindNearestNpcController()
+    {
+        var player = PlayerCamera.main?.body;
+        if (player == null) return null;
+        NpcController? best = null;
+        var bestDist = float.MaxValue;
+        foreach (var ctrl in NpcController.Instances)
+        {
+            if (ctrl == null || !ctrl.IsAlive || ctrl.Body == null) continue;
+            var d = Vector2.Distance(player.transform.position, ctrl.Body.transform.position);
+            if (d < bestDist) { bestDist = d; best = ctrl; }
+        }
+        return best;
     }
 
     private static void EcologyStatusCmd(string[] args)

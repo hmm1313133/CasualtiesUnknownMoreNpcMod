@@ -38,29 +38,33 @@ public sealed class NpcSenses
     /// <summary>到玩家的距离</summary>
     public float DistanceToPlayer { get; private set; } = float.MaxValue;
 
+    /// <summary>LastKnownPlayerPos 是否来自真实目击/警报（初始值 (0,0) 不可用作搜索方向）。</summary>
+    public bool HasEverSeenPlayer { get; private set; }
+
+    /// <summary>最近的存活玩家（不要求视线/感知范围，每次 Tick 刷新）。</summary>
+    public Body? NearestAlivePlayer { get; private set; }
+
+    /// <summary>到最近存活玩家的距离（无玩家时为 float.MaxValue）。</summary>
+    public float NearestAlivePlayerDistance { get; private set; } = float.MaxValue;
+
     // ─── 实体目标泛化 ───
 
     /// <summary>视野内存活动物（0.25s 节流刷新，均通过 LOS 校验）</summary>
     public IReadOnlyList<BuildingEntity> VisibleAnimals => _visibleAnimals;
 
-    /// <summary>
-    /// 当前动物威胁。Hostile：近身（≤3格）动物=被攻击反击目标；
-    /// Friendly：距玩家或自身 ≤8格 的动物=正在攻击的威胁（蜘蛛对任何 Body 均敌对，
-    /// 见 SpiderHandler.cs:151 的无差别 Body/Limb 索敌）。
-    /// </summary>
-    public BuildingEntity? CurrentAnimalThreat { get; private set; }
+    /// <summary>视野内敌对阵营 NPC（0.25s 节流刷新，LOS 校验；阵营规则见 ThreatBook.IsHostileFaction）。</summary>
+    public IReadOnlyList<NpcController> VisibleNpcs => _visibleNpcs;
 
-    /// <summary>当前可视敌对 NPC（仅 Friendly 阵营解析，用于护卫玩家反击 Raider）</summary>
-    public NpcController? CurrentHostileNpc { get; private set; }
+    /// <summary>感知范围内且有视线的全部存活玩家（每帧刷新）。</summary>
+    public IReadOnlyList<Body> VisiblePlayers => _visiblePlayers;
 
-    /// <summary>动物威胁记忆位置（威胁丢失视线后供追击/调查）</summary>
-    public Vector2 LastKnownThreatPos { get; private set; }
+    /// <summary>实体扫描版本号（每次 0.25s 扫描 +1，ThreatBook 据此刷新动物/NPC 可见性）。</summary>
+    public int ScanVersion { get; private set; }
 
-    /// <summary>距上次看到威胁目标的时间</summary>
-    public float TimeSinceThreatSeen { get; private set; }
+    /// <summary>感知范围倍率（守夜 ×1.5）。</summary>
+    public float RangeMultiplier { get; set; } = 1f;
 
-    /// <summary>是否记得威胁位置</summary>
-    public bool HasThreatMemory => TimeSinceThreatSeen < _loseSightTime;
+    private float Range => _detectionRange * RangeMultiplier;
 
     // 动物扫描层：与 TurretScript.Shoot 的 RaycastAll 层一致（Ground/Body/Limb/Descriptor）
     // 排除 Ground——动物宿主碰撞体必在其余三层之一（否则原生枪械也打不到动物）。
@@ -68,44 +72,18 @@ public sealed class NpcSenses
     private static int AnimalMask => _animalMask != -1 ? _animalMask
         : (_animalMask = LayerMask.GetMask("Descriptor", "Body", "Limb"));
 
-    /// <summary>动物/威胁扫描层掩码（供 CompanionBehavior 守夜扫描复用，§6.1）。</summary>
-    internal static int AnimalThreatMask => AnimalMask;
-
     private const float AnimalScanInterval = 0.25f;   // §7 性能：不可每帧
-    private const float FriendlyThreatRadius = 8f;    // 动物距玩家/自身 ≤8格 = 威胁
-    private const float HostileRetaliateRange = 3f;   // 动物近身 ≤3格 = 被攻击，反击
 
     private readonly List<BuildingEntity> _visibleAnimals = new();
+    private readonly List<NpcController> _visibleNpcs = new();
+    private readonly List<Body> _visiblePlayers = new();
     private float _animalScanTimer;
-
-    // CurrentTarget 缓存（避免每帧分配包装对象）
-    private PlayerTarget? _playerTarget;
-    private AnimalTarget? _animalThreatTarget;
-    private NpcTarget? _hostileNpcTarget;
-
-    /// <summary>
-    /// 阵营裁决后的当前交战目标：
-    /// Hostile——玩家可见则玩家（主目标），否则近身动物（反击）；
-    /// Friendly——动物威胁优先，其次可视敌对 NPC。
-    /// </summary>
-    public ITarget? CurrentTarget
-    {
-        get
-        {
-            if (_faction == NpcFaction.Friendly)
-                return (ITarget?)_animalThreatTarget ?? _hostileNpcTarget;
-            if (CanSeePlayer && _playerTarget != null) return _playerTarget;
-            return _animalThreatTarget;
-        }
-    }
 
     private Body? _playerBody;
     private readonly List<Body> _alivePlayers = new();
 
-    /// <summary>本次感知更新选中的联机玩家目标；不可见时为 null。</summary>
+    /// <summary>本次感知更新选中的联机玩家目标（最近的可见玩家）；不可见时为 null。</summary>
     public Body? CurrentPlayerBody => _playerBody;
-
-    private static Body? GetPlayerBody() => PlayerCamera.main != null ? PlayerCamera.main.body : null;
 
     public NpcSenses(Body npcBody, float detectionRange, NpcFaction faction = NpcFaction.Hostile, float loseSightTime = 8f)
     {
@@ -124,7 +102,6 @@ public sealed class NpcSenses
 
         // ── 实体扫描（0.25s 节流） ──
         _animalScanTimer += dt;
-        TimeSinceThreatSeen += dt;
         if (_animalScanTimer >= AnimalScanInterval)
         {
             _animalScanTimer = 0f;
@@ -136,17 +113,31 @@ public sealed class NpcSenses
         NpcKrokMpCompat.CaptureAlivePlayerBodies(_alivePlayers);
         Body? selected = null;
         var selectedDistance = float.MaxValue;
+        Body? nearest = null;
+        var nearestDistance = float.MaxValue;
+        var range = Range;
+        _visiblePlayers.Clear();
         for (var i = 0; i < _alivePlayers.Count; i++)
         {
             var candidate = _alivePlayers[i];
             if (candidate == null || !candidate.alive || candidate == _npcBody) continue;
             var candidatePos = (Vector2)candidate.transform.position;
             var distance = Vector2.Distance(npcPos, candidatePos);
-            if (distance > _detectionRange || distance >= selectedDistance) continue;
+            if (distance < nearestDistance)
+            {
+                nearest = candidate;
+                nearestDistance = distance;
+            }
+            if (distance > range) continue;
             if (!NpcPathfinder.HasLineOfSight(npcPos, candidatePos)) continue;
+            _visiblePlayers.Add(candidate);
+            if (distance >= selectedDistance) continue;
             selected = candidate;
             selectedDistance = distance;
         }
+
+        NearestAlivePlayer = nearest;
+        NearestAlivePlayerDistance = nearestDistance;
 
         if (selected == null)
         {
@@ -156,105 +147,48 @@ public sealed class NpcSenses
             return null;
         }
 
-        if (_playerBody != selected)
-            _playerTarget = new PlayerTarget(selected);
         _playerBody = selected;
         DistanceToPlayer = selectedDistance;
         CanSeePlayer = true;
         LastKnownPlayerPos = selected.transform.position;
         TimeSinceLastSeen = 0f;
+        HasEverSeenPlayer = true;
         return selected;
     }
 
     /// <summary>
-    /// 节流扫描动物与敌对 NPC，并按阵营规则裁决威胁目标。
+    /// 节流扫描可见动物与敌对阵营 NPC。阵营威胁裁决（含以主人为圆心的威胁半径）由 ThreatBook 完成，
+    /// 这里不再读取主机本地玩家（原 PlayerCamera.main，联机下对远端主人的伙伴错误）。
     /// </summary>
     private void ScanEntities(Vector2 npcPos)
     {
+        ScanVersion++;
+        var range = Range;
+
         // ── 动物扫描 ──
         _visibleAnimals.Clear();
-        var hits = Physics2D.OverlapCircleAll(npcPos, _detectionRange, AnimalMask);
+        var hits = Physics2D.OverlapCircleAll(npcPos, range, AnimalMask);
         foreach (var hit in hits)
         {
             if (hit.GetComponentInParent<TraderScript>() != null) continue;
             if (!hit.TryGetComponent<BuildingEntity>(out var b)) continue;
             if (!b.animal || b.health < 0.5f) continue; // 死亡阈值 BuildingEntity.Update:83
+            if (_visibleAnimals.Contains(b)) continue; // 同一宿主可能有多个碰撞体
             if (!NpcPathfinder.HasLineOfSight(npcPos, (Vector2)b.transform.position)) continue;
             _visibleAnimals.Add(b);
         }
 
-        // ── 威胁裁决 ──
-        BuildingEntity? threat = NpcAnimalAwareness.GetRecentAttacker(_npcBody);
-        var threatDist = threat != null
-            ? Vector2.Distance(npcPos, (Vector2)threat.transform.position)
-            : float.MaxValue;
-        var player = GetPlayerBody();
-
-        if (_faction == NpcFaction.Friendly)
+        // ── 敌对阵营 NPC 扫描 ──
+        _visibleNpcs.Clear();
+        foreach (var ctrl in NpcController.Instances)
         {
-            // Friendly：动物距玩家或自身 ≤8格 = 正在攻击的威胁
-            var playerPos = player != null && player.alive ? (Vector2)player.transform.position : (Vector2?)null;
-            foreach (var a in _visibleAnimals)
-            {
-                var aPos = (Vector2)a.transform.position;
-                var dSelf = Vector2.Distance(npcPos, aPos);
-                var dPlayer = playerPos.HasValue ? Vector2.Distance(playerPos.Value, aPos) : float.MaxValue;
-                var proactive = NpcAnimalAwareness.IsProactivelyHostile(a);
-                if (!proactive && dSelf > FriendlyThreatRadius && dPlayer > FriendlyThreatRadius) continue;
-                var d = Mathf.Min(dSelf, dPlayer);
-                if (d < threatDist || NpcAnimalAwareness.Classify(a) == NpcAnimalKind.ElderThornback)
-                {
-                    threatDist = d;
-                    threat = a;
-                }
-            }
-
-            // Friendly：可视敌对 NPC（护卫反击 Raider）
-            CurrentHostileNpc = null;
-            var hostileDist = float.MaxValue;
-            foreach (var ctrl in NpcController.Instances)
-            {
-                if (!ctrl.IsAlive || ctrl.Body == _npcBody) continue;
-                if (ctrl.Definition.Faction != NpcFaction.Hostile) continue;
-                var d = Vector2.Distance(npcPos, (Vector2)ctrl.Body.transform.position);
-                if (d > _detectionRange) continue;
-                if (!NpcPathfinder.HasLineOfSight(npcPos, (Vector2)ctrl.Body.transform.position)) continue;
-                if (d < hostileDist) { hostileDist = d; CurrentHostileNpc = ctrl; }
-            }
+            if (ctrl == null || !ctrl.IsAlive || ctrl.Body == null || ctrl.Body == _npcBody) continue;
+            if (!ThreatBook.IsHostileFaction(_faction, ctrl.Definition.Faction)) continue;
+            var pos = (Vector2)ctrl.Body.transform.position;
+            if (Vector2.Distance(npcPos, pos) > range) continue;
+            if (!NpcPathfinder.HasLineOfSight(npcPos, pos)) continue;
+            _visibleNpcs.Add(ctrl);
         }
-        else
-        {
-            // 非友好阵营：主动应对明确敌对生物；其他动物仅在近身或实际攻击后反击。
-            foreach (var a in _visibleAnimals)
-            {
-                var d = Vector2.Distance(npcPos, (Vector2)a.transform.position);
-                if (!NpcAnimalAwareness.IsProactivelyHostile(a) && d > HostileRetaliateRange) continue;
-                if (d < threatDist || NpcAnimalAwareness.Classify(a) == NpcAnimalKind.ElderThornback)
-                {
-                    threatDist = d;
-                    threat = a;
-                }
-            }
-        }
-
-        // 更新威胁记忆与缓存包装
-        if (threat != null)
-        {
-            LastKnownThreatPos = threat.transform.position;
-            TimeSinceThreatSeen = 0f;
-            if (_animalThreatTarget == null || _animalThreatTarget.Animal != threat)
-                _animalThreatTarget = new AnimalTarget(threat);
-        }
-        else
-        {
-            _animalThreatTarget = null;
-        }
-        CurrentAnimalThreat = threat;
-
-        _hostileNpcTarget = CurrentHostileNpc != null
-            ? (_hostileNpcTarget != null && _hostileNpcTarget.Controller == CurrentHostileNpc
-                ? _hostileNpcTarget : new NpcTarget(CurrentHostileNpc))
-            : null;
     }
 
     /// <summary>
@@ -264,15 +198,7 @@ public sealed class NpcSenses
     {
         LastKnownPlayerPos = pos;
         TimeSinceLastSeen = 0f;
-    }
-
-    /// <summary>
-    /// 强制设置威胁目标位置（被动物/NPC攻击时）。
-    /// </summary>
-    public void AlertThreat(Vector2 pos)
-    {
-        LastKnownThreatPos = pos;
-        TimeSinceThreatSeen = 0f;
+        HasEverSeenPlayer = true;
     }
 }
 

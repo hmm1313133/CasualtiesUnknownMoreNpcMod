@@ -66,6 +66,7 @@ internal sealed class SurfacePlanner
     private Vector2 _goalPos;
     private int _bucket, _expansions;
     private NpcTraversalSim.Params _p;
+    private NpcTraversalSim.FallRisk _risk = NpcTraversalSim.FallRisk.Healthy;
     private readonly Dictionary<Span, Node> _nodes = new();
     private readonly MinHeap _heap = new();
     private Node _root = null!, _best = null!;
@@ -105,7 +106,8 @@ internal sealed class SurfacePlanner
     /// <summary>
     /// 开始（或在起点段/目标段/能力档未变时沿用）一次搜索，并在本帧预算内推进。
     /// </summary>
-    public PlanResult Plan(Body body, Vector2 from, Vector2 target, out SurfacePlan? plan)
+    /// <param name="riskTolerance">落地受伤容忍度（1=默认；越大越愿意为抄近路受伤）。</param>
+    public PlanResult Plan(Body body, Vector2 from, Vector2 target, out SurfacePlan? plan, float riskTolerance = 1f)
     {
         plan = null;
         if (!WorldGrid.Ready || body == null) { Cancel(); return PlanResult.Unavailable; }
@@ -116,7 +118,11 @@ internal sealed class SurfacePlanner
         int bucket = BucketFor(body, out var p);
 
         bool reuse = _active && !_start.Stale && !_goal.Stale && _start.SameAs(start) && _goal.SameAs(goal) && _bucket == bucket;
-        if (!reuse) Begin(start, goal, from, target, bucket, in p);
+        if (!reuse)
+        {
+            _risk = NpcTraversalSim.FallRisk.FromBody(body, riskTolerance);
+            Begin(start, goal, from, target, bucket, in p);
+        }
         else _goalX = goal.ClampWorldX(target.x);
         return Continue(out plan);
     }
@@ -204,6 +210,7 @@ internal sealed class SurfacePlanner
         foreach (var m in SurfaceGraph.GetEdges(n.S, _bucket))
         {
             if (m.To.Stale) continue;
+            if (!_risk.Allowed(m.Impact)) continue; // 按当前腿部伤情：会脱臼/骨折的落差不走
             float lx = Mathf.Clamp(n.X, m.LaunchXMin, m.LaunchXMax);
             float walk = Mathf.Abs(n.X - lx) / p.MaxSpeed;
             float runway = 0f;
@@ -214,7 +221,7 @@ internal sealed class SurfacePlanner
                 float have = (lx - n.X) * Mathf.Sign(m.RequiredVx);
                 if (have < need) runway = 2f * (need - Mathf.Max(0f, have)) / p.MaxSpeed + 0.2f;
             }
-            float g = n.G + walk + runway + m.Cost * SurfaceGraph.FailurePenalty(m);
+            float g = n.G + walk + runway + m.Cost * SurfaceGraph.FailurePenalty(m) + _risk.Cost(m.Impact);
             if (!_nodes.TryGetValue(m.To, out var t))
             {
                 t = new Node { S = m.To };

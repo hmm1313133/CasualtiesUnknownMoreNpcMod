@@ -552,16 +552,72 @@ internal static class NpcTraversalSim
     public static float FallImpactRatio(float landingVy, float baseJumpSpeed)
         => Mathf.Max(0f, -landingVy) / Mathf.Max(1f, baseJumpSpeed);
 
-    /// <summary>不可规划的冲击比（要害受伤概率开始显著）。</summary>
-    public const float MaxPlannableImpact = 2.0f;
+    /// <summary>边生成的冲击比上限（健康腿部的脱臼起点 3.5 再留余量）。实际可走上限由 <see cref="FallRisk"/> 按伤情决定。</summary>
+    public const float GenMaxImpact = 3.6f;
 
-    /// <summary>落地代价（秒当量）。无伤区间为 0，不再惩罚普通下落。</summary>
-    public static float FallCost(float ratio)
+    /// <summary>
+    /// 落地风险模型（Limb.ImpactDamage 379，force ≈ 落地 |vy|，比值 r = force / body.jumpSpeed）：
+    ///   r ≤ 1            无伤
+    ///   r &gt; 1            肌肉 -force*0.33/armor，疼痛 +force*0.4/armor（必然发生）
+    ///   r &gt; U(1.55,4.4)   皮肤 -force*0.33/armor（肌肉 &lt;50 时阈值 ×0.632）；r &gt; 2.6 时附带出血
+    ///   r &gt; U(3.5,5)·k    脱臼；r &gt; U(4,7)·k 骨折；k = clamp01(muscle*0.01+0.5)
+    /// 代价是期望伤害的秒当量：NPC 会像玩家一样接受受伤的落差，但更痛的落差需要绕路收益更大才会被选。
+    /// 硬上限 = 脱臼概率起点（腿已受伤时 k 变小，上限随之降低）。
+    /// 搜索时按 NPC 当前伤情计算，不进入能力档边缓存。
+    /// </summary>
+    public readonly struct FallRisk
     {
-        if (ratio <= 1.0f) return 0f;
-        float c = (ratio - 1f) * 3f;                       // 肌肉损伤 force*0.33
-        if (ratio > 1.55f) c += (ratio - 1.55f) * 10f;     // 开始有概率伤皮
-        return c;
+        public readonly float K, SkinScale, Armor, Weight, MaxImpact;
+
+        public FallRisk(float minLegMuscle, float minLegSkin, float armor, float tolerance = 1f)
+        {
+            K = Mathf.Clamp01(minLegMuscle * 0.01f + 0.5f);
+            SkinScale = minLegMuscle < 50f ? 0.632f : 1f;
+            Armor = Mathf.Max(1f, armor);
+            // 皮肤已经伤得很重时更怕再受伤
+            Weight = (minLegSkin < 40f ? 2f : minLegSkin < 70f ? 1.4f : 1f) / Mathf.Max(0.25f, tolerance);
+            MaxImpact = Mathf.Min(GenMaxImpact, 3.5f * K - 0.05f);
+        }
+
+        public static readonly FallRisk Healthy = new(100f, 100f, 1f);
+
+        public static FallRisk FromBody(Body? body, float tolerance = 1f)
+        {
+            if (body == null) return Healthy;
+            float muscle = 100f, skin = 100f, armor = 1f;
+            try
+            {
+                var legs = body.legLimbs;
+                if (legs != null && legs.Length > 0)
+                {
+                    armor = float.MaxValue;
+                    foreach (var l in legs)
+                    {
+                        if (l == null) continue;
+                        muscle = Mathf.Min(muscle, l.muscleHealth);
+                        skin = Mathf.Min(skin, l.skinHealth);
+                        armor = Mathf.Min(armor, l.GetArmorReduction());
+                    }
+                    if (armor == float.MaxValue) armor = 1f;
+                }
+            }
+            catch { muscle = skin = 100f; armor = 1f; }
+            return new FallRisk(muscle, skin, armor, tolerance);
+        }
+
+        public bool Allowed(float r) => r <= MaxImpact;
+
+        /// <summary>期望伤害代价（秒当量）。</summary>
+        public float Cost(float r)
+        {
+            if (r <= 1f) return 0f;
+            float c = 2f * (r - 1f) / Armor;                                     // 肌肉 + 疼痛
+            float pSkin = Mathf.Clamp01((r / SkinScale - 1.55f) / (4.4f - 1.55f));
+            c += pSkin * (10f + (r > 2.6f ? 12f : 0f)) / Armor;                   // 伤皮 / 出血
+            c += Mathf.Clamp01((r / K - 3.5f) / 1.5f) * 40f;                     // 脱臼
+            c += Mathf.Clamp01((r / K - 4f) / 3f) * 80f;                         // 骨折
+            return c * Weight;
+        }
     }
 
     // ───────────────────────── 兼容旧接口 ─────────────────────────

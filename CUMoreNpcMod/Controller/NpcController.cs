@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using CUMoreNpcMod.Behavior;
 using CUMoreNpcMod.Core;
@@ -374,14 +374,64 @@ public sealed class NpcController : MonoBehaviour, INpcCommandTarget
     /// <summary>
     /// 通知行为系统受到攻击。伤害与死亡状态由原生 Limb/Body 维护。
     /// </summary>
-    public void OnHit(int attackerInstanceId = 0)
+    public void OnHit(int attackerInstanceId = 0, string source = "", float amount = 0f)
     {
+        Body? attacker = null;
         if (attackerInstanceId != 0)
         {
             _lastAttackerInstanceId = attackerInstanceId;
             _lastHitTime = Time.time;
+            attacker = ResolveBodyByInstanceId(attackerInstanceId);
         }
-        Behavior?.OnHit();
+        Behavior?.OnDamaged(new NpcDamageEvent(attacker, null, source, amount));
+    }
+
+    /// <summary>
+    /// 玩家受到一次已结算的伤害（伤害桥接层 / 蜘蛛补丁调用，仅权威端）：
+    /// 分发给以该玩家为主人的伙伴（行为层重构方案 §4.3，主人受击 → 威胁表 DamageToProtectee）。
+    /// </summary>
+    internal static void NotifyPlayerDamaged(Body player, int attackerInstanceId, string source, float amount)
+    {
+        if (player == null || IsNpcBody(player)) return;
+        var attacker = attackerInstanceId != 0 ? ResolveBodyByInstanceId(attackerInstanceId) : null;
+        NotifyPlayerDamaged(player, new NpcDamageEvent(attacker, null, source, amount));
+    }
+
+    /// <summary>同上，攻击者为动物。</summary>
+    internal static void NotifyPlayerDamagedByAnimal(Body player, BuildingEntity animal, float amount)
+    {
+        if (player == null || animal == null || IsNpcBody(player)) return;
+        NotifyPlayerDamaged(player, new NpcDamageEvent(null, animal, "animal", amount));
+    }
+
+    private static void NotifyPlayerDamaged(Body player, in NpcDamageEvent e)
+    {
+        for (var i = 0; i < _instances.Count; i++)
+        {
+            var ctrl = _instances[i];
+            if (ctrl == null || !ctrl.IsAlive || ctrl.Behavior is not CompanionBehavior companion) continue;
+            if (companion.OwnerBody != player) continue;
+            companion.OnProtecteeDamaged(e);
+        }
+    }
+
+    private static readonly List<Body> _attackerLookupPlayers = new();
+
+    /// <summary>按 Body 实例 ID 解析攻击者：先查 NPC 实例，再查存活玩家（联机含远端玩家）。</summary>
+    private static Body? ResolveBodyByInstanceId(int instanceId)
+    {
+        foreach (var ctrl in Instances)
+        {
+            if (ctrl != null && ctrl.Body != null && ctrl.Body.GetInstanceID() == instanceId)
+                return ctrl.Body;
+        }
+        NpcKrokMpCompat.CaptureAlivePlayerBodies(_attackerLookupPlayers);
+        foreach (var player in _attackerLookupPlayers)
+        {
+            if (player != null && player.GetInstanceID() == instanceId)
+                return player;
+        }
+        return null;
     }
 
     private void ObserveAliveEdge()

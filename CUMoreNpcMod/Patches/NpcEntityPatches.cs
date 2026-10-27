@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using System.Reflection.Emit;
 using CUMoreNpcMod.Behavior;
 using CUMoreNpcMod.Controller;
@@ -18,15 +18,34 @@ public static class NpcEntityPatches
     [HarmonyPatch(typeof(SpiderHandler), nameof(SpiderHandler.DamageLimb))]
     public static class SpiderHandler_DamageLimb_NpcRetaliationPatch
     {
+        [HarmonyPrefix]
+        internal static void Prefix(Limb __0, out NpcDamageBridge.DamageStamp __state)
+        {
+            __state = NpcDamageBridge.CaptureNativeDamage(__0 != null ? __0.body : null);
+        }
+
+        /// <summary>
+        /// 动物攻击记入行为层（行为层重构方案 §4.3）：NPC 受害者 → 反击记忆 + 威胁表；
+        /// 玩家受害者 → 以其为主人的伙伴威胁表（DamageToProtectee）。仅权威端分发。
+        /// </summary>
         [HarmonyPostfix]
-        public static void Postfix(SpiderHandler __instance, Limb __0)
+        internal static void Postfix(SpiderHandler __instance, Limb __0, NpcDamageBridge.DamageStamp __state)
         {
             var victim = __0 != null ? __0.body : null;
             var animal = __instance != null
                 ? __instance.bld ?? __instance.GetComponentInParent<BuildingEntity>()
                 : null;
-            if (victim != null && animal != null && NpcController.IsNpcBody(victim))
+            if (victim == null || animal == null) return;
+            var isNpc = NpcController.IsNpcBody(victim);
+            if (isNpc)
                 NpcAnimalAwareness.RecordAttack(victim, animal);
+            if (!NpcKrokMpCompat.IsSpawnAuthority()) return;
+
+            var amount = NpcDamageBridge.DamageStamp.Severity(__state, NpcDamageBridge.CaptureNativeDamage(victim));
+            if (isNpc)
+                victim.GetComponent<NpcController>()?.Behavior?.OnAnimalAttack(animal, amount);
+            else
+                NpcController.NotifyPlayerDamagedByAnimal(victim, animal, amount);
         }
     }
 

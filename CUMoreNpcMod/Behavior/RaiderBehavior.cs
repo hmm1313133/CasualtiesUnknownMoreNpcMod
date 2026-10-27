@@ -1,3 +1,4 @@
+using CUMoreNpcMod.Behavior.Arbiter;
 using CUMoreNpcMod.Core;
 using UnityEngine;
 
@@ -11,6 +12,9 @@ namespace CUMoreNpcMod.Behavior;
 ///   LOS 断则逼近最后目击点；换弹窗口边退边走+台词可读（§3.2）；弹尽永久转近战。
 /// 接敌吼叫 + 25 格同类警报扩散（§4.1）；低血按层概率撤离/弹尽劣势撤离（§4.1）；
 /// 被动物近身攻击时反击（§4.3，蜘蛛对任何 Body 均敌对）。
+///
+/// 任务仲裁器模式（行为层重构方案 §3.5/§4.2）：交战目标取自威胁表（玩家或伙伴，配置 Behavior.RaiderTargetCompanions），
+/// 调查点取威胁表与警报记忆中较新的一个。旧链路（UpdateStateTransitions + TickState）只追玩家，配置关闭时使用。
 /// </summary>
 public sealed class RaiderBehavior : NpcBehaviorBase
 {
@@ -27,10 +31,19 @@ public sealed class RaiderBehavior : NpcBehaviorBase
     // ─── 投降（P3） ───
     private bool _surrendered;
     private bool _surrenderRolled;
+    private float _surrenderReleaseTimer;
+    private const float SurrenderReleaseDist = 15f;   // 最近玩家超过该距离……
+    private const float SurrenderReleaseTime = 3f;    // ……连续该时长才重新敌对（防视线抖动立即解除）
 
-    // ─── 近战迂回走位（P3） ───
-    private float _strafeTimer;
-    private float _strafeDir = 1f;
+    // ─── 近战佯动（P3）：横版中"侧向包抄"无意义，改为接近途中短暂后撤再压上 ───
+    private float _feintCycleTimer = 2f;
+    private float _feintTimer;
+    private const float FeintDuration = 0.6f;
+    private const float FeintBackoff = 1.5f;
+    private const float FeintMaxDist = 6f;
+
+    // ─── 搜刮游荡：最后目击记忆有效期（超过后不再偏向玩家方向） ───
+    private const float HuntMemoryTime = 90f;
 
     /// <summary>是否已投降（搜身菜单与 hover 提示用）</summary>
     public bool IsSurrendered => _surrendered;
@@ -71,30 +84,35 @@ public sealed class RaiderBehavior : NpcBehaviorBase
         {
             var ctrl = NpcTargeting.FindController(NpcBody);
             if (ctrl != null)
-                NpcTargeting.BroadcastAlert(ctrl, Senses.LastKnownPlayerPos, 25f);
+                NpcTargeting.BroadcastAlert(ctrl, UseArbiter && _engage != null ? _engage.Position : Senses.LastKnownPlayerPos, 25f);
         }
+    }
+
+    /// <summary>低血撤离的一次性按层掷骰（深层老兵概率降低）。每帧在决策前调用，使 ShouldFlee 无副作用。</summary>
+    private void UpdateFleeDecision()
+    {
+        if (_fleeDecided) return;
+        if (NpcHealthState.GetCombatFitness(NpcBody) >= FleeHealthPercent) return;
+        _fleeDecided = true;
+        _fleeChosen = _rng.NextDouble() < (_depth >= 3 ? 0.35 : 0.7);
     }
 
     /// <summary>
     /// 分层撤离（§4.1）：血量&lt;25% 按层概率逃跑（深层老兵概率降低）；
-    /// 弹尽且近战劣势（玩家血量明显高于自己）也撤离。
+    /// 弹尽且近战劣势（交战目标血量明显高于自己）也撤离。
     /// </summary>
     protected override bool ShouldFlee()
     {
+        UpdateFleeDecision();
         var fitness = NpcHealthState.GetCombatFitness(NpcBody);
-        if (!_fleeDecided && fitness < FleeHealthPercent)
-        {
-            _fleeDecided = true;
-            _fleeChosen = _rng.NextDouble() < (_depth >= 3 ? 0.35 : 0.7);
-        }
         if (_fleeChosen && fitness < FleeHealthPercent)
             return true;
 
         if (Combat.OutOfAmmo)
         {
-            var player = Senses.CurrentPlayerBody;
-            if (player != null && player.alive &&
-                NpcHealthState.GetCombatFitness(player) > fitness * 1.3f)
+            var target = GetCombatBody();
+            if (target != null && target.alive &&
+                NpcHealthState.GetCombatFitness(target) > fitness * 1.3f)
                 return true;
         }
         return false;
@@ -102,11 +120,11 @@ public sealed class RaiderBehavior : NpcBehaviorBase
 
     /// <summary>
     /// 持枪型不进入近战 Attack 状态（避免贴脸站桩），射程带管理全在 Chase 中；
-    /// 近战型/弹尽后走基类默认转换。投降判定优先于一切战斗转换（P3）。
+    /// 近战型/弹尽后走基类默认转换。投降判定优先于一切战斗转换（P3）。旧链路专用。
     /// </summary>
     protected override void UpdateStateTransitions(float dt)
     {
-        if (HandleSurrender()) return;
+        if (HandleSurrender(dt)) return;
         base.UpdateStateTransitions(dt);
         if (State == NpcState.Attack && Combat.HasUsableGun())
             ChangeState(NpcState.Chase);
@@ -114,18 +132,24 @@ public sealed class RaiderBehavior : NpcBehaviorBase
 
     /// <summary>
     /// 投降（P3 §4.1）：血量&lt;20% 概率投降丢武器（深层老兵不投降）；
-    /// 投降期间原地不动不反抗；玩家走远 &gt;15 格重新敌对（追砍背刺目标）。
-    /// 返回 true=投降状态生效中（跳过战斗转换）。
+    /// 投降期间原地不动不反抗；最近存活玩家连续 3s 远于 15 格才重新敌对（追砍背刺目标）。
+    /// 距离按全部存活玩家计算而非"当前可见玩家"：玩家蹲到掩体后视线中断不应立即解除投降。
+    /// 每帧调用一次（旧链路在状态转换中，仲裁器在 BeforeArbiter 中）。返回 true=投降状态生效中。
     /// </summary>
-    private bool HandleSurrender()
+    private bool HandleSurrender(float dt)
     {
         if (_surrendered)
         {
-            var player = Senses.CurrentPlayerBody;
-            if (player == null || !player.alive ||
-                Vector2.Distance(NpcBody.transform.position, player.transform.position) > 15f)
+            if (Senses.NearestAlivePlayerDistance > SurrenderReleaseDist)
+                _surrenderReleaseTimer += dt;
+            else
+                _surrenderReleaseTimer = 0f;
+
+            if (_surrenderReleaseTimer >= SurrenderReleaseTime)
             {
                 _surrendered = false; // 玩家离开：重新敌对
+                _surrenderReleaseTimer = 0f;
+                DebugTools.NpcDbg.Log($"[Raider] #{NpcBody.GetInstanceID()} surrender released (players > {SurrenderReleaseDist} for {SurrenderReleaseTime}s)");
                 return false;
             }
             return true;
@@ -134,38 +158,48 @@ public sealed class RaiderBehavior : NpcBehaviorBase
         if (_surrenderRolled) return false;
         if (!NpcHealthState.Capture(NpcBody).ShouldSurrender) return false;
 
-
         _surrenderRolled = true;
         if (_depth >= 3 || _rng.NextDouble() >= 0.15) return false; // 深层老兵不投降
 
         _surrendered = true;
+        _surrenderReleaseTimer = 0f;
         if (NpcBody.HoldingItem(0)) NpcBody.DropItem(0); // 丢下武器
         ChangeState(NpcState.Idle);
         Dialogue.OnEvent("surrender");
+        Plugin.Log.LogInfo($"[Raider] #{NpcBody.GetInstanceID()} surrendered.");
         return true;
     }
 
-    /// <summary>搜刮游荡：保留原 Hunter 逻辑（50% 概率朝玩家方向游荡 8-15 格）。投降时原地不动。</summary>
+    /// <summary>投降中：原地不动，面向最近的玩家。</summary>
+    private void HoldSurrenderPose()
+    {
+        StopMoving();
+        var player = Senses.CurrentPlayerBody != null ? Senses.CurrentPlayerBody : Senses.NearestAlivePlayer;
+        if (player != null) FaceTarget(player.transform.position);
+    }
+
+    /// <summary>
+    /// 搜刮游荡：50% 概率朝最后目击方向游荡 8-15 格（候选点经可站立+连通验证）。投降时原地不动。
+    /// 进入本状态时玩家已不可见（可见会直接进入 Chase），因此方向只能取自最后目击记忆，
+    /// 记忆超过 HuntMemoryTime 后退化为锚点随机游荡。
+    /// </summary>
     protected override void TickDefaultState(float dt)
     {
         if (_surrendered)
         {
-            HasMoveTarget = false;
-            NpcBody.moveDir = Vector2.zero;
-            var player = Senses.CurrentPlayerBody;
-            if (player != null) FaceTarget(player.transform.position);
+            HoldSurrenderPose();
             return;
         }
 
-        if (TryFightAnimalThreat()) return;
-
         if (!HasMoveTarget || Vector2.Distance(NpcBody.transform.position, CurrentMoveTarget) < 2f)
         {
-            var player = Senses.CurrentPlayerBody;
-            if (player != null && UnityEngine.Random.value < 0.5f)
+            var npcPos = (Vector2)NpcBody.transform.position;
+            var hasLead = Senses.HasEverSeenPlayer && Senses.TimeSinceLastSeen < HuntMemoryTime;
+            var dir = hasLead ? (Senses.LastKnownPlayerPos - npcPos).normalized : Vector2.zero;
+            if (dir != Vector2.zero && UnityEngine.Random.value < 0.5f)
             {
-                var dir = ((Vector2)player.transform.position - (Vector2)NpcBody.transform.position).normalized;
-                SetMoveTarget((Vector2)NpcBody.transform.position + dir * UnityEngine.Random.Range(8f, 15f));
+                var center = npcPos + dir * UnityEngine.Random.Range(8f, 15f);
+                SetMoveTarget(RandomPointAround(center, 4f));
             }
             else
             {
@@ -174,19 +208,20 @@ public sealed class RaiderBehavior : NpcBehaviorBase
         }
     }
 
+    /// <summary>旧链路追击：目标恒为可见玩家。</summary>
+    protected override void TickChaseShared(float dt) =>
+        TickChaseTarget(dt, Senses.CurrentPlayerBody, Senses.CanSeePlayer, Senses.LastKnownPlayerPos);
+
     /// <summary>
     /// 持枪型射程带保持（§4.1）：过近后撤、过远逼近、带内停步点射；
-    /// LOS 断则逼近最后目击点；换弹窗口边退边走（§3.2 反制时机可读）。
+    /// LOS 断则逼近最后目击点；换弹窗口边退边走（§3.2 反制时机可读）。无枪/弹尽走近战追击。
     /// 移动统一走 SetMoveTarget → FollowPath → NpcMotor（v2 不变量），不旁路写 moveDir。
     /// </summary>
-    protected override void TickChaseShared(float dt)
+    private void TickChaseTarget(float dt, Body? target, bool visible, Vector2 lastKnown)
     {
-        if (TryFightAnimalThreat()) return;
-
-        var player = Senses.CurrentPlayerBody;
-        if (player == null || !player.alive || !Combat.HasUsableGun())
+        if (target == null || !target.alive || !Combat.HasUsableGun())
         {
-            TickMeleeChase(dt, player);
+            TickMeleeChase(dt, target, visible, lastKnown);
             return;
         }
 
@@ -197,31 +232,30 @@ public sealed class RaiderBehavior : NpcBehaviorBase
             Dialogue.OnEvent("reload");
         }
 
-        var npcPos = (Vector2)NpcBody.transform.position;
-        var playerPos = (Vector2)player.transform.position;
-        var dist = Vector2.Distance(npcPos, playerPos);
-
         // LOS 断：逼近最后目击点（§4.1）
-        if (!Senses.CanSeePlayer)
+        if (!visible)
         {
-            SetMoveTarget(Senses.LastKnownPlayerPos);
+            SetMoveTarget(lastKnown);
             return;
         }
 
-        FaceTarget(playerPos);
+        var npcPos = (Vector2)NpcBody.transform.position;
+        var targetPos = (Vector2)target.transform.position;
+        var dist = Vector2.Distance(npcPos, targetPos);
+        FaceTarget(targetPos, LookPriority.Combat);
 
         // 换弹窗口：边退边走
         if (Combat.IsReloading)
         {
             if (dist < ReloadKeepAwayDist)
             {
-                var awayDir = (npcPos - playerPos).normalized;
+                var awayDir = (npcPos - targetPos).normalized;
                 if (awayDir == Vector2.zero) awayDir = Vector2.right;
                 SetMoveTarget(npcPos + awayDir * 6f);
             }
             else
             {
-                HasMoveTarget = false;
+                StopMoving();
             }
             return;
         }
@@ -229,92 +263,223 @@ public sealed class RaiderBehavior : NpcBehaviorBase
         if (dist < ShootMinDist)
         {
             // 过近后撤
-            var awayDir = (npcPos - playerPos).normalized;
+            var awayDir = (npcPos - targetPos).normalized;
             if (awayDir == Vector2.zero) awayDir = Vector2.right;
             SetMoveTarget(npcPos + awayDir * (ShootMinDist - dist + 3f));
         }
         else if (dist > ShootMaxDist)
         {
             // 过远逼近
-            SetMoveTarget(playerPos);
+            SetMoveTarget(targetPos);
         }
         else
         {
             // 带内停步点射（TryShoot 内部管理点射节奏/弹药/换弹）
-            HasMoveTarget = false;
-            var targetSpeed = player.rb != null ? player.rb.velocity.magnitude : 0f;
-            Combat.TryShoot(playerPos, targetSpeed);
+            StopMoving();
+            var targetSpeed = target.rb != null ? target.rb.velocity.magnitude : 0f;
+            Combat.TryShoot(targetPos, targetSpeed);
         }
     }
 
     /// <summary>
-    /// 近战追击 + 迂回走位（P3）：接近过程中横向偏移包抄（2-4s 换向），
-    /// 避免"直线冲脸变靶子"；贴脸/无视线回退基类逻辑。
+    /// 近战追击 + 佯动（P3）：每 2-4s 在 6 格内短暂水平后撤 1.5 格再压上，
+    /// 避免"直线冲脸变靶子"；贴脸/无视线时直接走向目标（贴脸攻击由基类追击顺手攻击处理）。
+    /// 旧实现用 2D 垂线 (-dir.y, dir.x) 做"侧向包抄"，横版中等于目标上下 2.5 格，
+    /// 目标点常落在地里/空中触发不可达协议，已废弃。
     /// </summary>
-    private void TickMeleeChase(float dt, Body? player)
+    private void TickMeleeChase(float dt, Body? target, bool visible, Vector2 lastKnown)
     {
-        if (player == null || !player.alive || !Senses.CanSeePlayer)
+        if (target == null || !target.alive || !visible)
         {
-            base.TickChaseShared(dt);
+            // 旧链路：不可见即无目标（与重构前 base.TickChaseShared 一致）；仲裁器：视线滞后期内继续压向最后位置
+            if (visible || UseArbiter) SetMoveTarget(lastKnown);
             return;
         }
 
         var npcPos = (Vector2)NpcBody.transform.position;
-        var playerPos = (Vector2)player.transform.position;
-        var dist = Vector2.Distance(npcPos, playerPos);
+        var targetPos = (Vector2)target.transform.position;
+        var dist = Vector2.Distance(npcPos, targetPos);
 
-        // 贴脸直接打（基类 Chase 攻击块处理）
+        // 贴脸直接走向目标（基类 TickChaseMeleeOpportunity 负责攻击）
         if (dist <= Definition.AttackRange + 1f)
         {
-            base.TickChaseShared(dt);
+            SetMoveTarget(targetPos);
             return;
         }
 
-        _strafeTimer -= dt;
-        if (_strafeTimer <= 0f)
+        _feintCycleTimer -= dt;
+        if (_feintCycleTimer <= 0f)
         {
-            _strafeTimer = 2f + (float)_rng.NextDouble() * 2f;
-            _strafeDir = -_strafeDir;
+            _feintCycleTimer = 2f + (float)_rng.NextDouble() * 2f;
+            _feintTimer = FeintDuration;
         }
 
-        var dir = (playerPos - npcPos).normalized;
-        var perp = new Vector2(-dir.y, dir.x) * (_strafeDir * 2.5f);
-        SetMoveTarget(playerPos + perp);
-        FaceTarget(playerPos);
+        if (_feintTimer > 0f)
+        {
+            _feintTimer -= dt;
+            if (dist < FeintMaxDist)
+            {
+                // 水平后撤（保持当前高度，不制造空中/地下目标点）
+                var side = npcPos.x >= targetPos.x ? 1f : -1f;
+                SetMoveTarget(new Vector2(npcPos.x + side * FeintBackoff, npcPos.y));
+                FaceTarget(targetPos, LookPriority.Combat);
+                return;
+            }
+        }
+
+        SetMoveTarget(targetPos);
+        FaceTarget(targetPos, LookPriority.Combat);
     }
 
-    /// <summary>
-    /// 动物反击（§4.3）：玩家不可见时，近身动物为当前目标。
-    /// 近战范围内 TryAttackAnimal；持枪型在射程带内直接射击（TurretScript.Shoot 的
-    /// animalDamage 分支，TurretScript.cs:153-158）。
-    /// </summary>
-    private bool TryFightAnimalThreat()
+    // ─── 任务仲裁（行为层重构方案 §3.5）。旧链路 = UpdateStateTransitions + TickState，配置关闭时使用 ───
+
+    private const int BandSurrender = 100;
+    private const int BandFlee = 90;
+    private const int BandEngage = 70;
+    private const int BandAnimal = 60;
+    private const int BandInvestigate = 50;
+    private const int BandSelfTreat = 30;
+    private const int BandWander = 10;
+
+    /// <summary>交战目标视线滞后（与旧链路 CanSeePlayerWithHysteresis 相同的 0.3s）。</summary>
+    private const float EngageLostSightDelay = 0.3f;
+
+    /// <summary>本帧交战目标（威胁表中得分最高的可见 Body，失去视线后保留 0.3s）。BeforeArbiter 刷新。</summary>
+    private ThreatEntry? _engage;
+
+    protected override bool SupportsTasks => true;
+
+    /// <summary>仲裁器模式下的交战目标 = 威胁表选出的玩家或伙伴（可见时）；旧链路仍为可见玩家。</summary>
+    protected override Body? GetCombatBody() =>
+        UseArbiter ? (_engage is { Visible: true } e ? e.Body : null) : base.GetCombatBody();
+
+    protected override bool BeforeArbiter(float dt)
     {
-        if (Senses.CanSeePlayer) return false; // 玩家主目标优先
-        var threat = Senses.CurrentAnimalThreat;
-        if (threat == null) return false;
+        HandleSurrender(dt);
+        UpdateFleeDecision();
 
-        var npcPos = (Vector2)NpcBody.transform.position;
-        var threatPos = (Vector2)threat.transform.position;
-        var dist = Vector2.Distance(npcPos, threatPos);
-        FaceTarget(threatPos);
+        var current = Threats.CurrentBody;
+        if (current != null)
+            _engage = current;
+        else if (_engage != null && !(_engage.IsAlive && Threats.Contains(_engage) &&
+                                      Time.time - _engage.LastSeenTime < EngageLostSightDelay))
+            _engage = null;
 
-        if (dist <= Definition.AttackRange)
+        if (_engage == null && !TryGetInvestigatePoint(out _))
+            ClearAggro(); // 记忆消失
+        return true;
+    }
+
+    /// <summary>调查点：威胁表 Body 记忆（含伙伴攻击者）与 Senses 玩家记忆（含同类警报）中较新的一个。</summary>
+    private bool TryGetInvestigatePoint(out Vector2 point)
+    {
+        var hasThreat = Threats.TryGetBodyMemory(out var threatPos, out var threatAge);
+        var hasSense = Senses.HasMemory && Senses.HasEverSeenPlayer;
+        if (hasSense && (!hasThreat || Senses.TimeSinceLastSeen <= threatAge))
         {
-            HasMoveTarget = false;
-            Combat.TryAttackAnimal(threat);
+            point = Senses.LastKnownPlayerPos;
+            return true;
         }
-        else if (Combat.HasUsableGun() && dist <= ShootMaxDist)
+        point = threatPos;
+        return hasThreat;
+    }
+
+    protected override void ConfigureTasks(NpcTaskArbiter a)
+    {
+        a.Add(new DelegateTask("Surrender", BandSurrender, BandSurrender,
+            score: () => _surrendered ? 1f : 0f,
+            tick: _ =>
+            {
+                if (!_surrendered) return TaskStatus.Succeeded;
+                HoldSurrenderPose();
+                return TaskStatus.Running;
+            },
+            enter: () => { if (State != NpcState.Idle) ChangeState(NpcState.Idle); }));
+
+        // 撤离：自然结束（超时/不再该逃）后 3s 内不再撤离——被追上时先回身反击，避免逐帧"逃-打"翻转
+        var flee = new DelegateTask("Flee", BandFlee, BandFlee,
+            score: () => _engage != null && ShouldFlee() ? 1f : 0f,
+            tick: _ =>
+            {
+                if (StateTimer > FleeMaxTime || !ShouldKeepFleeing()) return TaskStatus.Succeeded;
+                SetMoveTarget(GetFleePosition(_engage?.Position ?? Senses.LastKnownPlayerPos));
+                return TaskStatus.Running;
+            },
+            enter: () =>
+            {
+                MarkAggro();
+                ChangeState(NpcState.Flee);
+                StateTimer = 0f;
+            });
+        a.Add(flee);
+        flee.UseCooldown(Cooldowns.Create("raider.flee"), onSuccess: 3f);
+
+        a.Add(new DelegateTask("Engage", BandEngage, BandEngage,
+            score: () => _engage != null ? 1f : 0f,
+            tick: TickEngage,
+            enter: MarkAggro));
+        a.Add(CreateAnimalDefenseTask(BandAnimal, BandAnimal));
+        a.Add(new DelegateTask("Investigate", BandInvestigate, BandInvestigate,
+            score: () => _engage == null && InvestigateLastPos && IsAggro && !ShouldFlee() &&
+                         TryGetInvestigatePoint(out _) ? 1f : 0f,
+            tick: TickInvestigate,
+            enter: () => ChangeState(NpcState.Investigate),
+            exit: reason => { if (reason is TaskExitReason.Succeeded) ClearAggro(); }));
+        a.Add(CreateSelfTreatTask(BandSelfTreat, BandInvestigate));
+        a.Add(new DelegateTask("Wander", BandWander, BandWander,
+            score: () => 1f,
+            tick: dt =>
+            {
+                TickDefaultState(dt);
+                return TaskStatus.Running;
+            },
+            enter: () => { if (State != NpcState.Wander) ChangeState(NpcState.Wander); }));
+    }
+
+    /// <summary>交战：持枪恒为 Chase（射程带管理），近战按攻击范围滞后在 Chase/Attack 间切换。</summary>
+    private TaskStatus TickEngage(float dt)
+    {
+        var target = _engage;
+        if (target == null) return TaskStatus.Succeeded;
+        var body = target.Body;
+        var dist = Vector2.Distance(NpcBody.transform.position, target.Position);
+
+        if (Combat.HasUsableGun())
         {
-            HasMoveTarget = false;
-            Combat.TryShoot(threatPos);
+            if (State != NpcState.Chase) ChangeState(NpcState.Chase);
         }
         else
         {
-            SetMoveTarget(threatPos);
+            TransitionToCombatState(dist);
         }
-        return true;
+
+        if (State == NpcState.Attack)
+        {
+            StopMoving(); // 仲裁器模式不再按 Attack 状态门控移动
+            TickAttackShared(dt);
+        }
+        else
+        {
+            TickChaseTarget(dt, body, target.Visible, target.Position);
+        }
+        return TaskStatus.Running;
     }
+
+    /// <summary>调查：前往最后目击点；到达后搜索 InvestigateSearchTime 或超过 InvestigateMaxTime 结束（退出时解除激怒）。</summary>
+    private TaskStatus TickInvestigate(float dt)
+    {
+        if (_engage != null || !TryGetInvestigatePoint(out var point)) return TaskStatus.Succeeded;
+        var arrived = Vector2.Distance(NpcBody.transform.position, point) < 3f;
+        if ((arrived && StateTimer > InvestigateSearchTime) || StateTimer > InvestigateMaxTime)
+            return TaskStatus.Succeeded;
+        SetMoveTarget(point);
+        return TaskStatus.Running;
+    }
+
+    /// <summary>调试描述（npcai status）。</summary>
+    internal string DescribeRaider() =>
+        $"engage={(_engage == null ? "-" : $"{_engage.Kind}{(_engage.Visible ? "" : " lost")} d={_engage.DistToSelf:F0}")}" +
+        $" aggro={IsAggro} surrendered={_surrendered} flee={(_fleeDecided ? (_fleeChosen ? "chosen" : "declined") : "-")}";
 
     protected override float GetSpeedMultiplier() => State switch
     {

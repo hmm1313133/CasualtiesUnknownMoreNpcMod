@@ -24,13 +24,13 @@ public sealed class DefensiveBehavior : NpcBehaviorBase
     /// <summary>
     /// 被攻击时调用，激怒NPC。
     /// </summary>
-    public void Provocate()
+    /// <param name="attackerPos">攻击者位置（基类 OnHit 已解析；未知时为 null，且基类已完成 AlertTo）。</param>
+    public void Provocate(Vector2? attackerPos = null)
     {
         _provoked = true;
         _provTimer = 0f;
-        var player = PlayerCamera.main?.body;
-        if (player != null)
-            Senses.AlertTo(player.transform.position);
+        if (attackerPos.HasValue)
+            Senses.AlertTo(attackerPos.Value);
         Dialogue.OnEvent("provoked");
     }
 

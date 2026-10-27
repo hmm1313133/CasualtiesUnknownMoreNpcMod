@@ -20,7 +20,7 @@ internal static class ManeuverGen
     private delegate InputFrame Policy(int frame, in State s);
 
     private const int MaxFrames = 300;
-    private const float MaxFallHeight = 75f;   // 冲击比 2.0 约对应 60+ 格落差，由 MaxPlannableImpact 截断
+    private const float AbsFallGuard = 200f;    // 兜底；正常由冲击比截断
     private const float WindowStep = 0.25f;
     private const int WindowSteps = 10;
     private const float EdgeOvershoot = 0.45f;   // 起跳窗口可越过段端格中心（含土狼余量）
@@ -74,7 +74,9 @@ internal static class ManeuverGen
                 o.Ok = true; o.End = s.Center; o.LandVy = vy; o.Frames = i + 1; o.EndState = s;
                 return o;
             }
-            if (s.Center.y < start.Center.y - MaxFallHeight) return o;
+            // 下落速度已超过可生成的冲击上限：之后落地只会更重，提前截断（不按固定高度截断）
+            if (s.Rope < 0 && FallImpactRatio(s.Vel.y, p.BaseJumpSpeed) > GenMaxImpact + 0.15f) return o;
+            if (s.Center.y < start.Center.y - AbsFallGuard) return o;
         }
         return o;
     }
@@ -110,23 +112,23 @@ internal static class ManeuverGen
         var cands = new List<Maneuver>();
         var samples = Samples(s);
         float rise = p.JumpSpeed * p.JumpMult * p.JumpSpeed * p.JumpMult / (2f * Mathf.Abs(p.GravityY * p.GravityScale));
+        _cover.Clear();
+        // 走出边缘先做：它不耗体力，同一目标段优先由它占位
+        for (sbyte dir = -1; dir <= 1; dir += 2)
+            TryWalkOff(s, dir, rise, in p, bucket, cands);
         foreach (var x in samples)
         {
-            for (sbyte dir = -1; dir <= 1; dir += 2)
+            // 起跳初速：0、±0.5max、±max（需要跑道）；空中方向由包络/转向策略决定
+            for (int r = 0; r < 5; r++)
             {
-                for (int r = 0; r < 3; r++)
-                {
-                    float vx = dir * p.MaxSpeed * (r * 0.5f);
-                    if (r > 0 && !HasRunway(s, x, dir, vx, bucket)) continue;
-                    for (int air = 0; air < 3; air++)
-                        TryJump(s, x, dir, vx, r, air, in p, bucket, cands);
-                }
-                TryWallChains(s, x, dir, rise, in p, bucket, cands);
+                float vx = r == 0 ? 0f : (r <= 2 ? 0.5f : 1f) * p.MaxSpeed * ((r & 1) == 1 ? 1f : -1f);
+                sbyte dir = vx > 0f ? (sbyte)1 : vx < 0f ? (sbyte)-1 : (sbyte)0;
+                if (dir != 0 && !HasRunway(s, x, dir, vx, bucket)) continue;
+                FanOut(s, ManeuverKind.Jump, dir, (byte)r, x, vx, State.Standing(s.BodyCenterAt(x), vx), true, rise, in p, bucket, cands);
             }
+            for (sbyte dir = -1; dir <= 1; dir += 2)
+                TryWallChains(s, x, dir, rise, in p, bucket, cands);
         }
-        for (sbyte dir = -1; dir <= 1; dir += 2)
-            for (int air = 0; air < 3; air++)
-                TryWalkOff(s, dir, air, in p, bucket, cands);
         TryRopes(s, samples, rise, in p, bucket, cands);
 
         Select(cands, edges, in p, bucket);
@@ -182,23 +184,128 @@ internal static class ManeuverGen
         }
     }
 
-    private static void TryJump(Span s, float x, sbyte dir, float vx, int runup, int air, in Params p, int bucket, List<Maneuver> cands)
+    // ───────────────────────── 空中机动：包络 + 定向转向 ─────────────────────────
+    //
+    // 空中横向控制很强（|vx|<max 时满推力 moveForce；无输入时每帧阻尼 1-slowdown*0.5*leg），同一次起跳/走出
+    // 可以落到一整片区域里的任何平台上。做法：
+    //   1. 包络：全程按左、全程按右各仿真一次（本身也是两条候选），得到可达的水平范围；
+    //   2. 在"起跳点 ± 最大水平速度×下落时间"、向下到最大可规划冲击比对应深度的矩形里收集地面段；
+    //   3. 对每个候选段算一个瞄准点，用闭环转向策略（按剩余下落时间求所需 vx，bang-bang 输入）仿真；
+    //      落到哪个段就生成哪条边（中途先落到别的平台也照样成边）。
+    // 每个目标段最多 MaxPerTarget 条候选，后续采样点不再重复瞄准已覆盖的段，控制仿真次数。
+
+    private const int MaxSteerPerLaunch = 8;
+    private const int MaxPerTarget = 2;
+    private const int MaxReachCells = 24;
+    private const int MaxDropCells = 64;
+
+    private static readonly Dictionary<Span, int> _cover = new();
+    private static readonly List<Span> _spanScratch = new();
+    private static readonly List<(float pri, Span s, float tx)> _targets = new();
+
+    /// <summary>
+    /// 空中转向：按到达目标高度所需时间求期望 vx，偏差超出一帧加速量就推/反推，否则松手。
+    /// 目标高于可达顶点时按顶点时间瞄准（结果交给仿真判定）。
+    /// </summary>
+    private static sbyte SteerX(Vector2 c, Vector2 v, float tx, float ty, in Params p)
     {
-        Policy pol = air switch
+        float g = Mathf.Max(0.1f, -p.GravityY * p.GravityScale);
+        float disc = v.y * v.y + 2f * g * (c.y - ty);
+        float t = disc >= 0f ? (v.y + Mathf.Sqrt(disc)) / g : Mathf.Max(v.y / g, Dt);
+        float lead = Mathf.Max(t * 0.8f - 0.05f, Dt * 2f); // 提前到位，避免侧面撞上平台边缘
+        float want = (tx - c.x) / lead;
+        float band = p.MoveForce / p.Mass * Dt * 1.5f;
+        float gap = want - v.x;
+        if (gap > band) return 1;
+        if (gap < -band) return -1;
+        return 0;
+    }
+
+    /// <summary>从 launch 状态展开一组空中机动。jump=true 时首帧调用 Jump()（地面起跳）。</summary>
+    private static void FanOut(Span s, ManeuverKind kind, sbyte dir, byte variant, float x, float vx, State launch,
+        bool jump, float rise, in Params p, int bucket, List<Maneuver> cands)
+    {
+        float minX = launch.Center.x, maxX = launch.Center.x;
+
+        // 1) 包络
+        for (int e = 0; e < 2; e++)
         {
-            0 => (int f, in State st) => new InputFrame(dir, F(f == 0)),
-            1 => (int f, in State st) => f == 0 ? new InputFrame(dir, InputFrame.FlagJump) : new InputFrame(st.Vel.y > 0f ? dir : (sbyte)0),
-            _ => (int f, in State st) => f == 0 ? new InputFrame(dir, InputFrame.FlagJump) : new InputFrame(st.Vel.y > 0f ? dir : (sbyte)-dir),
-        };
-        var o = Simulate(State.Standing(s.BodyCenterAt(x), vx), pol, in p, MaxFrames);
-        if (!o.Ok) return;
+            sbyte h = e == 0 ? (sbyte)-1 : (sbyte)1;
+            Policy hold = (int f, in State st) => new InputFrame(h, F(f == 0 && jump));
+            var o = Simulate(launch, hold, in p, MaxFrames);
+            foreach (var pt in _traj) { if (pt.x < minX) minX = pt.x; if (pt.x > maxX) maxX = pt.x; }
+            if (o.Ok) AddAir(s, kind, dir, (byte)(variant * 16 + e), x, vx, jump, in o, in p, bucket, cands);
+        }
+
+        // 2) 候选目标段
+        float g = Mathf.Max(0.1f, -p.GravityY * p.GravityScale);
+        float vy0 = jump ? p.JumpSpeed * p.JumpMult : launch.Vel.y;
+        float vMax = GenMaxImpact * p.BaseJumpSpeed;
+        float drop = Mathf.Min(MaxDropCells, vMax * vMax / (2f * g) - Mathf.Max(0f, vy0 * vy0 / (2f * g)));
+        var lc = WorldGrid.BodyCenterToStandCell(launch.Center);
+        int reach = Mathf.Min(MaxReachCells, Mathf.CeilToInt(Mathf.Max(maxX - launch.Center.x, launch.Center.x - minX)) + 6);
+        int up = jump ? Mathf.CeilToInt(rise) + 1 : 0;
+        SurfaceGraph.CollectSpans(lc.x - reach, lc.x + reach, lc.y - Mathf.CeilToInt(drop), lc.y + up, _spanScratch);
+
+        _targets.Clear();
+        foreach (var t in _spanScratch)
+        {
+            if (t.SameAs(s) || t.Stale) continue;
+            _cover.TryGetValue(t, out int covered);
+            if (covered >= MaxPerTarget) continue;
+            // 粗可达性：到达该段高度时，水平方向最多移动 max*t（再加初速贡献）
+            float ty = WorldGrid.StandCellToBodyCenter(0, t.YMax).y;
+            float disc = vy0 * vy0 + 2f * g * (launch.Center.y - ty);
+            if (disc < 0f) continue; // 高于顶点
+            float tt = (vy0 + Mathf.Sqrt(disc)) / g;
+            float natural = launch.Center.x + vx * Mathf.Min(tt, 0.5f);
+            float r = p.MaxSpeed * tt + 0.8f;
+            float lo = Mathf.Max(t.WorldXMin, natural - r), hi = Mathf.Min(t.WorldXMax, natural + r);
+            if (lo > hi) continue;
+            // 瞄准点：离"不转向"的自然落点最近的点，且距段端至少 0.6（宽度允许时）
+            float innerLo = t.WorldXMin + 0.6f, innerHi = t.WorldXMax - 0.6f;
+            float tx = Mathf.Clamp(natural, lo, hi);
+            if (innerLo <= innerHi) tx = Mathf.Clamp(tx, Mathf.Max(lo, innerLo), Mathf.Max(Mathf.Min(hi, innerHi), Mathf.Max(lo, innerLo)));
+            float pri = covered * 1000f + Mathf.Abs(tx - natural) + Mathf.Abs(ty - launch.Center.y) * 0.25f;
+            _targets.Add((pri, t, tx));
+        }
+        _targets.Sort((a, b) => a.pri.CompareTo(b.pri));
+
+        // 3) 定向转向
+        int n = Mathf.Min(MaxSteerPerLaunch, _targets.Count);
+        for (int k = 0; k < n; k++)
+        {
+            var (_, t, tx) = _targets[k];
+            _cover.TryGetValue(t, out int covered);
+            if (covered >= MaxPerTarget) continue;
+            float ty = t.BodyCenterAt(tx).y;
+            float jv = p.JumpSpeed * p.JumpMult;
+            var pp = p;
+            Policy steer = (int f, in State st) =>
+            {
+                var v = st.Vel;
+                bool j = f == 0 && jump;
+                if (j) v.y = jv;
+                return new InputFrame(SteerX(st.Center, v, tx, ty, in pp), F(j));
+            };
+            var o = Simulate(launch, steer, in p, MaxFrames);
+            if (o.Ok) AddAir(s, kind, dir, (byte)(variant * 16 + 2 + Mathf.Min(k, 13)), x, vx, jump, in o, in p, bucket, cands);
+        }
+    }
+
+    private static void AddAir(Span s, ManeuverKind kind, sbyte dir, byte variant, float x, float vx, bool jump,
+        in Outcome o, in Params p, int bucket, List<Maneuver> cands)
+    {
         var to = SurfaceGraph.SpanUnderBody(o.End);
         if (to == null || to.SameAs(s)) return;
-        var m = Make(s, to, ManeuverKind.Jump, dir, (byte)(runup * 4 + air), x, vx, in o, in p, bucket,
+        if (kind == ManeuverKind.Jump && dir == 0) dir = (sbyte)(o.End.x >= x ? 1 : -1);
+        var m = Make(s, to, kind, dir, variant, x, vx, in o, in p, bucket,
             _script.ToArray(), _traj.ToArray(), System.Array.Empty<int>());
         if (m == null) return;
-        m.CorrectFromFrame = 1;
+        m.CorrectFromFrame = jump ? 1 : 0;
         cands.Add(m);
+        _cover.TryGetValue(to, out int c);
+        _cover[to] = c + 1;
     }
 
     /// <summary>离地判定点：身体中心越过段端格中心 0.5 以上且已离地（执行层用同一判据定 t0）。</summary>
@@ -216,26 +323,13 @@ internal static class ManeuverGen
         return false;
     }
 
-    private static void TryWalkOff(Span s, sbyte dir, int air, in Params p, int bucket, List<Maneuver> cands)
+    /// <summary>走出边缘：满速走到离地点，之后与跳跃共用包络 + 转向展开（空中可减速贴回崖壁下方，也可横飘到远处平台）。</summary>
+    private static void TryWalkOff(Span s, sbyte dir, float rise, in Params p, int bucket, List<Maneuver> cands)
     {
         float edgeX = dir > 0 ? s.WorldXMax : s.WorldXMin;
         var st = State.Standing(s.BodyCenterAt(s.ClampWorldX(edgeX - dir * 1.5f)), dir * p.MaxSpeed);
         if (!PreWalkToLiftoff(ref st, s, dir, in p)) return;
-        Policy pol = air switch
-        {
-            0 => (int f, in State x) => new InputFrame(dir),
-            1 => (int f, in State x) => new InputFrame(0),
-            _ => (int f, in State x) => new InputFrame((sbyte)-dir),
-        };
-        var o = Simulate(st, pol, in p, MaxFrames);
-        if (!o.Ok) return;
-        var to = SurfaceGraph.SpanUnderBody(o.End);
-        if (to == null || to.SameAs(s)) return;
-        var m = Make(s, to, ManeuverKind.WalkOff, dir, (byte)air, st.Center.x, st.Vel.x, in o, in p, bucket,
-            _script.ToArray(), _traj.ToArray(), System.Array.Empty<int>());
-        if (m == null) return;
-        m.CorrectFromFrame = 0;
-        cands.Add(m);
+        FanOut(s, ManeuverKind.WalkOff, dir, 0, st.Center.x, st.Vel.x, st, false, rise, in p, bucket, cands);
     }
 
     private static void TryWallChains(Span s, float x, sbyte side, float rise, in Params p, int bucket, List<Maneuver> cands)
@@ -395,14 +489,31 @@ internal static class ManeuverGen
         if (!o.Ok) return null;
         var to = SurfaceGraph.SpanUnderBody(o.End);
         if (to == null) return null;
-        float fall = FallCost(FallImpactRatio(o.LandVy, p.BaseJumpSpeed));
         return new Maneuver
         {
             From = to, To = to, Kind = ManeuverKind.Recover, Dir = holdX, Variant = (byte)(wallJumpFirst ? 1 : 0),
             Script = _script.ToArray(), Trajectory = _traj.ToArray(),
             WallJumpFrames = _wall.ToArray(), CorrectFromFrame = wallJumpFirst ? 1 : 0,
-            LandX = o.End.x, Duration = o.Frames * Dt, FallDamage = fall, Bucket = bucket,
-            Cost = o.Frames * Dt + fall,
+            LandX = o.End.x, Duration = o.Frames * Dt, Impact = FallImpactRatio(o.LandVy, p.BaseJumpSpeed), Bucket = bucket,
+            Cost = o.Frames * Dt,
+        };
+    }
+
+    /// <summary>空中恢复：朝指定落点 x 转向（与边生成同一控制律）。</summary>
+    internal static Maneuver? RecoverSteer(State start, float tx, float ty, in Params p, int bucket)
+    {
+        var pp = p;
+        Policy pol = (int f, in State st) => new InputFrame(SteerX(st.Center, st.Vel, tx, ty, in pp));
+        var o = Simulate(start, pol, in p, MaxFrames);
+        if (!o.Ok) return null;
+        var to = SurfaceGraph.SpanUnderBody(o.End);
+        if (to == null) return null;
+        return new Maneuver
+        {
+            From = to, To = to, Kind = ManeuverKind.Recover, Dir = (sbyte)(tx >= start.Center.x ? 1 : -1), Variant = 2,
+            Script = _script.ToArray(), Trajectory = _traj.ToArray(), CorrectFromFrame = 0,
+            LandX = o.End.x, Duration = o.Frames * Dt, Impact = FallImpactRatio(o.LandVy, p.BaseJumpSpeed), Bucket = bucket,
+            Cost = o.Frames * Dt,
         };
     }
 
@@ -412,8 +523,7 @@ internal static class ManeuverGen
         in Outcome o, in Params p, int bucket, InputFrame[] script, Vector2[] traj, int[] wall)
     {
         float impact = FallImpactRatio(o.LandVy, p.BaseJumpSpeed);
-        if (impact > MaxPlannableImpact) return null; // 要害受伤概率显著：不作为可规划边
-        float fall = FallCost(impact);
+        if (impact > GenMaxImpact) return null; // 超过健康腿部的脱臼起点：任何伤情下都不可走
         float stamina = (o.Jumps - wall.Length) * 1f + wall.Length * 0.7f;
         float dur = o.Frames * Dt;
         return new Maneuver
@@ -421,23 +531,36 @@ internal static class ManeuverGen
             From = from, To = to, Kind = kind, Dir = dir, Variant = variant,
             LaunchXMin = x, LaunchXMax = x, RequiredVx = vx, VxTol = 0.05f * p.MaxSpeed,
             Script = script, Trajectory = traj, WallJumpFrames = wall,
-            LandX = o.End.x, Duration = dur, FallDamage = fall, Stamina = stamina, Bucket = bucket,
-            // 体力系数 0.3：跳一次≈0.3s 步行；下落本身只计时间（WalkOff 无体力），不再被当成"危险动作"
-            Cost = dur + 0.3f * stamina + fall + (to.Toxic ? 4f : 0f) + (Mathf.Abs(vx) > 0.1f ? 0.1f : 0f),
+            LandX = o.End.x, Duration = dur, Impact = impact, Stamina = stamina, Bucket = bucket,
+            // 体力系数 0.3：跳一次≈0.3s 步行。落地伤害不在这里：由搜索按 NPC 当前伤情（FallRisk）另算
+            Cost = dur + 0.3f * stamina + (to.Toxic ? 4f : 0f) + (Mathf.Abs(vx) > 0.1f ? 0.1f : 0f),
         };
     }
 
-    /// <summary>每个目标段保留代价最低的边，外加一条起跳位置明显不同的备选；再为入选边求窗口与容差。</summary>
+    /// <summary>
+    /// 每个目标段保留：按健康状态综合代价最低的一条；冲击明显更小的一条（伤情加重时搜索会改选它）；
+    /// 起跳位置明显不同的一条。再为入选边求窗口与容差。
+    /// </summary>
     private static void Select(List<Maneuver> cands, List<Maneuver> edges, in Params p, int bucket)
     {
-        cands.Sort((a, b) => a.Cost.CompareTo(b.Cost));
+        var healthy = FallRisk.Healthy;
+        cands.Sort((a, b) => (a.Cost + healthy.Cost(a.Impact)).CompareTo(b.Cost + healthy.Cost(b.Impact)));
         var kept = new Dictionary<long, List<Maneuver>>();
         foreach (var m in cands)
         {
             var key = m.To.GeoKey;
-            if (!kept.TryGetValue(key, out var list)) kept[key] = list = new List<Maneuver>(2);
-            if (list.Count >= 2) continue;
-            if (list.Count == 1 && list[0].Kind == m.Kind && Mathf.Abs(list[0].LaunchXMin - m.LaunchXMin) < 2f) continue;
+            if (!kept.TryGetValue(key, out var list)) kept[key] = list = new List<Maneuver>(3);
+            if (list.Count >= 3) continue;
+            if (list.Count > 0)
+            {
+                bool softer = true, distinct = true;
+                foreach (var k in list)
+                {
+                    if (m.Impact > k.Impact - 0.25f || m.Impact <= 1f && k.Impact <= 1f) softer = false;
+                    if (k.Kind == m.Kind && Mathf.Abs(k.LaunchXMin - m.LaunchXMin) < 2f) distinct = false;
+                }
+                if (!softer && !distinct) continue;
+            }
             list.Add(m);
         }
         foreach (var list in kept.Values)
@@ -496,7 +619,7 @@ internal static class ManeuverGen
             float tol = t * p.MaxSpeed;
             float slow = m.RequiredVx - sign * tol;
             float fast = Mathf.Clamp(m.RequiredVx + sign * tol, -p.MaxSpeed, p.MaxSpeed);
-            if (Mathf.Abs(m.RequiredVx) < 0.01f) slow = -sign * tol;
+            if (Mathf.Abs(m.RequiredVx) < 0.01f) { slow = -tol; fast = tol; } // 静止起跳：两个方向的残余速度都要验证
             if (ReplayLands(LaunchState(m, c, slow, in p, out _), m.Script, in p, m.To)
                 && ReplayLands(LaunchState(m, c, fast, in p, out _), m.Script, in p, m.To))
             {

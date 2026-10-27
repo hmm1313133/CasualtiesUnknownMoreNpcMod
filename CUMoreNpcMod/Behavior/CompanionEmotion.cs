@@ -263,6 +263,12 @@ public sealed class CompanionEmotion
         IsMindwiped = true;
         Mood = 0f;
         Trauma = 0f;
+        // 崩溃进程清除：麻木后 Tick 直接返回，不会再由 Mood 重新推导，必须在此显式归零，
+        // 否则 Crisis 永久停留在 Despair，伙伴苏醒后一直蜷缩原地。
+        Crisis = CompanionCrisisStage.None;
+        _breakingTimer = 0f;
+        _crisisNeglectTimer = 0f;
+        _despairTimer = 0f;
     }
 
     // ─── 持久化 ───

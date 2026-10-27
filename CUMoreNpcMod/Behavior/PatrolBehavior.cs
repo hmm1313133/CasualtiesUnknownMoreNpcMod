@@ -44,7 +44,7 @@ public sealed class PatrolBehavior : NpcBehaviorBase
 
         if (PatrolPoints.Count == 0)
         {
-            NpcBody.moveDir = Vector2.zero;
+            StopMoving();
             return;
         }
 
