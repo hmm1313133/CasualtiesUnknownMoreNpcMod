@@ -378,76 +378,38 @@ v0.10.0.0 (2026-10-28)
 Behavior layer rebuild (single intent output + task arbiter) and the
 input-sequence pathfinding planner.
 
-- Single intent output (NpcIntent): behaviors no longer write Body.moveDir or
-  targetLookPos directly; they submit move / look / crouch intents and the base
-  class applies them once at the end of the tick. Look is now a priority
-  channel (Ambient < Task < Combat), so branches no longer overwrite each other
-  in the same frame.
-- Task arbiter (NpcTaskArbiter): decision making moved from a fixed priority
-  if-chain to bidding tasks. Each task declares a band and a shield band, so
-  low-band tasks cannot preempt high-band ones and a shielded task is only
-  interrupted by a higher band that also clears the shield. Same-band
-  challenges need 1.25x the running score plus a 0.5s minimum dwell, which
-  stops flip-flopping. Lifecycle is Score -> Enter -> Tick -> Exit with explicit
-  exit reasons (succeeded / failed / preempted / timeout / aborted / reset),
-  per-task timeouts and retry delays, and a ring log of switches (npcai log).
-- Cooldown table: cooldowns live in one table and tick unconditionally every
-  frame (with "extend to at least" and clear), replacing timers that only
-  advanced when their branch happened to run.
-- Perception layer: NpcBlackboard (read-only view of senses / combat / threats /
-  inventory), ThreatBook (damage-to-me / damage-to-owner / visible hostile NPCs /
-  animals, with weights, memory and LOS checks), NpcInventoryCache, and
-  CompanionOwnerView for multiplayer ownership.
-- Damage event bridge: after native damage resolves, a snapshot diff (skin /
-  muscle / bleeding / blood / brain / internal bleeding) yields a severity value
-  that is dispatched to the behavior layer. Hits on the player are forwarded to
-  their Companion; animal attacks are recorded as well.
-- Raider task set: Surrender(100) / Flee(90) / Engage(70) / Animal(60) /
-  Investigate(50) / SelfTreat(30) / Wander(10).
-- Companion task set: EmergencyRescue(90) / BleedAid(90) / Intervention(85) /
-  Defend(70) / SelfTreat(65) / Breakdown(60) / Care(50) / Hug and Comfort(40) /
-  MedShare / NightWatch(30) / Order(10).
-- Input-sequence pathfinding planner: WorldGrid (64x64 chunk cache read from
-  worldBlocks plus dynamic obstacles), SurfaceGraph (ground spans), ManeuverGen
-  (forward simulation of discrete input primitives with launch windows and
-  speed tolerance), SurfacePlanner (span-graph A* with incremental cross-frame
-  search), PlanExecutor (frame-by-frame script replay with closed-loop
-  correction and mid-air recovery), and SurfaceNavigator (entry point that falls
-  back to the old reactive pipeline when it cannot handle a request).
+- Single intent output (NpcIntent): behaviors submit move / look / crouch
+  intents and the base class applies them once per tick; look is priority-based
+  (Ambient < Task < Combat), so branches no longer overwrite each other.
+- Task arbiter (NpcTaskArbiter): decisions are now bidding tasks with bands and
+  shields (no low-band preemption), same-band hysteresis (1.25x score, 0.5s
+  dwell), per-task timeout / retry, and a switch log. Cooldowns moved into one
+  table that ticks every frame.
+- Perception and threat book: NpcBlackboard read-only view; ThreatBook tracks
+  damage-to-me / damage-to-owner / visible enemies and animals with weights and
+  memory. Native damage is diffed into a severity value and dispatched to the
+  behavior layer.
+- Task sets: Raider (surrender / flee / engage / animal / investigate /
+  self-treat / wander) and Companion (rescue / bleed-aid / intervention /
+  defend / self-treat / breakdown / care / social / night-watch / order).
+  Companion code split into partials plus per-task classes.
+- Input-sequence pathfinding: WorldGrid terrain -> SurfaceGraph spans ->
+  ManeuverGen simulated maneuver edges -> PlanExecutor frame-by-frame replay,
+  with SurfaceNavigator falling back to the old pipeline when it cannot plan.
 - New config: Behavior/TaskArbiter, Behavior/RaiderTargetCompanions,
   Behavior/RaiderCompanionTargetWeight, Pathfinding/InputSequencePlanner.
-- New console command: npcai [status|log [n]|arbiter on|off|config].
+  New command: npcai.
+- Improvements: Companion self-defense uses the threat table and measures
+  distance to both itself and its owner; Raiders can target Companions and
+  retaliate against attackers; multiplayer threat checks use the owner body
+  instead of the local camera player.
+- Fixes: Companion stayed crouched forever after Mindwipe; self-treatment
+  cooldown never advanced.
 
-Improvements:
-
-- Companion code split by responsibility (core / emotion / items, plus medical
-  and per-task classes) instead of one oversized update method.
-- Companion self-defense takes the highest-scoring visible threat and measures
-  engagement distance to both the Companion and its owner (targets closing on
-  you are always handled); retreats behind you below 30% health, or when unarmed
-  against an Elder Thornback.
-- Raiders can target Companions (weight 0.8 by default) and retaliate against
-  whoever hit them.
-- Multiplayer: threat evaluation no longer reads the local PlayerCamera.main
-  player; it uses the owner body, so Companions owned by remote players no
-  longer misjudge threats.
-- Pathfinding reliability: jump / crouch-jump edges for 1-4 block gaps at the
-  same height, simulation step budget derived from 2*vy/g, player-trail
-  coordinates normalized to the standable block, directional multi-segment
-  validation and real-arrival flags for teleports, per-body banned edges with
-  30s decay, PathStep carrying real from/to blocks plus wall side/distance and
-  rope instance, air-passage checks for wall chains / ledge transfers / rope
-  exits, BFS cap 2000 -> 6000 with a second relay on long-distance failure, and
-  a fixed CanFallLandSafely coordinate frame.
-
-Fixes:
-
-- Mindwipe left the crisis stage set, so a revived Companion stayed crouched
-  forever.
-- Self-treatment cooldown only advanced while its branch ran (never cooled down
-  during combat).
-- Senses now expose the nearest alive player and visible player / hostile NPC
-  lists, so the threat book no longer scans the world on its own.
+Also includes the previously unreleased pathfinding fixes: jump / crouch-jump
+edges for same-height gaps, dynamic simulation step budget, directional
+teleport validation, per-body banned edges, fixed CanFallLandSafely coordinate
+frame, and more.
 
 v0.9.0.0 (2026-09-29)
 ---------------------

@@ -8,36 +8,16 @@
 
 ### v0.10.0 - 行为层重构：意图单出口与任务仲裁器
 
-**新增**
+- **意图单出口 (NpcIntent)**：行为只提交移动/朝向/蹲姿意图，由基类在 Tick 末尾统一写入 Body；朝向带优先级，同帧分支不再互相覆盖
+- **任务仲裁器 (NpcTaskArbiter)**：决策从固定优先级 if 链改为任务竞标——档位 + 护盾防抢占、同档 1.25× 分数与 0.5s 驻留防抖、超时/重试/切换日志；冷却统一进 `CooldownTable` 每帧递减
+- **感知与威胁表**：`NpcBlackboard` 统一只读视图，`ThreatBook` 记录受击来源 / 主人受击 / 可见敌人与动物（带权重与记忆）；原生伤害按快照差分算严重度并分发给行为层
+- **任务集**：突击者（投降 / 撤退 / 交战 / 动物 / 搜索 / 自疗 / 游荡）、伙伴（救援 / 止血 / 干预 / 自卫 / 自疗 / 崩溃 / 护理 / 社交 / 守夜 / 命令）按档位竞争，伙伴代码拆为 partial + 任务类
+- **输入序列规划器**：`WorldGrid` 区块地形 → `SurfaceGraph` 段图 → `ManeuverGen` 仿真机动边 → `PlanExecutor` 逐帧回放，`SurfaceNavigator` 处理不了时回落旧管线
+- **配置与控制台**：`Behavior/TaskArbiter`、`Behavior/RaiderTargetCompanions`、`Behavior/RaiderCompanionTargetWeight`、`Pathfinding/InputSequencePlanner`；新增 `npcai`
+- **改进**：伙伴自卫按威胁表选目标且交战距离同时看主人；突击者可把伙伴当目标并还击攻击者；联机威胁判定改用归属者 Body
+- **修复**：Mindwipe 后伙伴永久蜷缩；自疗冷却不递减
 
-- **意图单出口 (NpcIntent)**：行为层不再直接写 `Body.moveDir`/`targetLookPos`，只提交移动/朝向/蹲姿意图，由 `NpcBehaviorBase.Apply` 在 Tick 末尾统一写入；朝向改为优先级通道（Ambient < Task < Combat），同帧多个分支不再互相覆盖
-- **任务仲裁器 (NpcTaskArbiter)**：行为决策从"固定优先级 if 链"改为任务竞标
-  - 每个任务声明档位 `band` 与护盾档位 `shieldBand`：低档任务永远抢不动高档任务，护盾内的当前任务只被"更高档且 ≥ 护盾"的任务打断
-  - 同档滞回：挑战者需超过当前任务分数 25%，且当前任务已运行 ≥0.5s 才切换，消除来回抖
-  - 生命周期 `Score → Enter → Tick → Exit`，退出原因区分成功/失败/被抢占/超时/外部取消/重置
-  - 超时 + 重试延迟、切换环形日志（`npcai log` 查看）
-- **集中冷却表 (CooldownTable)**：冷却/限时统一登记、每帧无条件递减，支持"取较大值"与清零，替代散落在分支内的计时器
-- **感知层 (Perception)**：`NpcBlackboard` 统一只读视图、`ThreatBook` 威胁表（受击攻击者 / 主人受击 / 可见敌对 NPC / 动物，带权重、记忆与视线校验）、`NpcInventoryCache` 背包缓存、`CompanionOwnerView` 归属者视角
-- **伤害事件桥接**：原生伤害结算后按伤害快照差分计算严重度（皮肤 / 肌肉 / 出血 / 失血 / 脑损伤 / 内出血），分发给行为层；玩家受伤会通知其伙伴，动物攻击同样记账到威胁表
-- **突击者任务集**：投降(100) / 撤退(90) / 交战(70) / 动物(60) / 搜索(50) / 自疗(30) / 游荡(10)
-- **伙伴任务集**：紧急救援(90) / 止血(90) / 自残干预(85) / 自卫(70) / 自疗(65) / 崩溃(60) / 护理(50) / 拥抱·安慰(40) / 分享药品 / 守夜(30) / 命令(10)
-- **寻路输入序列规划器**：`WorldGrid`（直读 `worldBlocks` 的 64×64 区块缓存 + 动态障碍叠加）、`SurfaceGraph`（地面段图）、`ManeuverGen`（按离散输入原语前向仿真生成机动边，含起跳窗口与速度容差）、`SurfacePlanner`（段图 A\*，跨帧增量推进）、`PlanExecutor`（逐帧回放输入脚本 + 闭环纠偏 + 落地恢复）、`SurfaceNavigator`（入口，处理不了时回落旧反应式管线）
-- **配置**：`Behavior > TaskArbiter`、`Behavior > RaiderTargetCompanions`、`Behavior > RaiderCompanionTargetWeight`、`Pathfinding > InputSequencePlanner`
-- **控制台**：`npcai [status|log [n]|arbiter on|off|config]`
-
-**改进**
-
-- **伙伴代码拆分**：`CompanionBehavior` 按职责拆为 partial（核心 / 情绪 / 物品）+ `CompanionMedical` + `CompanionTask` + 独立任务类，不再是单个超长方法
-- **伙伴自卫**：目标取威胁表中得分最高的可见威胁，交战距离取"到伙伴 / 到主人"的较小值（靠近主人的目标一定处理）；血量 <30% 或无枪遇长老刺背时撤到主人身后
-- **突击者目标选择**：可把伙伴当作目标（默认开启，权重 0.8），被打会记住攻击者并还击
-- **联机**：威胁判定不再读本地玩家 `PlayerCamera.main`，改用归属者 Body，远端主人的伙伴不再误判敌人
-- **寻路可靠性**：同高 1-4 格缺口补 Jump / CrouchJump 边；仿真步数按 `2*vy/g` 动态给足；玩家足迹坐标统一为脚下可站立格；传送补方向性多段路径校验与真实到达标记；禁边按 Body 实例隔离并在 30s 无复发后衰减；`PathStep` 带真实起止格、墙侧/墙距、绳索实例；墙链 / 悬空换乘 / 绳侧出口补空气通道校验；BFS 上限 2000→6000 且长距离失败换第二个 relay；修 `CanFallLandSafely` 坐标口径
-
-**修复**
-
-- Mindwipe 后崩溃阶段未归零，伙伴苏醒后永久蜷缩原地
-- 自疗冷却只在分支执行到才递减（战斗中永不冷却）
-- 感知补充"最近存活玩家"与可见玩家 / 敌对 NPC 列表，威胁表不再各自扫世界
+> 本版本还包含未单独发版的寻路修复：缺口补 Jump / CrouchJump 边、仿真步数动态给足、传送方向性路径校验、禁边按 Body 隔离、`CanFallLandSafely` 坐标口径等
 
 ### v0.9.0 - 寻路 v3：动作契约、绳操作与玩家足迹学习
 
