@@ -375,41 +375,29 @@ CHANGELOG
 
 v0.10.0.0 (2026-10-28)
 ----------------------
-Behavior layer rebuild (single intent output + task arbiter) and the
-input-sequence pathfinding planner.
+Smarter NPC decisions, steadier movement, more reliable pathfinding.
 
-- Single intent output (NpcIntent): behaviors submit move / look / crouch
-  intents and the base class applies them once per tick; look is priority-based
-  (Ambient < Task < Combat), so branches no longer overwrite each other.
-- Task arbiter (NpcTaskArbiter): decisions are now bidding tasks with bands and
-  shields (no low-band preemption), same-band hysteresis (1.25x score, 0.5s
-  dwell), per-task timeout / retry, and a switch log. Cooldowns moved into one
-  table that ticks every frame.
-- Perception and threat book: NpcBlackboard read-only view; ThreatBook tracks
-  damage-to-me / damage-to-owner / visible enemies and animals with weights and
-  memory. Native damage is diffed into a severity value and dispatched to the
-  behavior layer.
-- Task sets: Raider (surrender / flee / engage / animal / investigate /
-  self-treat / wander) and Companion (rescue / bleed-aid / intervention /
-  defend / self-treat / breakdown / care / social / night-watch / order).
-  Companion code split into partials plus per-task classes.
-- Input-sequence pathfinding: WorldGrid terrain -> SurfaceGraph spans ->
-  ManeuverGen simulated maneuver edges -> PlanExecutor frame-by-frame replay,
-  with SurfaceNavigator falling back to the old pipeline when it cannot plan.
-- New config: Behavior/TaskArbiter, Behavior/RaiderTargetCompanions,
-  Behavior/RaiderCompanionTargetWeight, Pathfinding/InputSequencePlanner.
-  New command: npcai.
-- Improvements: Companion self-defense uses the threat table and measures
-  distance to both itself and its owner; Raiders can target Companions and
-  retaliate against attackers; multiplayer threat checks use the owner body
-  instead of the local camera player.
-- Fixes: Companion stayed crouched forever after Mindwipe; self-treatment
-  cooldown never advanced.
-
-Also includes the previously unreleased pathfinding fixes: jump / crouch-jump
-edges for same-height gaps, dynamic simulation step budget, directional
-teleport validation, per-body banned edges, fixed CanFallLandSafely coordinate
-frame, and more.
+- NPCs now do whatever matters most instead of checking a fixed list: a badly
+  hurt Raider retreats, one that just got shot shoots back, a Companion treats
+  a bleeding owner before anything else. No more "should be running but keeps
+  wandering".
+- Movement and facing are decided in one place per frame, so different
+  behaviors no longer fight over the same input - turning and wall moves look
+  noticeably smoother.
+- Companions watch whoever is hurting you even from far away, and drop back
+  behind you when badly hurt or when an Elder Thornback shows up unarmed.
+- Raiders remember who hit them and hit back, and may treat your Companion as a
+  target (switchable in the config if you don't want that).
+- Companion actions (rescue, bandaging, self-defense, breakdown, hugs and
+  comfort, night watch, orders) queue by urgency, so urgent ones no longer get
+  stuck behind whatever it was doing.
+- Pathfinding is more reliable: NPCs now clear small same-height gaps, climb
+  walls and change ropes they used to give up on, teleport landings stay out of
+  sight, and routes you actually walk are learned and reused.
+- New console commands: npcai (what the nearest NPC is thinking right now) and
+  npcnav (pathfinding stats).
+- Fixes: a Companion revived after Mindwipe stayed crouched forever; a wounded
+  Companion could stop treating its own wounds.
 
 v0.9.0.0 (2026-09-29)
 ---------------------
