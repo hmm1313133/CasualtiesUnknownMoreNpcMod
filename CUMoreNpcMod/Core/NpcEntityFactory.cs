@@ -125,6 +125,11 @@ public static class NpcEntityFactory
         body.skills = new Skills();
         Patches.NpcNativeSuppressor.RegisterNpcSkills(body.skills);
 
+        // 这两个组件读取的是 PlayerCamera.main.body：若随玩家对象一起被克隆，
+        // 每个 NPC 都会把玩家的饥渴/心情变化音、耳鸣循环再 2D 播一遍。
+        foreach (var c in body.GetComponentsInChildren<MoodChangeSounds>(true)) UnityEngine.Object.Destroy(c);
+        foreach (var c in body.GetComponentsInChildren<HearDamageSound>(true)) UnityEngine.Object.Destroy(c);
+
         // 1. 销毁所有手持物品（直接Destroy而非DropItem，避免在世界中生成掉落物）
         StripInventory(body);
 

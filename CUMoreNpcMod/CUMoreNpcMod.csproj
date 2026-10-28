@@ -6,7 +6,7 @@
     <AssemblyName>CUMoreNpcMod</AssemblyName>
     <RootNamespace>CUMoreNpcMod</RootNamespace>
     <Product>Casualties: Unknown - More NPCs Mod</Product>
-    <Version>0.10.0.0</Version>
+    <Version>0.11.0.0</Version>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>$(NoWarn);0649</NoWarn>
     <Platforms>AnyCPU;x64;x86</Platforms>
@@ -46,6 +46,26 @@
     </Reference>
     <Reference Include="Newtonsoft.Json">
       <HintPath>$(GameAssembliesDir)/Newtonsoft.Json.dll</HintPath>
+    </Reference>
+
+    <!-- Together（联机 Mod，软依赖）：仅编译期绑定、不随包分发。运行时只有 Core/Multiplayer/TogetherBackend
+         在确认 Together 已加载后才会被调用，未安装 Together 时这些类型永远不会被 JIT。 -->
+    <!-- Together 面向 netstandard 2.1；使用游戏自带（Unity 2022 Mono）的 netstandard 2.1 门面编译。 -->
+    <Reference Include="netstandard">
+      <HintPath>$(GameAssembliesDir)/netstandard.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="CasualtiesMP" Publicize="true">
+      <HintPath>$(BepInExDir)/plugins/Together/CasualtiesMP.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="LiteNetLib">
+      <HintPath>$(BepInExDir)/plugins/Together/LiteNetLib.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="LiteEntitySystem">
+      <HintPath>$(BepInExDir)/plugins/Together/LiteEntitySystem.dll</HintPath>
+      <Private>false</Private>
     </Reference>
     <Reference Include="System.Net.Http" />
     <Reference Include="System.IO.Compression" />

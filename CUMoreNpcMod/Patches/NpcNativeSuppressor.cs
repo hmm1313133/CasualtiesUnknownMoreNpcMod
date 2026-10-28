@@ -39,7 +39,6 @@ public static class NpcNativeSuppressor
     private static PropertyInfo? _bleedingSpeedMultProp;
     private static PropertyInfo? _bleedClottingSpeedProp;
     private static PropertyInfo? _thirstBloodPressureProp;
-    [System.ThreadStatic] private static int _npcLimbFeedbackDepth;
     [System.ThreadStatic] private static int _npcAttackDepth;
     private static readonly ConditionalWeakTable<Skills, object> NpcSkills = new();
     private static readonly object NpcSkillsMarker = new();
@@ -213,77 +212,7 @@ public static class NpcNativeSuppressor
             __instance.body.fallShakeCooldown = 1f;
         }
 
-        [HarmonyTranspiler]
-        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
-        {
-            var play = AccessTools.Method(typeof(Sound), nameof(Sound.Play), new[]
-            {
-                typeof(string), typeof(Vector2), typeof(bool), typeof(bool), typeof(Transform),
-                typeof(float), typeof(float), typeof(bool), typeof(bool)
-            });
-            var playIfPlayerFeedback = AccessTools.Method(
-                typeof(Limb_ImpactDamage_Patch), nameof(PlayIfPlayerFeedback));
-
-            foreach (var instruction in instructions)
-            {
-                if (instruction.Calls(play))
-                {
-                    // ImpactDamage中的headhit是二维玩家反馈，其余碰撞声为空间音效。
-                    yield return new CodeInstruction(OpCodes.Ldarg_0);
-                    instruction.opcode = OpCodes.Call;
-                    instruction.operand = playIfPlayerFeedback;
-                }
-
-                yield return instruction;
-            }
-        }
-
-        public static AudioSource? PlayIfPlayerFeedback(
-            string clip, Vector2 pos, bool twoDimensional, bool pitchShift, Transform follow,
-            float volume, float pitch, bool noReverb, bool ignoreMixer, Limb limb)
-        {
-            if (twoDimensional && limb.body != null && IsNpc(limb.body))
-                return null;
-
-            return Sound.Play(
-                clip, pos, twoDimensional, pitchShift, follow, volume, pitch, noReverb, ignoreMixer);
-        }
-    }
-
-    /// <summary>
-    /// 原生 Dislocate/BreakBone 无条件震动 PlayerCamera.main，NPC 受伤时因此会让玩家
-    /// 产生“自己也受伤”的反馈。保留 NPC 的全部伤情、疼痛和声音，只屏蔽该调用域内的震屏。
-    /// </summary>
-    [HarmonyPatch]
-    public static class Limb_LocalPlayerFeedback_Patch
-    {
-        public static IEnumerable<MethodBase> TargetMethods()
-        {
-            yield return AccessTools.Method(typeof(Limb), nameof(Limb.Dislocate));
-            yield return AccessTools.Method(typeof(Limb), nameof(Limb.BreakBone));
-        }
-
-        [HarmonyPrefix]
-        public static void Prefix(Limb __instance, out bool __state)
-        {
-            __state = __instance.body != null && IsNpc(__instance.body);
-            if (__state)
-                _npcLimbFeedbackDepth++;
-        }
-
-        [HarmonyFinalizer]
-        public static void Finalizer(bool __state)
-        {
-            if (__state)
-                _npcLimbFeedbackDepth--;
-        }
-    }
-
-    [HarmonyPatch(typeof(Shaker), nameof(Shaker.Shake))]
-    public static class Shaker_Shake_Patch
-    {
-        [HarmonyPrefix]
-        public static bool Prefix() => _npcLimbFeedbackDepth == 0;
+        // headhit 2D 音、Dislocate/BreakBone 震屏已并入 NpcFeedbackIsolation（肢体入口 + 音效/震屏汇点）。
     }
 
     // ─── Stand Postfix: 修复actualMaxSpeed=0 ───
@@ -433,84 +362,7 @@ public static class NpcNativeSuppressor
         public static bool Prefix(Body __instance) => !IsNpc(__instance);
     }
 
-    [HarmonyPatch]
-    public static class Vomiter_PlayerFeedback_Patch
-    {
-        public static IEnumerable<MethodBase> TargetMethods()
-        {
-            // 只补丁普通入口方法。协程 MoveNext 的 arg0 是状态机实例，追加后会破坏原调用栈，
-            // 导致 Harmony 生成无效 IL，并使整个 PatchAll 提前中断。
-            yield return AccessTools.Method(typeof(Vomiter), nameof(Vomiter.Vomit));
-            yield return AccessTools.Method(typeof(Vomiter), nameof(Vomiter.VomitBlood));
-        }
-
-        [HarmonyTranspiler]
-        public static IEnumerable<CodeInstruction> Transpiler(
-            IEnumerable<CodeInstruction> instructions, MethodBase __originalMethod)
-        {
-            var isEntryMethod = __originalMethod.DeclaringType == typeof(Vomiter);
-            var setTimeScale = AccessTools.Method(typeof(PlayerCamera), nameof(PlayerCamera.SetTimeScale));
-            var play = AccessTools.Method(typeof(Sound), nameof(Sound.Play), new[]
-            {
-                typeof(string), typeof(Vector2), typeof(bool), typeof(bool), typeof(Transform),
-                typeof(float), typeof(float), typeof(bool), typeof(bool)
-            });
-            var setTimeScaleIfPlayer = AccessTools.Method(
-                typeof(Vomiter_PlayerFeedback_Patch), nameof(SetTimeScaleIfPlayer));
-            var playIfPlayer = AccessTools.Method(
-                typeof(Vomiter_PlayerFeedback_Patch), nameof(PlayIfPlayer));
-
-            foreach (var instruction in instructions)
-            {
-                if (instruction.Calls(setTimeScale))
-                {
-                    // 原调用栈为 (PlayerCamera, SpeedType, bool)，追加当前Vomiter。
-                    yield return new CodeInstruction(OpCodes.Ldarg_0);
-                    instruction.opcode = OpCodes.Call;
-                    instruction.operand = setTimeScaleIfPlayer;
-                }
-                else if (isEntryMethod && instruction.Calls(play))
-                {
-                    // Vomit/VomitBlood入口中的唯一Sound.Play是玩家专属的二维预警音；
-                    // 协程末尾的空间呕吐声仍应保留。
-                    yield return new CodeInstruction(OpCodes.Ldarg_0);
-                    instruction.opcode = OpCodes.Call;
-                    instruction.operand = playIfPlayer;
-                }
-
-                yield return instruction;
-            }
-        }
-
-        private static Body? GetVomiterBody(object owner)
-        {
-            var vomiter = owner as Vomiter;
-            if (vomiter != null)
-                return vomiter.GetComponent<Body>();
-
-            var hostField = owner.GetType().GetField(
-                "<>4__this", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            return (hostField?.GetValue(owner) as Vomiter)?.GetComponent<Body>();
-        }
-
-        public static void SetTimeScaleIfPlayer(
-            PlayerCamera camera, PlayerCamera.SpeedType speed, bool switchSound, object owner)
-        {
-            var body = GetVomiterBody(owner);
-            if (body == null || !IsNpc(body))
-                camera.SetTimeScale(speed, switchSound);
-        }
-
-        public static AudioSource? PlayIfPlayer(
-            string clip, Vector2 pos, bool twoDimensional, bool pitchShift, Transform follow,
-            float volume, float pitch, bool noReverb, bool ignoreMixer, object owner)
-        {
-            var body = GetVomiterBody(owner);
-            return body != null && IsNpc(body)
-                ? null
-                : Sound.Play(clip, pos, twoDimensional, pitchShift, follow, volume, pitch, noReverb, ignoreMixer)!;
-        }
-    }
+    // Vomiter 的 2D 预警音与协程内 SetTimeScale 已并入 NpcFeedbackIsolation（组件入口 + 协程入口 + 汇点）。
 
     [HarmonyPatch(typeof(Body), "HandleDogWaterShaking")]
     public static class HandleDogWaterShaking_Patch

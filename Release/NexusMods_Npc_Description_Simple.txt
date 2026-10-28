@@ -1,4 +1,4 @@
-Version: 0.10.0.0
+Version: 0.11.0.0
 Author: hmm1313133
 Mod GUID: com.cu.morenpcmod
 
@@ -8,7 +8,7 @@ Mod GUID: com.cu.morenpcmod
 
   /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\
 
-   This is an EARLY PREVIEW release (v0.10.0.0).
+   This is an EARLY PREVIEW release (v0.11.0.0).
 
    - It is a work-in-progress build, NOT a finished product.
    - You WILL encounter bugs, glitches, and rough edges.
@@ -173,7 +173,7 @@ tourniquets, bullet extraction, bone reset, and more.
 - Sleep/workout buttons are hidden while viewing an NPC to prevent
   accidental self-actions.
 - Auto-closes if the NPC dies, is destroyed, or moves out of range.
-- In multiplayer (KrokMP), defers to KrokMP's own NPC health view for
+- In multiplayer (Together), defers to Together's own NPC health view for
   networked bodies.
 
 You can also open an NPC's inventory: hover over a living NPC and press
@@ -181,7 +181,8 @@ Tab (the toggle-inventory key) to open their radial menu. This reuses the
 game's native inventory system - slots, containers, batteries, equip/
 unequip, drop, and merge all work exactly as they do on the player. The
 NPC's body is temporarily swapped in for inventory operations only;
-player movement, combat, and camera are unaffected. Single-player only.
+player movement, combat, and camera are unaffected. In multiplayer this goes
+through Together's own remote inventory view, so item moves stay synced.
 
 Wound view fixes when inspecting NPCs:
 - ECG/heart monitor now displays the viewed NPC's heart rate, not the
@@ -236,7 +237,7 @@ On load:
   point nearby.
 - Restored Raiders are counted toward ecology population; the ecology
   system only tops up the difference.
-- Multiplayer (KrokMP): save/load is skipped entirely - the server
+- Multiplayer (Together): save/load is skipped entirely - the server
   authority handles NPC state.
 
 ------------------------------------------------------------
@@ -288,7 +289,7 @@ Key settings: EnableMod, FeatureMode (World/Event/Both/Off), MaxConcurrentNpcs,
 WorldSpawn min/max, EventSpawn min/max, SpawnCheckInterval, NpcHealthView,
 NpcHealthViewUnconsciousOnly, NpcInventoryView, NpcHealthViewMaxDistance,
 NpcPlayerCollision, PlayerCompanionDamage,
-CompatibilityMode (AutoSafe/ForceEnable/Disable for KrokMP), VerboseNpcLogs,
+CompatibilityMode (AutoSafe/ForceEnable/Disable for Together), VerboseNpcLogs,
 Pathfinding/InputSequencePlanner, Behavior/TaskArbiter,
 Behavior/RaiderTargetCompanions, Behavior/RaiderCompanionTargetWeight.
 
@@ -312,10 +313,15 @@ HOTKEYS
 | `    | Open console (game default)     |
 
 ------------------------------------------------------------
-MULTIPLAYER (KrokMP)
+MULTIPLAYER (Together)
 ------------------------------------------------------------
 
-When KrokMP is detected, NPCs automatically sync to all clients. The server
+Multiplayer support targets Together (the successor to KrokMP, assembly
+CasualtiesMP). KrokMP 4.x is no longer supported - please switch to Together.
+Together is a soft dependency: without it the mod runs as a normal singleplayer
+mod.
+
+When Together is detected, NPCs automatically sync to all clients. The server
 (host or dedicated) is the sole authority for NPC spawning, health, and ecology
 - clients only display server state. NPC damage, first-aid, and death are all
 resolved server-side and broadcast to everyone.
@@ -329,8 +335,9 @@ the new layer.
 Clients can interact with and command remote Companion NPCs through a custom
 network protocol: Follow / Hold Position / Rally commands are authorized
 per-owner and executed on the server. Downed Companions can be carried using
-KrokMP's native carry system. NPC senses scan all alive players in the session,
-so Raiders hunt any player they can see.
+Together's native carry system, and NPC health / inventory panels go through
+Together's own remote-body view. NPC senses scan all alive players in the
+session, so Raiders hunt any player they can see.
 
 ===========================================================
 REQUIREMENTS
@@ -339,14 +346,14 @@ REQUIREMENTS
 - BepInEx 5.x
 - Casualties: Unknown Demo
 - .NET Framework 4.8
-- Optional: KrokMP (for multiplayer NPC sync)
+- Optional: Together (for multiplayer NPC sync; assembly CasualtiesMP)
 
 ===========================================================
 INSTALLATION
 ===========================================================
 
 1. Install BepInEx 5.x if not already installed.
-2. Download CUMoreNpcMod_v0.10.0.0.zip
+2. Download CUMoreNpcMod_v0.11.0.0.zip
 3. Extract into BepInEx/plugins/CUMoreNpcMod/
    BepInEx/
    └── plugins/
@@ -372,6 +379,33 @@ Enable Debug > VerboseNpcLogs or press F10 in-game for detailed diagnostics.
 ===========================================================
 CHANGELOG
 ===========================================================
+
+v0.11.0.0 (2026-10-28)
+----------------------
+Multiplayer moved to Together, and NPCs no longer hijack your feedback.
+
+- Multiplayer now targets Together: KrokMP 4.x is no longer supported - please
+  install Together instead. Without it the mod runs as a normal singleplayer
+  mod. NPC spawning, looks, names, health, commands, carrying and inventory
+  viewing all sync through Together.
+- NPCs no longer hijack your feedback: an NPC getting hurt, bleeding out or
+  using an item no longer shakes your screen, slows time, flashes, plays threat
+  music, shows prompts or makes your character speak. NPC sounds now come from
+  the NPC's own position, so a fight across the map no longer plays in your ear.
+- Cloned NPCs no longer replay the player's hunger / mood cues and tinnitus
+  loop.
+- Timed drug effects (epinephrine, procoagulant, sutures and more) now work on
+  NPCs: previously a second body using the same drug got nothing while the
+  first one's timer was extended.
+- Hover viewing is more accurate: pointing at an item in an NPC's hands, a
+  dropped item or a descriptor trigger still opens the health / inventory panel.
+- Multiplayer inventory: pressing Tab on a remote NPC now shows the full
+  inventory instead of only equipped items, and item moves sync through
+  Together instead of desyncing the client copy.
+- Fixed "R opens my own panel instead of the NPC's" when a multiplayer mod is
+  installed.
+- More robust: the mod still starts when Together is missing, and a network
+  error is logged once instead of stalling the rest of the frame.
 
 v0.10.0.0 (2026-10-28)
 ----------------------

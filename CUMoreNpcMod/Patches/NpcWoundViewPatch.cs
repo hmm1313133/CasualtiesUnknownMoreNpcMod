@@ -45,7 +45,14 @@ public static class NpcWoundViewPatch
 
     private static readonly List<NpcLimbIcon> NpcLimbIcons = new();
 
+    // KrokMP 的 ToggleWoundView 前缀在打开时会无条件 WoundView_SetTargetBody(body_to_open ?? 玩家)，
+    // 单机装了 KrokMP 也生效。若本前缀先执行，NPC 目标会被它改回玩家（表现为"按 R 只能打开自己的面板"）。
+    // BepInEx 加载顺序不保证本 Mod 在 KrokMP 之后，因此显式声明排在 KrokMP 之后。
+    private const string KrokMpHarmonyId = "CasualtiesMP"; // Together（KrokMP 继任）的 Harmony ID
+
     [HarmonyPrefix]
+    [HarmonyAfter(KrokMpHarmonyId)]
+    [HarmonyPriority(Priority.Low)]
     public static void Prefix(PlayerCamera __instance)
     {
         var view = WoundView.view;
@@ -60,12 +67,16 @@ public static class NpcWoundViewPatch
     }
 
     [HarmonyPostfix]
+    [HarmonyAfter(KrokMpHarmonyId)]
+    [HarmonyPriority(Priority.Low)]
     public static void Postfix(PlayerCamera __instance)
     {
         var view = WoundView.view;
         if (view == null || __instance.woundView == null) return;
         if (!__instance.woundView.activeSelf && view.body != __instance.body)
             ResetTarget(view, __instance);
+        else if (__instance.woundView.activeSelf && view.body != null && view.body != __instance.body)
+            NpcDbg.Log($"WoundView: 已打开 NPC 健康面板 {view.body.name}");
     }
 
     /// <summary>本帧玩家按 R 且悬停在可查看的 NPC 上时返回其身体，否则 null。</summary>
@@ -75,25 +86,55 @@ public static class NpcWoundViewPatch
         if (!Input.GetKeyDown(KeyBinds.GetBind("woundview"))) return null; // 仅响应按键打开（排除 UI 按钮/程序化调用）
         if (PauseHandler.paused || NpcCommandMenu.IsOpen || NpcSettingMenu.IsOpen) return null;
 
-        var mouseWorld = Camera.main.ScreenToWorldPoint(Input.mousePosition);
-        var col = Physics2D.OverlapPoint(mouseWorld, LayerMask.GetMask("Item", "Ground", "Descriptor", "Limb"));
-        if (col == null) col = Physics2D.OverlapPoint(mouseWorld, LayerMask.GetMask("Body"));
-        if (col == null || !Utils.GetBody(col.gameObject, out var body)) return null;
+        var body = FindHoveredNpcBody();
+        if (body == null) return null;
 
-        return CanOpenFor(cam, body) ? body : null;
+        var reason = GetOpenBlockReason(cam, body);
+        if (reason != null)
+        {
+            NpcDbg.Log($"WoundView: 悬停 {body.name} 按键打开被拒绝：{reason}");
+            return null;
+        }
+        return body;
+    }
+
+    /// <summary>
+    /// 鼠标下的 NPC 身体。原生悬停只取 Item/Ground/Descriptor/Limb 层的第一个碰撞体，
+    /// NPC 手持物品、身前掉落物或 Descriptor 触发器会先命中，导致悬停在 NPC 身上却解析不到身体。
+    /// 这里遍历该点全部碰撞体，取第一个属于 NPC 的身体。
+    /// </summary>
+    internal static Body? FindHoveredNpcBody()
+    {
+        var cam = Camera.main;
+        if (cam == null) return null;
+        var mouseWorld = (Vector2)cam.ScreenToWorldPoint(Input.mousePosition);
+        var hits = Physics2D.OverlapPointAll(mouseWorld,
+            LayerMask.GetMask("Item", "Ground", "Descriptor", "Limb", "Body"));
+        foreach (var hit in hits)
+        {
+            if (hit == null || !Utils.GetBody(hit.gameObject, out var body)) continue;
+            if (body != null && NpcController.IsNpcBody(body)) return body;
+        }
+        return null;
     }
 
     /// <summary>当前是否允许查看该 NPC 的健康菜单（供按键解析与悬停提示共用）。</summary>
-    internal static bool CanOpenFor(PlayerCamera cam, Body body)
+    internal static bool CanOpenFor(PlayerCamera cam, Body body) => GetOpenBlockReason(cam, body) == null;
+
+    /// <summary>不允许查看时返回原因（诊断日志用），允许时返回 null。</summary>
+    private static string? GetOpenBlockReason(PlayerCamera cam, Body body)
     {
-        if (!Enabled || NpcKrokMpCompat.IsNetworkClient) return false;
-        if (body == null || !NpcController.IsNpcBody(body) || !body.alive) return false;
-        if (body.skills == null) return false; // WoundView 技能栏需要 skills
-        if (UnconsciousOnlyEntry?.Value == true && body.conscious) return false;
+        if (!Enabled) return "NpcHealthView 已关闭";
+        if (NpcKrokMpCompat.IsNetworkClient) return "联机客户端由 KrokMP 处理";
+        if (body == null || !NpcController.IsNpcBody(body)) return "不是 NPC";
+        if (!body.alive) return "NPC 已死亡";
+        if (body.skills == null) return "NPC 缺少 skills"; // WoundView 技能栏需要 skills
+        if (UnconsciousOnlyEntry?.Value == true && body.conscious) return "仅允许查看昏迷 NPC（NpcHealthViewUnconsciousOnly）";
         var playerBody = cam?.body;
-        if (playerBody == null || !playerBody.alive || !playerBody.conscious) return false;
+        if (playerBody == null || !playerBody.alive || !playerBody.conscious) return "玩家死亡或昏迷";
         float maxDist = MaxDistanceEntry?.Value ?? 6f;
-        return Vector2.Distance(playerBody.transform.position, body.transform.position) <= maxDist;
+        float dist = Vector2.Distance(playerBody.transform.position, body.transform.position);
+        return dist <= maxDist ? null : $"距离 {dist:F1} > {maxDist:F1}";
     }
 
     /// <summary>当前通过 Tab 打开的 NPC 背包目标；null 表示原生玩家背包。</summary>
@@ -103,6 +144,15 @@ public static class NpcWoundViewPatch
     {
         return InventoryEnabledEntry?.Value != false && InventoryTarget != null && cam.radialOpen;
     }
+
+    /// <summary>
+    /// 联机（Together）下改用其自身的他人背包焦点。原因：Together 的 InvButton.body 后缀返回
+    /// "focused_body ?? 本地玩家"，与本补丁的同一 getter 后缀互相覆盖，执行顺序取决于 Mod 加载/打补丁顺序；
+    /// 本补丁先执行时格子按钮显示玩家自己的手持/口袋，而穿戴栏（UpdateWearables 走本补丁的身体切换）
+    /// 显示 NPC 的——即反馈的"Tab 只显示已装备物品，用联机面板打开则完整"。
+    /// 走 Together 焦点后显示与物品移动都经其网络同步，客户端也不会本地改动复制体造成不同步。
+    /// </summary>
+    private static bool UseTogetherInventory => NpcKrokMpCompat.IsNetworkRunning;
 
     internal static bool CanOpenInventoryFor(PlayerCamera cam, Body body)
     {
@@ -128,16 +178,15 @@ public static class NpcWoundViewPatch
                 InventoryTarget = null;
                 return;
             }
+            // 联机：已打开（自己的或 Together 聚焦的他人背包）时 Tab 只负责关闭，Together 随 radialOpen=false 清焦点。
+            if (UseTogetherInventory && __instance.radialOpen) return;
 
             if (InventoryEnabledEntry?.Value == false || PauseHandler.paused
                 || NpcCommandMenu.IsOpen || NpcSettingMenu.IsOpen)
                 return;
 
-            var mouseWorld = Camera.main.ScreenToWorldPoint(Input.mousePosition);
-            var col = Physics2D.OverlapPoint(mouseWorld, LayerMask.GetMask("Item", "Ground", "Descriptor", "Limb"));
-            if (col == null) col = Physics2D.OverlapPoint(mouseWorld, LayerMask.GetMask("Body"));
-            if (col == null || !Utils.GetBody(col.gameObject, out var body)) return;
-            if (!CanOpenInventoryFor(__instance, body)) return;
+            var body = FindHoveredNpcBody();
+            if (body == null || !CanOpenInventoryFor(__instance, body)) return;
 
             __state = body;
         }
@@ -147,6 +196,13 @@ public static class NpcWoundViewPatch
         {
             if (__state != null)
             {
+                if (UseTogetherInventory)
+                {
+                    InventoryTarget = null;
+                    NpcKrokMpCompat.OpenInventory(__state);
+                    NpcDbg.Log($"Inventory: 经 Together 焦点打开 NPC 背包 {__state.name}");
+                    return;
+                }
                 // 原生 HandleInput 负责创建/切换背包 UI；这里明确绑定伙伴并保证其处于打开状态。
                 InventoryTarget = __state;
                 __instance.radialOpen = true;
@@ -183,7 +239,9 @@ public static class NpcWoundViewPatch
         var ctrl = npc.GetComponent<NpcController>();
         view.nameText.text = ctrl != null ? ctrl.GetDisplayName() : "NPC";
         view.bodyStatText.text = "";
-        if (cam.showInfection != null && _savedShowInfection == null)
+        // Together 在每次 UpdateView 前后自行切换/还原 showInfection（联网身体用其独立诊断记录），
+        // 此时再交换会被其后缀覆盖，且可能让它把临时数组记成"原始值"。仅无 Together 时交换。
+        if (!NpcKrokMpCompat.Available && cam.showInfection != null && _savedShowInfection == null)
         {
             _savedShowInfection = cam.showInfection;
             cam.showInfection = new bool[cam.showInfection.Length];
@@ -322,6 +380,7 @@ public static class WoundView_AddImageToLimb_NpcPatch
 public static class InvButton_GetBody_NpcInventoryPatch
 {
     [HarmonyPostfix]
+    [HarmonyAfter("CasualtiesMP")] // Together 联机时同样改写该 getter（focused_body ?? 本地玩家）
     public static void Postfix(ref Body __result)
     {
         var cam = PlayerCamera.main;
@@ -334,8 +393,11 @@ public static class InvButton_GetBody_NpcInventoryPatch
 /// NPC 背包相关方法执行期间临时将 PlayerCamera.body 指向 NPC，返回后立即恢复。
 /// 这样完整复用原生槽位、容器、电池、合并、装备、卸装和丢弃逻辑，
 /// 同时不会污染玩家移动、战斗、镜头与生命状态。
+/// 排在 Together 之后：其 UpdateWearables 前后缀也保存/还原 PlayerCamera.body，
+/// 若本补丁先执行，后缀顺序会让它把 NPC 身体"还原"回去（本补丁的终结器兜底恢复）。
 /// </summary>
 [HarmonyPatch]
+[HarmonyAfter("CasualtiesMP")]
 public static class PlayerCamera_NpcInventoryBodyContextPatch
 {
     private static readonly string[] InventoryMethodNames =
@@ -466,8 +528,8 @@ public static class AmputationMinigame_Adrenaline_NpcPatch
 
 /// <summary>
 /// 心跳音效修复：原生伤口视图打开时所有身体的心跳都 2D 化（woundView.activeSelf 判断），
-/// 查看 NPC 时会听到玩家自己的心跳。改为仅"正被查看的身体"触发 2D 心跳/监护仪音效，
-/// 与 KrokMP 的 Sound_Play 拦截逻辑语义一致（联机兼容）。
+/// 濒危（isCriticallyDying）时则无条件 2D 播放。这里把 woundView 判断换成"正被查看的身体"；
+/// NPC 濒危心跳的过滤在 NpcFeedbackIsolation 音效汇点（HandleCirculation 是身体入口）。
 /// </summary>
 [HarmonyPatch(typeof(Body), "HandleCirculation")]
 public static class Body_HandleCirculation_Heartbeat_NpcPatch
@@ -480,21 +542,12 @@ public static class Body_HandleCirculation_Heartbeat_NpcPatch
         var woundViewField = AccessTools.Field(typeof(PlayerCamera), "woundView");
         var activeSelfGetter = AccessTools.PropertyGetter(typeof(GameObject), "activeSelf");
         var isViewedBody = AccessTools.Method(typeof(NpcWoundViewPatch), nameof(NpcWoundViewPatch.IsViewedBody));
-        var play = AccessTools.Method(typeof(Sound), nameof(Sound.Play), new[]
-        {
-            typeof(string), typeof(Vector2), typeof(bool), typeof(bool), typeof(Transform),
-            typeof(float), typeof(float), typeof(bool), typeof(bool)
-        });
-        var playIfNpcLocalFeedback = AccessTools.Method(
-            typeof(Body_HandleCirculation_Heartbeat_NpcPatch), nameof(PlayIfNpcLocalFeedback));
-        if (mainField == null || woundViewField == null || activeSelfGetter == null || isViewedBody == null
-            || play == null || playIfNpcLocalFeedback == null)
+        if (mainField == null || woundViewField == null || activeSelfGetter == null || isViewedBody == null)
         {
             NpcDbg.Log("[Warn] HandleCirculation transpiler 反射成员缺失，跳过该可选修复");
             return codes;
         }
         int patched = 0;
-        int heartbeatPatched = 0;
         for (int i = 0; i < codes.Count; i++)
         {
             if (codes[i].LoadsField(mainField) && i + 2 < codes.Count
@@ -507,34 +560,11 @@ public static class Body_HandleCirculation_Heartbeat_NpcPatch
                 codes[i + 1].operand = isViewedBody;
                 codes.RemoveAt(i + 2);
                 patched++;
-                continue;
-            }
-
-            if (codes[i].Calls(play))
-            {
-                // HandleCirculation 的 critical_loop 是全局玩家反馈音；NPC 不应跨地图播放。
-                codes.Insert(i, new CodeInstruction(OpCodes.Ldarg_0));
-                codes[i + 1].opcode = OpCodes.Call;
-                codes[i + 1].operand = playIfNpcLocalFeedback;
-                heartbeatPatched++;
-                i++;
             }
         }
         if (patched != 2)
-            NpcDbg.Log($"[Warn] HandleCirculation transpiler 预期替换 2 处，实际 {patched} 处");
-        if (heartbeatPatched == 0)
-            NpcDbg.Log("[Warn] HandleCirculation transpiler 未找到 Sound.Play，critical_loop 过滤未安装");
+            Plugin.Log.LogWarning($"HandleCirculation transpiler 预期替换 2 处 woundView.activeSelf，实际 {patched} 处");
+        // 濒危时原生无条件 2D 播放心跳；NPC 的心跳由 NpcFeedbackIsolation 的音效汇点按"面板是否正在查看该 NPC"放行。
         return codes;
-    }
-
-    public static AudioSource? PlayIfNpcLocalFeedback(
-        string clip, Vector2 pos, bool twoDimensional, bool pitchShift, Transform follow,
-        float volume, float pitch, bool noReverb, bool ignoreMixer, Body body)
-    {
-        if (NpcController.IsNpcBody(body)
-            && clip.IndexOf("critical_loop", System.StringComparison.OrdinalIgnoreCase) >= 0)
-            return null;
-
-        return Sound.Play(clip, pos, twoDimensional, pitchShift, follow, volume, pitch, noReverb, ignoreMixer);
     }
 }

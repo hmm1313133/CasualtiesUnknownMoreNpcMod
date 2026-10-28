@@ -509,8 +509,9 @@ public sealed class NpcFramework
         for (var i = 0; i < assemblies.Length; i++)
         {
             var name = assemblies[i].GetName().Name ?? string.Empty;
-            if (name.IndexOf("KrokoshaCasualtiesMP", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                name.IndexOf("KrokMP", StringComparison.OrdinalIgnoreCase) >= 0)
+            // Together（KrokMP 继任，程序集 CasualtiesMP）；旧 KrokMP 名称保留仅用于诊断提示。
+            if (string.Equals(name, "CasualtiesMP", StringComparison.Ordinal) ||
+                name.IndexOf("KrokoshaCasualtiesMP", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return true;
             }

@@ -2,9 +2,20 @@
 
 为《Casualties: Unknown Demo》添加更多 NPC 的 BepInEx 模组。NPC 使用游戏原生角色系统（克隆 Experiment 对象），具备完整的肢体物理、动画、血液循环、战斗与智能寻路。
 
-**版本：v0.10.0** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
+**版本：v0.11.0** | [GitHub Releases](https://github.com/hmm1313133/CUMoreNpcMod/releases)
 
 ## 更新日志
+
+### v0.11.0 - 联机改用 Together，NPC 不再抢玩家反馈
+
+- **联机改成 Together**：旧版支持的 KrokMP 已被作者用 Together 取代，本 Mod 也随之切换——没装 Together 时照常单机，装了就是多人同步（生成、外观、名字、血量、指令、搬运、背包查看）
+- **NPC 不再抢你的反馈**：NPC 挨打、濒死或用药不会再让你的屏幕震动、时间变慢、闪屏、放威胁音乐、弹提示或让你的人物说话；NPC 的声音改为从它所在的位置发出，远处打起来不会在耳边响
+- **不再重复播放玩家音效**：NPC 克隆体上会重复玩家的饥渴 / 心情提示音和耳鸣循环，已移除
+- **药品持续效果对 NPC 生效**：同一种药（肾上腺素、促凝剂、缝合等）以前给第二个人用没效果、反而延长第一个人的时长，现在每个 NPC 各算各的
+- **悬停查看更准**：鼠标点在 NPC 手上的物品、脚边掉落物或描述触发区上，也能正常打开健康面板 / 背包
+- **联机背包正常显示**：Tab 打开远端 NPC 背包能看到完整物品（以前只显示已装备），物品移动经 Together 同步，不会把客户端复制体改乱
+- **修掉"按 R 打开自己的面板"**：装了联机 Mod 时查看 NPC 健康会被它改回玩家，现已排好执行顺序
+- **更耐折腾**：没装 Together 也能正常启动；联机出问题只记一条日志，不会拖住整帧
 
 ### v0.10.0 - NPC 判断更合理、走位更稳
 
@@ -158,8 +169,8 @@
 
 ### 其他
 
-- **KrokMP 联机兼容**：检测到 KrokMP 时通过反射调用 `NetBody.CreateNewNPC` 实现联机同步
-- **控制台命令**：`npcspawn` / `npcremove` / `npclist`（注册于原生控制台，带自动补全）
+- **Together 联机兼容**：检测到 Together（KrokMP 继任，程序集 `CasualtiesMP`）时同步 NPC 生成 / 外观 / 名字 / 血量 / 指令 / 搬运 / 背包查看；未安装时按单机运行
+- **控制台命令**：`npcspawn` / `npcremove` / `npclist` / `npcnav` / `npcai` 等（注册于原生控制台，带自动补全）
 - **多语言支持**：中英文双语，支持自定义语言文件
 - **目录外置 JSON**：NPC 属性可经 `CUMoreNpcMod.npcs.json` 运行时调参（负数/-1 不覆盖）
 - **自动更新**：游戏内检查 GitHub Releases，支持一键下载安装
@@ -177,7 +188,11 @@ CUMoreNpcMod/
 │   ├── NpcAppearance.cs          # 皮肤外观（sprite 白名单 + 惰性替换）
 │   ├── NpcSkinCatalog.cs         # 皮肤纹理目录（社区皮肤包加载）
 │   ├── NpcSkills.cs              # 技能随机化
-│   ├── NpcKrokMpCompat.cs        # KrokMP 联机兼容
+│   ├── NpcKrokMpCompat.cs        # 联机门面（Together 检测与委托，未安装时纯单机）
+│   ├── Multiplayer/
+│   │   ├── TogetherBackend.cs    # Together 后端（编译期绑定 CasualtiesMP，无字符串反射）
+│   │   └── NpcNetworkWire.cs     # NPC 协议线格式层（Together 自定义消息通道）
+│   ├── NpcFeedbackScope.cs       # 本地玩家反馈边界（当前调用域的主体身体栈）
 │   └── NpcNetNaming.cs           # 联机命名
 ├── Controller/                   # 控制器
 │   ├── NpcController.cs          # NPC 控制器（生命周期、简化生命模型、行为驱动）
@@ -237,11 +252,13 @@ CUMoreNpcMod/
 │   ├── ConsoleCommandsPatch.cs   # 原生控制台命令注册
 │   ├── PantSoundBarkPatch.cs     # 同伴命令集合语音过滤
 │   ├── TerrainPatch.cs           # 地形变更寻路缓存失效
-│   └── NpcKrokMpClientPatches.cs # KrokMP 客户端补丁
+│   ├── NpcFeedbackIsolation.cs   # 玩家专属反馈隔离（音效/震屏/调速/提示/闪屏/音乐）
+│   ├── NpcCoUtilsIsolation.cs    # 定时效果隔离（每个 NPC 独立 CoUtils）
+│   └── NpcKrokMpClientPatches.cs # Together 客户端补丁
 ├── Debug/                        # 调试工具
 │   ├── NpcDebugHotkeys.cs        # F10 详细日志开关
 │   ├── PlayerOracleRecorder.cs   # 玩家操作序列记录（[Oracle] 日志，对照校准用）
-│   └── NpcConsoleCommands.cs     # npcspawn/npcremove/npclist 控制台命令
+│   └── NpcConsoleCommands.cs     # npcspawn/npcnav/npcai 等控制台命令
 ├── Util/                         # 工具类
 │   ├── I18n.cs                   # 多语言本地化
 │   └── UpdateNotifier.cs         # GitHub 自动更新
@@ -286,6 +303,22 @@ CUMoreNpcMod/
 | 输出 | `NpcIntent` + `Apply` | 移动（持久）/ 朝向（优先级 Ambient < Task < Combat）/ 蹲姿（逐帧）在 Tick 末尾一次性写入 Body |
 | 回退 | 旧优先级链 / FSM | `Behavior > TaskArbiter` 关闭时，同一组任务按旧固定顺序驱动，Patrol / Guard / Wander / Defensive 仍走原 FSM |
 
+### 联机 (Together)
+
+Together（KrokMP 继任，程序集 `CasualtiesMP`）是软依赖：编译期直接绑定其公开化程序集（签名漂移在构建期报错），运行时只有确认程序集已加载才触碰后端类型，未安装时按单机运行。
+
+| 层级 | 组件 | 职责 |
+|------|------|------|
+| 门面 | `NpcKrokMpCompat` | 检测 Together 是否加载、缓存权威/客户端判定，所有联机调用先过这里 |
+| 后端 | `TogetherBackend` | NetBody 生成 / 销毁、玩家列表与持久 ID、名称与血量同步、搬运、背包焦点、自定义消息注册 |
+| 协议 | `NpcNetworkProtocol` + `NpcNetworkWire` | NPC 快照与指令消息；线格式层隔离 LiteNetLib 类型，消息名经 StableHash 映射为消息号 |
+
+### 玩家反馈隔离
+
+原生按"世界里只有一个 Body（本地玩家）"写死了大量玩家专属反馈：2D 音效、震屏、时间流速、提示、闪屏、音乐、让玩家说话、开关面板。NPC 是完整原生 Body，会误触发这些路径。
+
+`NpcFeedbackScope` 维护"当前调用域主体"栈，`NpcFeedbackIsolation` 在身体 / 肢体 / 组件 / 协程 / 碰撞回调等主体明确处压栈，在反馈 API 汇点检查：主体是 NPC 时音效改到该 NPC 位置播放（内感 / 元叙事音静音），其余反馈一律跳过；无主体或主体是玩家时保持原生行为。`NpcCoUtilsIsolation` 用同样思路给每个 NPC 独立 `CoUtils` 实例，让定时药效落在正确的身体上。
+
 ### 伤害与死亡
 
 NPC 复用原生血液循环系统，完整的伤害链：
@@ -319,7 +352,7 @@ NPC 复用原生血液循环系统，完整的伤害链：
 |--------|--------|------|
 | `General > EnableMod` | `true` | NPC 框架主开关 |
 | `General > FeatureMode` | `Both` | 生效的功能（世界生成/事件生成/两者/关闭） |
-| `Compatibility > CompatibilityMode` | `AutoSafe` | 检测到 KrokMP 时的行为模式 |
+| `Compatibility > CompatibilityMode` | `AutoSafe` | 检测到 Together 时的行为模式 |
 | `WorldSpawn > MinNpcs` | `2` | 世界生成时最少生成的 NPC 数量 |
 | `WorldSpawn > MaxNpcs` | `6` | 世界生成时最多生成的 NPC 数量 |
 | `EventSpawn > MinNpcs` | `1` | 事件触发时最少生成的 NPC 数量 |
@@ -377,7 +410,7 @@ dotnet build CUMoreNpcMod/CUMoreNpcMod.csproj
 - BepInEx 5.x
 - .NET Framework 4.8
 - Unity 2022.3.18
-- (可选) [KrokMP](https://github.com/Krokosha/CasualtiesMP) - 联机兼容
+- (可选) Together（KrokMP 继任，程序集 `CasualtiesMP`）- 联机兼容
 
 ## 调试
 

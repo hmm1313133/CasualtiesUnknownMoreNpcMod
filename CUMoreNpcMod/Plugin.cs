@@ -16,11 +16,13 @@ using UnityEngine.SceneManagement;
 namespace CUMoreNpcMod;
 
 [BepInPlugin(ModGuid, ModName, ModVersion)]
+// Together（联机）为软依赖：保证其先于本 Mod 加载，启动时即可检测并按其补丁顺序排在后面。
+[BepInDependency("CasualtiesMP", BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class Plugin : BaseUnityPlugin
 {
     public const string ModGuid = "com.cu.morenpcmod";
     public const string ModName = "Casualties: Unknown - More NPCs Mod";
-    public const string ModVersion = "0.10.0.0";
+    public const string ModVersion = "0.11.0.0";
 
     internal static ManualLogSource Log = null!;
 
@@ -53,6 +55,7 @@ public sealed class Plugin : BaseUnityPlugin
     private bool _requireGenerationCycle;
     private bool _sawWorldGenerating;
     private int _worldStableFrames;
+    private float _nextNetworkErrorLog;
 
     private void Awake()
     {
@@ -97,7 +100,7 @@ public sealed class Plugin : BaseUnityPlugin
         NpcWoundViewPatch.UnconsciousOnlyEntry = Config.Bind("General", "NpcHealthViewUnconsciousOnly", false,
             "仅昏迷的 NPC 可被查看健康菜单。");
         NpcWoundViewPatch.InventoryEnabledEntry = Config.Bind("General", "NpcInventoryView", true,
-            "悬停 NPC 按 Tab 打开其背包（仅单机）。");
+            "悬停 NPC 按 Tab 打开其背包（联机时经 Together 的背包查看同步）。");
         NpcWoundViewPatch.MaxDistanceEntry = Config.Bind("General", "NpcHealthViewMaxDistance", 7f,
             "查看 NPC 健康菜单的最大距离。");
         NpcPlayerCollisionEntry = Config.Bind("General", "NpcPlayerCollision", true,
@@ -113,15 +116,8 @@ public sealed class Plugin : BaseUnityPlugin
         NpcSpawnManager.SetLog(Logger);
         PatchTypesIndividually(_harmony);
 
-        try
-        {
-            // KrokMP 客户端补丁（仅KrokMP可用时手动打，接收编码名字同步的皮肤元数据）
-            Patches.NpcKrokMpClientPatches.Apply(_harmony);
-        }
-        catch (Exception ex)
-        {
-            Log.LogError($"KrokMP patching failed: {ex}");
-        }
+        // 联机（Together）专属补丁：仅 Together 已加载时手动打
+        NpcKrokMpCompat.ApplyPatches(_harmony);
 
         try
         {
@@ -151,8 +147,19 @@ public sealed class Plugin : BaseUnityPlugin
         var patched = 0;
         var failed = 0;
 
-        foreach (var type in assembly.GetTypes())
+        // 本程序集编译期引用了 Together（软依赖）。未安装 Together 时个别类型可能无法加载，
+        // 取能加载的部分继续打补丁（Together 专属补丁本就由 NpcKrokMpCompat 手动应用）。
+        Type?[] types;
+        try { types = assembly.GetTypes(); }
+        catch (ReflectionTypeLoadException ex)
         {
+            types = ex.Types;
+            Log.LogInfo($"Some types skipped (optional dependency missing): {ex.LoaderExceptions?.Length ?? 0}");
+        }
+
+        foreach (var type in types)
+        {
+            if (type == null) continue;
             if (type.GetCustomAttributes(typeof(HarmonyPatch), inherit: false).Length == 0)
                 continue;
 
@@ -197,6 +204,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         _primarySceneHandle = scene.handle;
+        NpcFeedbackScope.Reset();
         NpcSpawnManager.OnWorldUnloaded();
         _ecology.OnWorldReset();
         NpcPathfinder.ClearAllCaches();
@@ -239,9 +247,18 @@ public sealed class Plugin : BaseUnityPlugin
         NpcCommandMenu.Tick();
         NpcSettingMenu.Tick();
         NpcWoundViewPatch.Tick();
-        NpcNetworkProtocol.Tick();
+        // 联机协议异常不能打断本帧其余逻辑（生态 Tick、世界就绪检测）。
+        try { NpcNetworkProtocol.Tick(); }
+        catch (Exception ex)
+        {
+            if (Time.unscaledTime >= _nextNetworkErrorLog)
+            {
+                _nextNetworkErrorLog = Time.unscaledTime + 30f;
+                Log.LogError($"[NpcNetworkProtocol] Tick failed: {ex}");
+            }
+        }
         if (NpcKrokMpCompat.Available)
-            Patches.NpcKrokMpClientPatches.Apply(_harmony);
+            NpcKrokMpCompat.ApplyPatches(_harmony);
 
         if (_pendingWorldReady)
         {

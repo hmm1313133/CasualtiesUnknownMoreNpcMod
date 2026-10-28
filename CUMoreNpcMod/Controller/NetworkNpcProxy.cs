@@ -24,6 +24,10 @@ internal sealed class NetworkNpcProxy : MonoBehaviour, INpcCommandTarget
     internal Vector3 AuthoritativePosition { get; private set; }
     internal float LastSnapshotTime { get; private set; }
 
+    // 客户端已应用的外观（快照重复到达时避免重放皮肤/改名）。
+    internal string? AppliedSkin;
+    internal string? AppliedName;
+
     internal void ApplySnapshot(NpcNetworkSnapshot snapshot, Body? body)
     {
         NetworkNpcId = snapshot.NpcId;

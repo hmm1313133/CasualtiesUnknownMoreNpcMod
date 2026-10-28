@@ -379,6 +379,8 @@ public sealed class NpcCombatHandler
         var targetBody = FindShotTarget(firePos, dir);
         var damageBefore = NpcDamageBridge.CaptureNativeDamage(targetBody);
         Patches.NpcNativeSuppressor.BeginNpcAttack();
+        // 调用域：命中动物时原生 AnimalHit 会重置玩家时间流速/播放威胁音乐，主体是开枪的 NPC。
+        using var feedbackScope = Core.NpcFeedbackScope.Enter(_npcBody);
         try
         {
             TurretScript.Shoot(new FireInfo

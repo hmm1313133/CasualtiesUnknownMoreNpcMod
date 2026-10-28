@@ -77,21 +77,19 @@ public sealed class NpcController : MonoBehaviour, INpcCommandTarget
         object? krokNetBody = null;
         var fromKrokMp = false;
 
-        // 联机会话中走 KrokMP 服务器权威创建（host/专用服务器）。
-        // 名字编码 NPC 元数据（CU|key|skinName|显示名）：KrokMP CharSync 会把 bodyname
-        // 同步给各客户端（迟加入自动补发），客户端补丁解码后本地重放同一皮肤。
-        // 携带既有 CompanionId 重建（快照恢复）时优先编码玩家自定义名。
+        // 联机会话中走 Together 服务器权威创建（主机/专用服务器），客户端经 SyncBody 复制身体。
+        // Together 不同步 NPC 名字：类型/皮肤/显示名由 NpcNetworkProtocol 快照包下发给客户端。
+        // 携带既有 CompanionId 重建（快照恢复）时优先使用玩家自定义名。
         if (NpcKrokMpCompat.Available && NpcKrokMpCompat.IsNetworkRunning)
         {
             var initialDisplayName = def.DisplayName;
             if (metadata.CompanionId is Guid existingId
                 && CompanionNameStore.TryGet(existingId, out var storedName))
                 initialDisplayName = storedName;
-            var encodedName = NpcNetNaming.Encode(def.Key, skinName, initialDisplayName);
-            Plugin.Log.LogInfo($"[NpcController] KrokMP network active, calling NetBody.CreateNewNPC (name='{encodedName}')...");
-            krokNetBody = NpcKrokMpCompat.CreateNetNpc(pos, encodedName);
+            Plugin.Log.LogInfo($"[NpcController] Network session active, calling NetBody.CreateNewNPC (name='{initialDisplayName}')...");
+            krokNetBody = NpcKrokMpCompat.CreateNetNpc(pos, initialDisplayName);
             body = NpcKrokMpCompat.GetBodyFromNetBody(krokNetBody);
-            Plugin.Log.LogInfo($"[NpcController] KrokMP body: {body != null}");
+            Plugin.Log.LogInfo($"[NpcController] Network body: {body != null}, netId={NpcKrokMpCompat.GetNetId(krokNetBody)}");
             fromKrokMp = body != null;
         }
 
@@ -250,17 +248,17 @@ public sealed class NpcController : MonoBehaviour, INpcCommandTarget
     }
 
     /// <summary>
-    /// 联机下把当前显示名重新编码进 KrokMP bodyname 通道（改名后同步给各客户端，
-    /// 客户端 NpcKrokMpClientPatches 解码还原显示；KrokMP 缺失/单机/非权威端静默跳过）。
+    /// 联机下改名：更新服务器本端 NetBody 显示名，并立即推送快照让客户端还原（Together 不同步 NPC 名字）。
+    /// 单机/非权威端静默跳过。
     /// </summary>
     internal void SyncNetworkName()
     {
         try
         {
-            if (_krokNetBody == null || NpcKrokMpCompat.BodyNameProperty == null) return;
+            if (_krokNetBody == null) return;
             if (!NpcKrokMpCompat.IsNetworkRunning || !NpcKrokMpCompat.IsSpawnAuthority()) return;
-            var encoded = NpcNetNaming.Encode(Definition.Key, SkinName, GetDisplayName());
-            NpcKrokMpCompat.BodyNameProperty.SetValue(_krokNetBody, encoded);
+            NpcKrokMpCompat.SetNetworkName(_krokNetBody, GetDisplayName());
+            NpcNetworkProtocol.PublishState(this);
         }
         catch (Exception ex)
         {
