@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using CUMoreNpcMod.Behavior;
 using UnityEngine;
 
@@ -97,12 +97,12 @@ public static class ObservationService
         if (distance < 0.5f) return false;
 
         var direction = delta / distance;
-        var forward = Physics2D.Raycast(from, direction, distance, NpcPathfinder.GroundMask);
+        var forward = Physics2D.Raycast(from, direction, distance, NavQuery.GroundMask);
         if (forward.collider == null) return false;
 
         // v5.7: 反向射线未命中时旧版把剩余整段距离都算成墙厚，1格薄墙也会通过。
         // 必须两侧都命中同一个连续实心段，才能用“之间的距离”测厚度。
-        var backward = Physics2D.Raycast(to, -direction, distance, NpcPathfinder.GroundMask);
+        var backward = Physics2D.Raycast(to, -direction, distance, NavQuery.GroundMask);
         if (backward.collider == null) return false;
 
         var thickness = distance - forward.distance - backward.distance;

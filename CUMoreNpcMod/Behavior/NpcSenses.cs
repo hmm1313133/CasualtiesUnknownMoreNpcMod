@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using CUMoreNpcMod.Controller;
 using CUMoreNpcMod.Core;
 using UnityEngine;
@@ -129,7 +129,7 @@ public sealed class NpcSenses
                 nearestDistance = distance;
             }
             if (distance > range) continue;
-            if (!NpcPathfinder.HasLineOfSight(npcPos, candidatePos)) continue;
+            if (!NavQuery.HasLineOfSight(npcPos, candidatePos)) continue;
             _visiblePlayers.Add(candidate);
             if (distance >= selectedDistance) continue;
             selected = candidate;
@@ -174,7 +174,7 @@ public sealed class NpcSenses
             if (!hit.TryGetComponent<BuildingEntity>(out var b)) continue;
             if (!b.animal || b.health < 0.5f) continue; // 死亡阈值 BuildingEntity.Update:83
             if (_visibleAnimals.Contains(b)) continue; // 同一宿主可能有多个碰撞体
-            if (!NpcPathfinder.HasLineOfSight(npcPos, (Vector2)b.transform.position)) continue;
+            if (!NavQuery.HasLineOfSight(npcPos, (Vector2)b.transform.position)) continue;
             _visibleAnimals.Add(b);
         }
 
@@ -186,7 +186,7 @@ public sealed class NpcSenses
             if (!ThreatBook.IsHostileFaction(_faction, ctrl.Definition.Faction)) continue;
             var pos = (Vector2)ctrl.Body.transform.position;
             if (Vector2.Distance(npcPos, pos) > range) continue;
-            if (!NpcPathfinder.HasLineOfSight(npcPos, pos)) continue;
+            if (!NavQuery.HasLineOfSight(npcPos, pos)) continue;
             _visibleNpcs.Add(ctrl);
         }
     }

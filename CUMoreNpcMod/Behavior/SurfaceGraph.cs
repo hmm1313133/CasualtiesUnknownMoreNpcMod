@@ -49,6 +49,13 @@ internal sealed class Span
     }
 
     public bool SameAs(Span? o) => o != null && o.XMin == XMin && o.XMax == XMax && o._h[0] == _h[0];
+
+    internal bool GeometryEquals(List<short> h)
+    {
+        if (h.Count != _h.Length) return false;
+        for (int i = 0; i < _h.Length; i++) if (_h[i] != h[i]) return false;
+        return true;
+    }
     public override string ToString() => $"S(x{XMin}..{XMax} y{_h[0]}{(_h.Length > 1 ? $"~{_h[_h.Length - 1]}" : "")})";
 }
 
@@ -82,6 +89,35 @@ internal sealed class Maneuver
     public int Bucket;
 
     public float LaunchCenter => (LaunchXMin + LaunchXMax) * 0.5f;
+
+    private bool _hasBounds;
+    private Vector2 _bMin, _bMax;
+
+    /// <summary>
+    /// 格中心 p 是否落在这条边可能用到的空间里：轨迹包围盒 + 起跳窗口，外扩接触盒半尺寸与 1.5 格余量
+    /// （窗口内任意起跳点的平移、台阶抬升、着地探测都在余量内）。
+    /// </summary>
+    public bool Touches(Vector2 p)
+    {
+        if (!_hasBounds)
+        {
+            var a = From.BodyCenterAt(LaunchXMin);
+            var b = To.BodyCenterAt(LandX);
+            _bMin = Vector2.Min(a, b);
+            _bMax = Vector2.Max(a, b);
+            var c = From.BodyCenterAt(LaunchXMax);
+            _bMin = Vector2.Min(_bMin, c);
+            _bMax = Vector2.Max(_bMax, c);
+            float shift = Mathf.Max(0f, LaunchXMax - LaunchXMin);
+            foreach (var t in Trajectory) { _bMin = Vector2.Min(_bMin, t); _bMax = Vector2.Max(_bMax, t); }
+            _bMax.x += shift;
+            var pad = new Vector2(NpcTraversalSim.BodyHalfWidth + 1.5f, NpcTraversalSim.StandHalfHeight + 1.5f);
+            _bMin -= pad;
+            _bMax += pad;
+            _hasBounds = true;
+        }
+        return p.x >= _bMin.x && p.x <= _bMax.x && p.y >= _bMin.y && p.y <= _bMax.y;
+    }
 
     public long StatKey
     {
@@ -130,6 +166,7 @@ internal static class SurfaceGraph
     static SurfaceGraph()
     {
         WorldGrid.ChunkInvalidated += OnChunkInvalidated;
+        WorldGrid.CellChanged += OnCellChanged;
     }
 
     private static long Key(int cx, int cy) => ((long)cx << 32) | (uint)cy;
@@ -144,6 +181,7 @@ internal static class SurfaceGraph
         _bucketParams.Clear();
         _runwayCache.Clear();
         _outcomes.Clear();
+        _pairFails.Clear();
         StatLaunches = StatSuccess = StatWrongSpan = StatRejected = StatAborted = StatRecovered = 0;
         StatEdgeBuilds = StatSims = 0;
         StatEdgeBuildMs = 0;
@@ -156,16 +194,44 @@ internal static class SurfaceGraph
             foreach (var s in c.All) s.Edges.Clear();
     }
 
+    private static readonly Dictionary<long, Span> _reuse = new();
+    public static int StatChunkRebuilds, StatSpansReused, StatCellChanges, StatEdgeListsDropped, StatDynamicInvalidations;
+
+    /// <summary>动态障碍（建筑）布局改变：影响范围不可精确计算，3×3 区块的边全部重建。段对象由 GetChunk 按几何复用。</summary>
     private static void OnChunkInvalidated(int cx, int cy)
     {
-        // 机动边可跨越到相邻区块：3×3 范围内的段边全部作废
+        StatDynamicInvalidations++;
         ClearEdgesAround(cx, cy);
-        if (_chunks.TryGetValue(Key(cx, cy), out var self))
+        if (_chunks.TryGetValue(Key(cx, cy), out var self)) self.Version = int.MinValue;
+    }
+
+    /// <summary>
+    /// 单个方块变化（SetBlock）：只丢弃"轨迹包围盒覆盖到这个格"的出边列表。
+    /// 旧版对每次方块变化都清空 3×3 区块全部边并作废整块的段——落地冲击/挖掘/地震时，
+    /// 进行中的搜索节点成片失效，实测一局 4472 次重建、noPath 61/99。
+    /// </summary>
+    private static void OnCellChanged(int x, int y)
+    {
+        StatCellChanges++;
+        var p = WorldGrid.CellToWorld(x, y);
+        int cx = x >> WorldGrid.ChunkShift, cy = y >> WorldGrid.ChunkShift;
+        for (int dx = -1; dx <= 1; dx++)
+        for (int dy = -1; dy <= 1; dy++)
         {
-            foreach (var s in self.All) s.Stale = true;
-            self.Version = int.MinValue;
+            if (!_chunks.TryGetValue(Key(cx + dx, cy + dy), out var c)) continue;
+            foreach (var s in c.All)
+            {
+                if (s.Edges.Count == 0) continue;
+                _dropBuckets.Clear();
+                foreach (var kv in s.Edges)
+                    foreach (var m in kv.Value)
+                        if (m.Touches(p)) { _dropBuckets.Add(kv.Key); break; }
+                foreach (var b in _dropBuckets) { s.Edges.Remove(b); StatEdgeListsDropped++; }
+            }
         }
     }
+
+    private static readonly List<int> _dropBuckets = new();
 
     private static void ClearEdgesAround(int cx, int cy)
     {
@@ -190,7 +256,9 @@ internal static class SurfaceGraph
         int ver = WorldGrid.ChunkVersion(cx, cy);
         if (ver == c.Version) return c;
 
-        foreach (var s in c.All) s.Stale = true;
+        // 几何不变的段沿用旧对象（保留出边缓存，进行中的搜索不会因此断链）；只有真正变化的段作废
+        _reuse.Clear();
+        foreach (var s in c.All) _reuse[s.XMin * 4096L + s.HeightAt(s.XMin)] = s;
         c.All.Clear();
         System.Array.Clear(c.Map, 0, c.Map.Length);
 
@@ -230,11 +298,23 @@ internal static class SurfaceGraph
                 clx++;
                 cy0 = next;
             }
-            var span = new Span(x, _scratchH.ToArray(), cx, cy) { Toxic = toxic, HasCrouch = crouch };
+            long rk = x * 4096L + _scratchH[0];
+            Span span;
+            if (_reuse.TryGetValue(rk, out var old) && old.GeometryEquals(_scratchH))
+            {
+                span = old;
+                _reuse.Remove(rk);
+                span.Toxic = toxic;
+                span.HasCrouch = crouch;
+                StatSpansReused++;
+            }
+            else span = new Span(x, _scratchH.ToArray(), cx, cy) { Toxic = toxic, HasCrouch = crouch };
             c.All.Add(span);
         }
+        foreach (var gone in _reuse.Values) gone.Stale = true; // 指向它们的边由 TryGetCachedEdges 按需丢弃
+        _reuse.Clear();
         c.Version = WorldGrid.ChunkVersion(cx, cy);
-        ClearEdgesAround(cx, cy); // 邻区块的边可能指向本区块旧段
+        StatChunkRebuilds++;
         return c;
     }
 
@@ -377,11 +457,27 @@ internal static class SurfaceGraph
 
     // ───────────────────────── 成功率代价（不永久禁边） ─────────────────────────
 
+    // 段对级连续失败：同一 From→To 有多条近似变体，只按单条边计会在变体间轮换、反复原地起跳
+    private static readonly Dictionary<long, (int consec, float last)> _pairFails = new();
+    private const float PairFailForget = 30f;
+
+    private static long PairKey(Maneuver m) { unchecked { return m.From.GeoKey * 1000003L ^ m.To.GeoKey; } }
+
     public static float FailurePenalty(Maneuver m)
     {
-        if (!_outcomes.TryGetValue(m.StatKey, out var o) || o.fails == 0) return 1f;
-        float rate = (o.fails + 0.5f) / (o.tries + 1f); // 拉普拉斯平滑
-        return 1f + 6f * rate;
+        float mult = 1f;
+        if (_outcomes.TryGetValue(m.StatKey, out var o) && o.fails > 0)
+        {
+            float rate = (o.fails + 0.5f) / (o.tries + 1f); // 拉普拉斯平滑
+            mult = 1f + 6f * rate;
+        }
+        if (_pairFails.TryGetValue(PairKey(m), out var pf) && pf.consec > 0)
+        {
+            // 每过 PairFailForget 秒遗忘一次失败（不永久禁边）；连续 3 次 ≈ ×10
+            int c = pf.consec - Mathf.FloorToInt((Time.time - pf.last) / PairFailForget);
+            if (c > 0) mult *= 1f + c * c;
+        }
+        return mult;
     }
 
     public static void RecordOutcome(Maneuver m, bool success)
@@ -393,6 +489,14 @@ internal static class SurfaceGraph
         // 衰减：成功逐步抵消旧失败，边不会被永久禁用
         if (success && o.fails > 0 && o.tries > 4) { o.fails--; o.tries--; }
         _outcomes[m.StatKey] = o;
+
+        var pk = PairKey(m);
+        if (success) _pairFails.Remove(pk);
+        else
+        {
+            _pairFails.TryGetValue(pk, out var pf);
+            _pairFails[pk] = (pf.consec + 1, Time.time);
+        }
     }
 
     // ───────────────────────── 边 ─────────────────────────
@@ -408,13 +512,32 @@ internal static class SurfaceGraph
                 if (m.To.Stale) { s.Edges.Remove(bucket); list = null; break; }
             if (list != null) return list;
         }
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        list = ManeuverGen.Build(s, bucket);
-        StatEdgeBuildMs += sw.Elapsed.TotalMilliseconds;
+        list = ManeuverGen.Build(s, bucket); // 耗时由 BuildJob.Step 计入 StatEdgeBuildMs
         StatEdgeBuilds++;
         if (!s.Stale) s.Edges[bucket] = list;
         return list;
     }
 
     public static bool HasEdges(Span s, int bucket) => s.Edges.ContainsKey(bucket);
+
+    /// <summary>只取缓存，不同步建边；缓存里有指向已作废段的边时整组丢弃并返回 false。</summary>
+    public static bool TryGetCachedEdges(Span s, int bucket, out List<Maneuver> edges)
+    {
+        edges = null!;
+        if (s.Stale || !s.Edges.TryGetValue(bucket, out var list)) return false;
+        foreach (var m in list)
+            if (m.To.Stale) { s.Edges.Remove(bucket); return false; }
+        edges = list;
+        return true;
+    }
+
+    /// <summary>安装分步建边任务的结果（段已作废或已被同步建好则丢弃）。</summary>
+    public static bool InstallEdges(Span s, int bucket, List<Maneuver> edges)
+    {
+        if (s.Stale || s.Edges.ContainsKey(bucket)) return false;
+        foreach (var m in edges) if (m.To.Stale) return false;
+        s.Edges[bucket] = edges;
+        StatEdgeBuilds++;
+        return true;
+    }
 }

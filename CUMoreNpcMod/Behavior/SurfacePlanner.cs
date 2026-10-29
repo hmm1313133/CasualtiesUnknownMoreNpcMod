@@ -41,8 +41,10 @@ internal enum PlanResult
 /// </summary>
 internal sealed class SurfacePlanner
 {
-    private const double FrameBudgetMs = 8.0;     // 全部 NPC 共享
-    private const double PerSearchFrameMs = 3.0;  // 单个搜索每帧上限（防止先 Tick 的 NPC 饿死其他 NPC）
+    // P0 实测：3ms/8ms 时平均一次规划要跨 ~8 帧（674 次预算不足 / 85 次规划）
+    // 建边已分步执行，预算是真实上限（超出量 ≤ 一步 ~2.5ms）。P1 第一版 10/5ms + 整段同步建边全程掉帧
+    private const double FrameBudgetMs = 6.0;     // 全部 NPC 共享
+    private const double PerSearchFrameMs = 3.5;  // 单个搜索每帧上限（防止先 Tick 的 NPC 饿死其他 NPC）
     private const int MaxExpansions = 900;
     private const float PartialMinGain = 3f;
 
@@ -50,7 +52,7 @@ internal sealed class SurfacePlanner
     private static double _usedMs;
 
     public static int StatPlans, StatFound, StatPartial, StatNoPath, StatBudget;
-    public static double StatPlanMs;
+    public static double StatPlanMs, StatMaxFrameMs;
 
     private sealed class Node
     {
@@ -76,46 +78,101 @@ internal sealed class SurfacePlanner
     public Span? StartSpan => _active ? _start : null;
     public Span? GoalSpan => _active ? _goal : null;
 
+    /// <summary>本帧规划已用时间（ms），预热据此让路。</summary>
+    public static double UsedThisFrameMs => _budgetFrame == Time.frameCount ? _usedMs : 0;
+
     private static double GlobalLeft()
     {
         if (_budgetFrame != Time.frameCount) { _budgetFrame = Time.frameCount; _usedMs = 0; }
         return FrameBudgetMs - _usedMs;
     }
 
-    /// <summary>当前能力档（同时刷新绳索表；绳索变化时清空边缓存）。</summary>
-    public static int BucketFor(Body body, out NpcTraversalSim.Params p)
+    /// <summary>
+    /// 当前能力档（同时刷新绳索表；绳索变化时清空边缓存）。
+    /// speedScale：行为层速度倍率的倒数（追赶冲刺 ×1.6 等）。规划按基础速度建边，冲刺不换档、不触发整组重建；
+    /// 执行层在回放期间把实际最大速度压回档位值，保证空中加速上限与仿真一致。
+    /// </summary>
+    public static int BucketFor(Body body, out NpcTraversalSim.Params p, float speedScale = 1f)
     {
         NpcTraversalSim.SyncTimestep();
         if (NpcTraversalSim.RefreshRopes()) SurfaceGraph.ClearAllEdges();
         var raw = NpcTraversalSim.Params.FromBody(body);
+        raw.MaxSpeed = Mathf.Max(1f, raw.MaxSpeed * Mathf.Clamp(speedScale, 0.2f, 1f));
         int b = SurfaceGraph.RegisterBucket(in raw);
         SurfaceGraph.TryGetBucketParams(b, out p);
+        SurfacePrewarm.NoteBucket(b);
         return b;
     }
 
+    /// <summary>
+    /// 目标所在/下方的段。目标在空中、绳上或高处结构上时逐级放宽：先近处，再向下 40 格、左右 6 格
+    /// （实测玩家在 94 格高处时 goal 为空，整段交给旧管线）。
+    /// </summary>
     public static Span? GoalSpanFor(Vector2 target)
-        => SurfaceGraph.SpanUnderBody(target) ?? SurfaceGraph.FindSpanNear(target, 3, 14, 3);
+        => SurfaceGraph.SpanUnderBody(target)
+           ?? SurfaceGraph.FindSpanNear(target, 3, 14, 3)
+           ?? SurfaceGraph.FindSpanNear(target, 6, 40, 6);
 
     public void Cancel()
     {
         _active = false;
         _nodes.Clear();
         _heap.Clear();
+        _emptyEdges.Clear();
+        // _job 保留：同一段的分步建边可被下一次搜索接着用（Continue 里按 Span/Bucket 校验）
+    }
+
+    private ManeuverGen.BuildJob? _job;
+    private readonly HashSet<Span> _emptyEdges = new();
+
+    // ───────────────────────── 陷阱代价（NpcTrapAwareness 识别的原生陷阱） ─────────────────────────
+
+    private const float TrapCost = 25f;   // 每次经过一个陷阱威胁范围：≈ 绕路 25 秒，不硬禁（有时无路可绕）
+    private static readonly Collider2D[] _trapBuf = new Collider2D[128];
+    private readonly List<NpcTrapThreat> _threats = new();
+    private readonly HashSet<int> _threatIds = new();
+
+    /// <summary>搜索开始时收集起点—目标包围圈内的陷阱（陷阱不随搜索变化，单次扫描）。主线程。</summary>
+    private void CollectThreats(Vector2 a, Vector2 b)
+    {
+        _threats.Clear();
+        _threatIds.Clear();
+        var mid = (a + b) * 0.5f;
+        float radius = Vector2.Distance(a, b) * 0.5f + 30f;
+        int n = Physics2D.OverlapCircleNonAlloc(mid, radius, _trapBuf);
+        for (int i = 0; i < n; i++)
+            if (NpcTrapAwareness.TryIdentify(_trapBuf[i], out var t) && _threatIds.Add(t.Source.GetInstanceID())
+                && t.Kind is NpcTrapKind.Contact or NpcTrapKind.Mine)
+                _threats.Add(t);
+    }
+
+    private float TrapPenalty(Vector2 a, Vector2 b)
+    {
+        float cost = 0f;
+        var seg = b - a;
+        float len2 = seg.sqrMagnitude;
+        foreach (var t in _threats)
+        {
+            float k = len2 < 1e-4f ? 0f : Mathf.Clamp01(Vector2.Dot(t.Position - a, seg) / len2);
+            if (NpcTrapAwareness.IsPointThreatened(t, a + seg * k)) cost += TrapCost;
+        }
+        return cost;
     }
 
     /// <summary>
     /// 开始（或在起点段/目标段/能力档未变时沿用）一次搜索，并在本帧预算内推进。
     /// </summary>
     /// <param name="riskTolerance">落地受伤容忍度（1=默认；越大越愿意为抄近路受伤）。</param>
-    public PlanResult Plan(Body body, Vector2 from, Vector2 target, out SurfacePlan? plan, float riskTolerance = 1f)
+    public PlanResult Plan(Body body, Vector2 from, Vector2 target, out SurfacePlan? plan, float riskTolerance = 1f, float speedScale = 1f)
     {
         plan = null;
         if (!WorldGrid.Ready || body == null) { Cancel(); return PlanResult.Unavailable; }
 
-        var start = SurfaceGraph.SpanUnderBody(from);
+        // 着地但脚下格不在任何段上：身体宽 1.8，常见于单边搭在台沿/斜角上，取最近的段作起点
+        var start = SurfaceGraph.SpanUnderBody(from) ?? (body.grounded ? SurfaceGraph.FindSpanNear(from, 2, 2, 1) : null);
         var goal = GoalSpanFor(target);
         if (start == null || goal == null) { Cancel(); return PlanResult.Unavailable; }
-        int bucket = BucketFor(body, out var p);
+        int bucket = BucketFor(body, out var p, speedScale);
 
         bool reuse = _active && !_start.Stale && !_goal.Stale && _start.SameAs(start) && _goal.SameAs(goal) && _bucket == bucket;
         if (!reuse)
@@ -139,6 +196,7 @@ internal sealed class SurfacePlanner
         _goalPos = goal.BodyCenterAt(_goalX);
         _hSpeed = Mathf.Max(1f, p.MaxSpeed * 2f);
         _expansions = 0;
+        CollectThreats(start.BodyCenterAt(start.ClampWorldX(from.x)), _goalPos);
         _root = new Node { S = start, G = 0f, X = start.ClampWorldX(from.x) };
         _nodes[start] = _root;
         _root.F = Vector2.Distance(start.BodyCenterAt(_root.X), _goalPos) / _hSpeed;
@@ -163,15 +221,24 @@ internal sealed class SurfacePlanner
                 var n = _heap.Peek();
                 if (n.Closed) { _heap.Pop(); continue; }
 
-                if (!SurfaceGraph.HasEdges(n.S, _bucket))
+                // 目标段不需要出边：先判到达，避免为终点白建一次边
+                if (!n.S.SameAs(_goal) && !SurfaceGraph.TryGetCachedEdges(n.S, _bucket, out _))
                 {
-                    double el = sw.Elapsed.TotalMilliseconds;
-                    // 本帧至少推进一个需建边的节点，之后受单搜索/全局预算约束
-                    if (el > 0.05 && (el >= PerSearchFrameMs || GlobalLeft() - el <= 0))
+                    // 分步建边：每步 ~0.5–2.5ms，预算用完就保留任务下帧继续（不再整段同步建）
+                    if (_job == null || !ReferenceEquals(_job.Span, n.S) || _job.Bucket != _bucket)
+                        _job = new ManeuverGen.BuildJob(n.S, _bucket);
+                    while (!_job.Step())
                     {
-                        StatBudget++;
-                        return PlanResult.Budget;
+                        double el = sw.Elapsed.TotalMilliseconds;
+                        if (el >= PerSearchFrameMs || GlobalLeft() - el <= 0)
+                        {
+                            StatBudget++;
+                            return PlanResult.Budget;
+                        }
                     }
+                    if (!SurfaceGraph.InstallEdges(_job.Span, _bucket, _job.Edges) && !SurfaceGraph.HasEdges(n.S, _bucket))
+                        _emptyEdges.Add(n.S); // 段在建边期间作废：本次搜索视为无出边
+                    _job = null;
                 }
                 _heap.Pop();
                 n.Closed = true;
@@ -193,6 +260,8 @@ internal sealed class SurfacePlanner
                 return r;
             }
             StatNoPath++;
+            DebugTools.NpcDbg.Log($"[SurfacePlanner] noPath {_start}->{_goal} expanded={_expansions} reached={_nodes.Count} deadEnds={_emptyEdges.Count} " +
+                                  $"best={_best.S} h={_bestH:F1}/{_startH:F1} bucket={_bucket} max={_p.MaxSpeed:F1}");
             Cancel();
             return PlanResult.NoPath;
         }
@@ -201,13 +270,15 @@ internal sealed class SurfacePlanner
             var ms = sw.Elapsed.TotalMilliseconds;
             _usedMs += ms;
             StatPlanMs += ms;
+            if (_usedMs > StatMaxFrameMs) StatMaxFrameMs = _usedMs;
         }
     }
 
     private void Expand(Node n)
     {
         var p = _p;
-        foreach (var m in SurfaceGraph.GetEdges(n.S, _bucket))
+        if (_emptyEdges.Contains(n.S) || !SurfaceGraph.TryGetCachedEdges(n.S, _bucket, out var edges)) return;
+        foreach (var m in edges)
         {
             if (m.To.Stale) continue;
             if (!_risk.Allowed(m.Impact)) continue; // 按当前腿部伤情：会脱臼/骨折的落差不走
@@ -222,6 +293,12 @@ internal sealed class SurfacePlanner
                 if (have < need) runway = 2f * (need - Mathf.Max(0f, have)) / p.MaxSpeed + 0.2f;
             }
             float g = n.G + walk + runway + m.Cost * SurfaceGraph.FailurePenalty(m) + _risk.Cost(m.Impact);
+            if (_threats.Count > 0)
+            {
+                // 陷阱：段内步行区间 + 落点（接触型陷阱只在脚下触发，空中越过不计）
+                g += TrapPenalty(n.S.BodyCenterAt(n.X), n.S.BodyCenterAt(lx));
+                g += TrapPenalty(m.To.BodyCenterAt(m.LandX), m.To.BodyCenterAt(m.LandX));
+            }
             if (!_nodes.TryGetValue(m.To, out var t))
             {
                 t = new Node { S = m.To };

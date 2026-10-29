@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace CUMoreNpcMod.Behavior;
@@ -55,6 +56,9 @@ internal sealed class SurfaceNavigator
     public bool HasPlan => _exec.HasPlan;
     public PlanExecutor Executor => _exec;
 
+    /// <summary>行为层速度倍率的倒数（每帧设置；1=未加速）。规划按基础速度。</summary>
+    public float PlanSpeedScale = 1f;
+
     /// <summary>落地受伤容忍度（行为层每帧设置；1=默认）。</summary>
     public float RiskTolerance
     {
@@ -77,9 +81,25 @@ internal sealed class SurfaceNavigator
         _retryAt = 0f;
     }
 
+    // ── 回退旧管线的原因统计（P2 退出条件：Unavailable < 1%，按原因分类）──
+    public enum UnavReason { Disabled, RopeUnplannable, AirNoLanding, NoPathCooldown, NoPath, NoSpan, NoPlan, Count }
+    public static readonly int[] StatUnavailable = new int[(int)UnavReason.Count];
+    public static int StatTicks, StatFreeStarts;
+    private UnavReason _reason;
+
+    private NavStatus Unav(UnavReason r) { _reason = r; return NavStatus.Unavailable; }
+
     public NavStatus Tick(Vector2 target, float dt, float driftThreshold, float repathInterval)
     {
-        if (!Enabled || _body.rb == null) return NavStatus.Unavailable;
+        var st = TickCore(target, dt, driftThreshold, repathInterval);
+        StatTicks++;
+        if (st == NavStatus.Unavailable) StatUnavailable[(int)_reason]++;
+        return st;
+    }
+
+    private NavStatus TickCore(Vector2 target, float dt, float driftThreshold, float repathInterval)
+    {
+        if (!Enabled || _body.rb == null) return Unav(UnavReason.Disabled);
 
         // 中断过（Attack/Idle 期间未调用）：旧回放的帧号已失效
         if (_lastTick >= 0f && Time.time - _lastTick > StaleTickGap && !_exec.IsCommitted) Clear();
@@ -92,20 +112,22 @@ internal sealed class SurfaceNavigator
 
         if (wantPlan && !_exec.IsCommitted)
         {
-            if (_body.currentClimbable != null || _body.inWater)
+            bool onRope = _body.currentClimbable != null;
+            bool freeAir = !_body.grounded && _body.timeSinceGrounded > 0.2f && !_exec.HasPlan;
+            if (onRope || freeAir)
             {
-                // 绳上起步/水中不在仿真模型内：交给旧管线（离绳落地后自然回到这里）
-                Clear();
-                return NavStatus.Unavailable;
+                // 绳上起步 / 计划外的空中：仿真若干出口策略，选落点离目标最近的回放；落地后正常规划
+                if (Time.time >= _freeRetryAt && TryStartFree(pos, target, onRope)) { StatFreeStarts++; return NavStatus.Driving; }
+                _freeRetryAt = Time.time + FreeRetry;
+                if (onRope) Clear();
+                return Unav(onRope ? UnavReason.RopeUnplannable : UnavReason.AirNoLanding);
             }
-            if (!_body.grounded && _body.timeSinceGrounded > 0.2f && !_exec.HasPlan)
-                return NavStatus.Unavailable; // 计划外的空中（被击飞等）
 
-            if (Time.time < _retryAt && !_exec.HasPlan) return NavStatus.Unavailable;
+            if (Time.time < _retryAt && !_exec.HasPlan) return Unav(UnavReason.NoPathCooldown);
 
             if (_body.grounded || _body.timeSinceGrounded <= 0.2f)
             {
-                var r = _planner.Plan(_body, pos, target, out var plan, RiskTolerance);
+                var r = _planner.Plan(_body, pos, target, out var plan, RiskTolerance, PlanSpeedScale);
                 switch (r)
                 {
                     case PlanResult.Budget:
@@ -147,17 +169,21 @@ internal sealed class SurfaceNavigator
                         _retryAt = Time.time + NoPathRetry;
                         DebugTools.NpcDbg.Log($"[SurfaceNav] {_body.name} no path #{_noPath + 1} pos={pos} target={target}");
                         if (++_noPath >= NoPathLimit) { _noPath = 0; return NavStatus.Unreachable; }
-                        return NavStatus.Unavailable;
+                        return Unav(UnavReason.NoPath);
                     default:
                         _searchSince = -1f;
+                        // 刚离开段边缘（土狼时间内，脚下已无段）：按空中起步处理，不交给旧管线
+                        if (!_body.grounded && TryStartFree(pos, target, false)) { StatFreeStarts++; return NavStatus.Driving; }
                         Clear();
                         _retryAt = Time.time + NoPathRetry;
-                        return NavStatus.Unavailable;
+                        DebugTools.NpcDbg.LogThrottled($"nospan{_body.GetInstanceID()}", 2f,
+                            $"[SurfaceNav] {_body.name} no span: pos={pos} under={SurfaceGraph.SpanUnderBody(pos)} target={target} goal={SurfacePlanner.GoalSpanFor(target)}");
+                        return Unav(UnavReason.NoSpan);
                 }
             }
         }
 
-        if (!_exec.HasPlan) return NavStatus.Unavailable;
+        if (!_exec.HasPlan) return Unav(UnavReason.NoPlan);
         var st = _exec.Tick(dt);
         switch (st)
         {
@@ -181,6 +207,47 @@ internal sealed class SurfaceNavigator
                 if (_exec.Plan != null && _exec.CurrentStep == null && !_exec.IsCommitted) _execFails = 0;
                 return NavStatus.Driving;
         }
+    }
+
+    private const float FreeRetry = 0.5f;
+    private float _freeRetryAt;
+
+    private bool TryStartFree(Vector2 pos, Vector2 target, bool onRope)
+    {
+        if (!WorldGrid.Ready) return false;
+        int bucket = SurfacePlanner.BucketFor(_body, out var p, PlanSpeedScale);
+        var st = NpcTraversalSim.State.FromBody(_body);
+        if (onRope && st.Rope < 0) return false; // 非竖直绳（不在绳索表里）：旧管线处理
+        var risk = NpcTraversalSim.FallRisk.FromBody(_body, RiskTolerance);
+
+        var cands = new List<Maneuver>();
+        if (onRope) cands.AddRange(ManeuverGen.RopeExits(st, in p, bucket));
+        else
+        {
+            var goal = SurfacePlanner.GoalSpanFor(target);
+            var tp = goal != null ? goal.BodyCenterAt(goal.ClampWorldX(target.x)) : target;
+            var m = ManeuverGen.RecoverSteer(st, tp.x, tp.y, in p, bucket);
+            if (m != null) cands.Add(m);
+            for (sbyte hx = -1; hx <= 1; hx++)
+            {
+                var c = ManeuverGen.RecoverCandidate(st, hx, false, in p, bucket);
+                if (c != null) cands.Add(c);
+            }
+        }
+
+        Maneuver? best = null;
+        float bestScore = float.MaxValue;
+        foreach (var c in cands)
+        {
+            float score = Vector2.Distance(c.To.BodyCenterAt(c.LandX), target) / Mathf.Max(1f, p.MaxSpeed)
+                          + risk.Cost(c.Impact) + (risk.Allowed(c.Impact) ? 0f : 60f) + c.Duration * 0.5f;
+            if (score < bestScore) { bestScore = score; best = c; }
+        }
+        if (best == null) return false;
+        DebugTools.NpcDbg.Log($"[SurfaceNav] {_body.name} free start ({(onRope ? "rope" : "air")}) {cands.Count} cands -> {best.To} score={bestScore:F1}");
+        _exec.StartFree(best, bucket);
+        _needReplan = true;
+        return true;
     }
 
     private void SearchWalk(Vector2 pos, Vector2 target)

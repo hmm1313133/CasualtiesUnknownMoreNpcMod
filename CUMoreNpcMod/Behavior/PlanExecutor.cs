@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using CUMoreNpcMod.Patches;
 using UnityEngine;
 
@@ -72,6 +73,26 @@ internal sealed class PlanExecutor
         _committedTime = 0f;
     }
 
+    /// <summary>
+    /// 计划外起步（绳上 / 被击飞在空中）：直接回放一条 Recover 脚本，落地后返回 Replan 交给正常规划。
+    /// </summary>
+    public void StartFree(Maneuver m, int bucket)
+    {
+        _plan = new SurfacePlan(new List<Maneuver>(), m.To, m.To, m.LandX, false, bucket);
+        _idx = 0;
+        ResetStep();
+        _committedTime = 0f;
+        if (m.Script.Length > 0 && m.Script[0].Jump)
+        {
+            _body.moveDir = new Vector2(m.Script[0].X, m.Script[0].MoveY);
+            _body.endedJump = false;
+            try { _body.Jump(); } catch { }
+            _lastJumpFrame = 0;
+        }
+        Log($"free start -> {m.To} ({m.Script.Length}f)");
+        BeginReplay(m);
+    }
+
     public void Clear()
     {
         _plan = null;
@@ -108,10 +129,18 @@ internal sealed class PlanExecutor
         var vel = rb.velocity;
         if (_phase is Phase.Replay or Phase.Recover)
         {
+            // 冲刺倍率下 actualMaxSpeed 高于档位值：空中"低于上限才加力"会比仿真多推。回放期间压回档位
+            // （行为层 Apply 每帧重设 maxSpeed，这里的缩放不会累积）。
+            if (_plan != null && SurfaceGraph.TryGetBucketParams(_plan.Bucket, out var bp))
+            {
+                float actual = _body.actualMaxSpeed;
+                if (actual > bp.MaxSpeed * 1.02f) _body.maxSpeed *= bp.MaxSpeed / actual;
+            }
             // 硬上限：回放/恢复阶段会阻塞上层所有模式切换，任何意外（落在别的 NPC/建筑上 grounded 不置位、
             // 进水、被卡在缝里）都不能让它无限持续
             _committedTime += dt;
-            if (_committedTime > MaxCommittedTime || _body.inWater)
+            // 液体已进入仿真模型（浮力/阻尼/水中可跳），入水不再强制退出回放
+            if (_committedTime > MaxCommittedTime)
             {
                 Log($"committed bailout t={_committedTime:F1}s water={_body.inWater} step={_active}");
                 if (_active != null && _active.Kind != ManeuverKind.Recover) SurfaceGraph.RecordOutcome(_active, false);
@@ -364,7 +393,9 @@ internal sealed class PlanExecutor
                 }
                 else if (!onRope && m.Kind != ManeuverKind.Recover)
                 {
-                    return Abort(pos, "rope jump-off but not on rope");
+                    // 非蹬墙的段内起跳只有两种：离绳跳、水中跳（游泳）
+                    bool wet = _body.bodyAffect != null && _body.bodyAffect.wasWater;
+                    if (!wet) return Abort(pos, "mid-air jump needs rope or water");
                 }
 
                 _body.moveDir = new Vector2(m.Script[jumpFrame].X, m.Script[jumpFrame].MoveY);

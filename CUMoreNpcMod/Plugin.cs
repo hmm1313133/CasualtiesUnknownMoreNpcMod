@@ -244,6 +244,8 @@ public sealed class Plugin : BaseUnityPlugin
     {
         _updateNotifier?.Tick();
         _debugHotkeys?.Tick();
+        NavBench.Tick();
+        if (!NavBench.Running) CUMoreNpcMod.Behavior.SurfacePrewarm.Tick();
         NpcCommandMenu.Tick();
         NpcSettingMenu.Tick();
         NpcWoundViewPatch.Tick();

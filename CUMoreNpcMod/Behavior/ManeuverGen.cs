@@ -21,6 +21,7 @@ internal static class ManeuverGen
 
     private const int MaxFrames = 300;
     private const float AbsFallGuard = 200f;    // 兜底；正常由冲击比截断
+    private const float MaxLiquidSeconds = 5f;  // 一条边在液体里的最长时间
     private const float WindowStep = 0.25f;
     private const int WindowSteps = 10;
     private const float EdgeOvershoot = 0.45f;   // 起跳窗口可越过段端格中心（含土狼余量）
@@ -36,11 +37,53 @@ internal static class ManeuverGen
         public bool Ok;
         public Vector2 End;
         public float LandVy;
-        public int Frames, Grab, Release, Jumps;
+        public int Frames, Grab, Release, Jumps, LiquidFrames, SwimJumps;
+        public bool Harmful;
         public State EndState;
     }
 
+    /// <summary>
+    /// 游泳：在液体里 Body.Jump 不要求着地（2380 wasWater），冷却 0.25s。目标高于身体或身体正在下沉时就跳，
+    /// 这是原生游泳的唯一手段。所有空中策略都叠加这条规则，入水/出水由同一套仿真自然覆盖。
+    /// </summary>
+    private static bool SwimJump(in State st, float targetY)
+        => st.Liquid != 0 && st.JumpCooldown <= 0f && (targetY > st.Center.y - 0.5f || st.Vel.y < -4f);
+
     private static byte F(bool jump, byte extra = 0) => (byte)((jump ? InputFrame.FlagJump : 0) | extra);
+
+    // ───────────────────────── 分阶段计时（npcnav bench 用） ─────────────────────────
+
+    public const int PhWalkOff = 0, PhJump = 1, PhWall = 2, PhRope = 3, PhWindow = 4, PhaseCount = 5;
+    public static readonly string[] PhaseNames = { "walkoff", "jump", "wallchain", "rope", "window" };
+    public static readonly double[] PhaseMs = new double[PhaseCount];
+    public static readonly long[] PhaseSims = new long[PhaseCount];
+    public static long StatCandidates, StatSamples, StatSkippedFanOuts;
+    public static double StatMaxStepMs;
+    private static readonly System.Diagnostics.Stopwatch _phaseSw = System.Diagnostics.Stopwatch.StartNew();
+    private static double _mark;
+    private static int _markSims;
+
+    public static void ResetPhaseStats()
+    {
+        System.Array.Clear(PhaseMs, 0, PhaseCount);
+        System.Array.Clear(PhaseSims, 0, PhaseCount);
+        StatCandidates = StatSamples = StatSkippedFanOuts = 0;
+    }
+
+    private static void Mark()
+    {
+        _mark = _phaseSw.Elapsed.TotalMilliseconds;
+        _markSims = SurfaceGraph.StatSims;
+    }
+
+    private static void Lap(int phase)
+    {
+        double now = _phaseSw.Elapsed.TotalMilliseconds;
+        PhaseMs[phase] += now - _mark;
+        PhaseSims[phase] += SurfaceGraph.StatSims - _markSims;
+        _mark = now;
+        _markSims = SurfaceGraph.StatSims;
+    }
 
     // ───────────────────────── 仿真 ─────────────────────────
 
@@ -56,10 +99,17 @@ internal static class ManeuverGen
         {
             var inp = policy(i, in s);
             float vy = s.Vel.y;
+            bool wetBefore = s.Liquid != 0 && !s.Grounded;
             var ev = Step(ref s, inp, in p);
+            if (wetBefore && (ev & StepEvent.Jumped) != 0) o.SwimJumps++;
             _script.Add(inp);
             _traj.Add(s.Center);
             if ((ev & StepEvent.JumpRejected) != 0) return o; // 脚本要求的跳原生不会执行：整条作废
+            if ((ev & StepEvent.InLiquid) != 0)
+            {
+                o.LiquidFrames++;
+                if (LiquidHarmful(s.Liquid)) { o.Harmful = true; return o; } // 烫伤液体：整条作废
+            }
             if ((ev & StepEvent.Jumped) != 0) o.Jumps++;
             if ((ev & StepEvent.WallJumped) != 0) { o.Jumps++; _wall.Add(i); }
             if ((ev & StepEvent.RopeRelease) != 0) o.Release = i;
@@ -93,6 +143,7 @@ internal static class ManeuverGen
             var inp = i < script.Length ? script[i] : new InputFrame(tailX);
             var ev = Step(ref s, inp, in p);
             if ((ev & StepEvent.JumpRejected) != 0) return false;
+            if ((ev & StepEvent.InLiquid) != 0 && LiquidHarmful(s.Liquid)) return false;
             if (!s.Grounded) left = true;
             if (left && s.Rope < 0 && (ev & StepEvent.Landed) != 0)
                 return to.SameAs(SurfaceGraph.SpanUnderBody(s.Center));
@@ -102,37 +153,108 @@ internal static class ManeuverGen
 
     // ───────────────────────── 入口 ─────────────────────────
 
+    /// <summary>
+    /// 可分步执行的建边任务（P1 第二版）。单段建边 10–48ms 不可再作为一个整体在主线程执行：
+    /// 每次 <see cref="Step"/> 只做一个原语展开或一条边的窗口求解（约 0.5–2.5ms），调用方按时间片推进。
+    /// 每个任务有自己的目标覆盖表；共享的仿真暂存区只在单步内部使用，任务之间可交替推进。
+    /// </summary>
+    internal sealed class BuildJob
+    {
+        public readonly Span Span;
+        public readonly int Bucket;
+        public readonly List<Maneuver> Edges = new();
+        internal readonly Dictionary<Span, int> Cover = new();
+        private readonly IEnumerator<int> _it;
+        public bool Done { get; private set; }
+
+        public BuildJob(Span s, int bucket)
+        {
+            Span = s;
+            Bucket = bucket;
+            _it = BuildSteps(this).GetEnumerator();
+        }
+
+        /// <summary>推进一步；返回是否已完成。</summary>
+        public bool Step()
+        {
+            if (Done) return true;
+            if (Span.Stale) { Done = true; Edges.Clear(); return true; }
+            _cover = Cover;
+            Mark();
+            var t0 = _phaseSw.Elapsed.TotalMilliseconds;
+            if (!_it.MoveNext()) Done = true;
+            double ms = _phaseSw.Elapsed.TotalMilliseconds - t0;
+            SurfaceGraph.StatEdgeBuildMs += ms;
+            if (ms > StatMaxStepMs) StatMaxStepMs = ms;
+            return Done;
+        }
+    }
+
+    /// <summary>同步建边（一次跑完）。</summary>
     public static List<Maneuver> Build(Span s, int bucket)
     {
-        var edges = new List<Maneuver>();
-        if (!WorldGrid.Ready || !SurfaceGraph.TryGetBucketParams(bucket, out var p)) return edges;
+        var job = new BuildJob(s, bucket);
+        while (!job.Step()) { }
+        return job.Edges;
+    }
+
+    private static IEnumerable<int> BuildSteps(BuildJob job)
+    {
+        var s = job.Span;
+        int bucket = job.Bucket;
+        var edges = job.Edges;
+        if (!WorldGrid.Ready || !SurfaceGraph.TryGetBucketParams(bucket, out var p)) yield break;
 
         AddWalkLinks(s, edges, in p, bucket);
 
         var cands = new List<Maneuver>();
         var samples = Samples(s);
         float rise = p.JumpSpeed * p.JumpMult * p.JumpSpeed * p.JumpMult / (2f * Mathf.Abs(p.GravityY * p.GravityScale));
-        _cover.Clear();
         // 走出边缘先做：它不耗体力，同一目标段优先由它占位
         for (sbyte dir = -1; dir <= 1; dir += 2)
+        {
             TryWalkOff(s, dir, rise, in p, bucket, cands);
+            Lap(PhWalkOff);
+            yield return 0;
+        }
         foreach (var x in samples)
         {
-            // 起跳初速：0、±0.5max、±max（需要跑道）；空中方向由包络/转向策略决定
-            for (int r = 0; r < 5; r++)
+            // 档位顺序：静止 → 满速 ±1 → 半速 ±0.5（半速只补未覆盖目标）。r 值保持旧编码（统计键稳定）
+            foreach (int r in SpeedOrder)
             {
                 float vx = r == 0 ? 0f : (r <= 2 ? 0.5f : 1f) * p.MaxSpeed * ((r & 1) == 1 ? 1f : -1f);
                 sbyte dir = vx > 0f ? (sbyte)1 : vx < 0f ? (sbyte)-1 : (sbyte)0;
                 if (dir != 0 && !HasRunway(s, x, dir, vx, bucket)) continue;
-                FanOut(s, ManeuverKind.Jump, dir, (byte)r, x, vx, State.Standing(s.BodyCenterAt(x), vx), true, rise, in p, bucket, cands);
+                FanOut(s, ManeuverKind.Jump, dir, (byte)r, x, vx, State.Standing(s.BodyCenterAt(x), vx), true, rise, in p, bucket, cands,
+                    optional: r == 1 || r == 2);
+                Lap(PhJump);
+                yield return 0;
             }
             for (sbyte dir = -1; dir <= 1; dir += 2)
+            {
                 TryWallChains(s, x, dir, rise, in p, bucket, cands);
+                Lap(PhWall);
+                yield return 0;
+            }
         }
-        TryRopes(s, samples, rise, in p, bucket, cands);
+        // 每根绳一步（一根近处的绳要仿真 进入 × 出口高度 × 方向，实测单步可达 15ms）
+        int ropeCount = Ropes.Length;
+        for (int ri = 0; ri < ropeCount && ri < Ropes.Length; ri++)
+        {
+            if (!TryRopes(s, samples, rise, in p, bucket, cands, ri)) continue;
+            Lap(PhRope);
+            yield return 0;
+        }
 
-        Select(cands, edges, in p, bucket);
-        return edges;
+        StatCandidates += cands.Count;
+        StatSamples += samples.Count;
+        foreach (var m in SelectKept(cands))
+        {
+            ComputeWindow(m, in p, bucket);
+            edges.Add(m);
+            Lap(PhWindow);
+            yield return 0;
+        }
     }
 
     private static List<float> Samples(Span s)
@@ -140,14 +262,44 @@ internal static class ManeuverGen
         var list = new List<float>();
         int w = s.Width;
         int n = Mathf.Clamp(1 + (w + 2) / 4, 1, MaxSamples);
-        if (n == 1) { list.Add(WorldGrid.CellToWorld(s.XMin + w / 2, 0).x); return list; }
+        if (n == 1)
+        {
+            float x1 = FreeX(s, WorldGrid.CellToWorld(s.XMin + w / 2, 0).x);
+            if (!float.IsNaN(x1)) list.Add(x1);
+            return list;
+        }
         for (int i = 0; i < n; i++)
         {
             int cx = s.XMin + Mathf.RoundToInt(i * (w - 1) / (float)(n - 1));
-            float x = WorldGrid.CellToWorld(cx, 0).x;
+            float x = FreeX(s, WorldGrid.CellToWorld(cx, 0).x);
+            if (float.IsNaN(x)) continue;
             if (list.Count == 0 || Mathf.Abs(list[list.Count - 1] - x) > 0.1f) list.Add(x);
         }
         return list;
+    }
+
+    private static readonly float[] FreeOffsets = { 0f, 0.25f, -0.25f, 0.5f, -0.5f, 0.75f, -0.75f, 0.95f, -0.95f };
+
+    /// <summary>
+    /// 离 x 最近、身体不与墙重叠的站立 x（NaN = 附近都站不下）。
+    /// 身体宽 1.8 而格宽 1：窄段/贴墙段的格中心往往嵌在墙里，真实身体会被挤到偏离格中心的位置
+    /// （实测 NPC 站在 x=461.92 而格中心是 461.5）。只检查下半身（蹲姿高度），头顶低由仿真自动蹲处理。
+    /// </summary>
+    internal static float FreeX(Span s, float x)
+    {
+        float e = EdgeRadius;
+        var half = new Vector2(BodyHalfWidth + e, StandHalfHeight * 0.5f);
+        foreach (var o in FreeOffsets)
+        {
+            float xx = x + o;
+            int cell = WorldGrid.WorldToCell(new Vector2(xx, 0f)).x;
+            if (cell < s.XMin - 1 || cell > s.XMax + 1) continue;
+            var c = s.BodyCenterAt(Mathf.Clamp(xx, s.WorldXMin - 0.5f, s.WorldXMax + 0.5f));
+            var foot = c.y - StandHalfHeight - e;           // 接触盒底 = 地面
+            var box = new Vector2(xx, foot + half.y + 0.02f);
+            if (!WorldGrid.BoxOverlapsSolid(box, half)) return xx;
+        }
+        return float.NaN;
     }
 
     private static bool HasRunway(Span s, float x, sbyte dir, float vx, int bucket)
@@ -194,12 +346,14 @@ internal static class ManeuverGen
     //      落到哪个段就生成哪条边（中途先落到别的平台也照样成边）。
     // 每个目标段最多 MaxPerTarget 条候选，后续采样点不再重复瞄准已覆盖的段，控制仿真次数。
 
+    private static readonly int[] SpeedOrder = { 0, 3, 4, 1, 2 };
     private const int MaxSteerPerLaunch = 8;
     private const int MaxPerTarget = 2;
     private const int MaxReachCells = 24;
     private const int MaxDropCells = 64;
 
-    private static readonly Dictionary<Span, int> _cover = new();
+    /// <summary>当前推进中的任务的目标覆盖表（BuildJob.Step 每步开头切换）。</summary>
+    private static Dictionary<Span, int> _cover = new();
     private static readonly List<Span> _spanScratch = new();
     private static readonly List<(float pri, Span s, float tx)> _targets = new();
 
@@ -223,27 +377,17 @@ internal static class ManeuverGen
 
     /// <summary>从 launch 状态展开一组空中机动。jump=true 时首帧调用 Jump()（地面起跳）。</summary>
     private static void FanOut(Span s, ManeuverKind kind, sbyte dir, byte variant, float x, float vx, State launch,
-        bool jump, float rise, in Params p, int bucket, List<Maneuver> cands)
+        bool jump, float rise, in Params p, int bucket, List<Maneuver> cands, bool optional = false)
     {
-        float minX = launch.Center.x, maxX = launch.Center.x;
-
-        // 1) 包络
-        for (int e = 0; e < 2; e++)
-        {
-            sbyte h = e == 0 ? (sbyte)-1 : (sbyte)1;
-            Policy hold = (int f, in State st) => new InputFrame(h, F(f == 0 && jump));
-            var o = Simulate(launch, hold, in p, MaxFrames);
-            foreach (var pt in _traj) { if (pt.x < minX) minX = pt.x; if (pt.x > maxX) maxX = pt.x; }
-            if (o.Ok) AddAir(s, kind, dir, (byte)(variant * 16 + e), x, vx, jump, in o, in p, bucket, cands);
-        }
-
-        // 2) 候选目标段
+        // P1 剪枝：候选段先用解析包络收集（不再先跑两次包络仿真）。optional=true（半速档）时，
+        // 若前面的速度档已经覆盖了所有可达目标段，就整组跳过——P0 bench 中跳跃展开占建边耗时 56–71%。
         float g = Mathf.Max(0.1f, -p.GravityY * p.GravityScale);
         float vy0 = jump ? p.JumpSpeed * p.JumpMult : launch.Vel.y;
         float vMax = GenMaxImpact * p.BaseJumpSpeed;
         float drop = Mathf.Min(MaxDropCells, vMax * vMax / (2f * g) - Mathf.Max(0f, vy0 * vy0 / (2f * g)));
         var lc = WorldGrid.BodyCenterToStandCell(launch.Center);
-        int reach = Mathf.Min(MaxReachCells, Mathf.CeilToInt(Mathf.Max(maxX - launch.Center.x, launch.Center.x - minX)) + 6);
+        float tAll = (Mathf.Max(0f, vy0) + Mathf.Sqrt(vy0 * vy0 + 2f * g * Mathf.Max(1f, drop))) / g;
+        int reach = Mathf.Min(MaxReachCells, Mathf.CeilToInt((p.MaxSpeed + Mathf.Abs(vx) * 0.25f) * tAll) + 2);
         int up = jump ? Mathf.CeilToInt(rise) + 1 : 0;
         SurfaceGraph.CollectSpans(lc.x - reach, lc.x + reach, lc.y - Mathf.CeilToInt(drop), lc.y + up, _spanScratch);
 
@@ -270,8 +414,21 @@ internal static class ManeuverGen
             _targets.Add((pri, t, tx));
         }
         _targets.Sort((a, b) => a.pri.CompareTo(b.pri));
+        bool anyUncovered = false;
+        foreach (var tg in _targets) { _cover.TryGetValue(tg.s, out int cv); if (cv == 0) { anyUncovered = true; break; } }
+        if (optional && !anyUncovered) { StatSkippedFanOuts++; return; }
 
-        // 3) 定向转向
+        // 包络：全程按左 / 全程按右（本身也是两条候选；可能顺带覆盖若干目标段）
+        for (int e = 0; e < 2; e++)
+        {
+            sbyte h = e == 0 ? (sbyte)-1 : (sbyte)1;
+            float surfaceY = launch.Center.y;
+            Policy hold = (int f, in State st) => new InputFrame(h, F((f == 0 && jump) || (f > 0 && SwimJump(in st, surfaceY))));
+            var o = Simulate(launch, hold, in p, MaxFrames);
+            if (o.Ok) AddAir(s, kind, dir, (byte)(variant * 16 + e), x, vx, jump, in o, in p, bucket, cands);
+        }
+
+        // 定向转向（跳过包络已覆盖满的目标）
         int n = Mathf.Min(MaxSteerPerLaunch, _targets.Count);
         for (int k = 0; k < n; k++)
         {
@@ -284,7 +441,7 @@ internal static class ManeuverGen
             Policy steer = (int f, in State st) =>
             {
                 var v = st.Vel;
-                bool j = f == 0 && jump;
+                bool j = (f == 0 && jump) || (f > 0 && SwimJump(in st, ty));
                 if (j) v.y = jv;
                 return new InputFrame(SteerX(st.Center, v, tx, ty, in pp), F(j));
             };
@@ -327,7 +484,9 @@ internal static class ManeuverGen
     private static void TryWalkOff(Span s, sbyte dir, float rise, in Params p, int bucket, List<Maneuver> cands)
     {
         float edgeX = dir > 0 ? s.WorldXMax : s.WorldXMin;
-        var st = State.Standing(s.BodyCenterAt(s.ClampWorldX(edgeX - dir * 1.5f)), dir * p.MaxSpeed);
+        float sx = FreeX(s, s.ClampWorldX(edgeX - dir * 1.5f));
+        if (float.IsNaN(sx)) return;
+        var st = State.Standing(s.BodyCenterAt(sx), dir * p.MaxSpeed);
         if (!PreWalkToLiftoff(ref st, s, dir, in p)) return;
         FanOut(s, ManeuverKind.WalkOff, dir, 0, st.Center.x, st.Vel.x, st, false, rise, in p, bucket, cands);
     }
@@ -386,18 +545,21 @@ internal static class ManeuverGen
         }
     }
 
-    private static void TryRopes(Span s, List<float> samples, float rise, in Params p, int bucket, List<Maneuver> cands)
+    /// <summary>只处理第 only 根绳；返回是否做了仿真（远处的绳直接跳过，不占一步）。</summary>
+    private static bool TryRopes(Span s, List<float> samples, float rise, in Params p, int bucket, List<Maneuver> cands, int only)
     {
         var ropes = Ropes;
-        if (ropes.Length == 0) return;
+        if (only < 0 || only >= ropes.Length) return false;
         var near = new List<float>(3);
-        for (int ri = 0; ri < ropes.Length; ri++)
+        bool worked = false;
+        for (int ri = only; ri == only; ri++)
         {
             var r = ropes[ri];
             near.Clear();
             foreach (var x in samples)
                 if (Mathf.Abs(r.X - x) <= 10f) near.Add(x);
             if (near.Count == 0) continue;
+            worked = true;
             near.Sort((a, b) => Mathf.Abs(a - r.X).CompareTo(Mathf.Abs(b - r.X)));
             if (near.Count > 3) near.RemoveRange(3, near.Count - 3);
 
@@ -474,6 +636,7 @@ internal static class ManeuverGen
                 }
             }
         }
+        return worked;
     }
 
     // ───────────────────────── 空中重规划 ─────────────────────────
@@ -484,7 +647,8 @@ internal static class ManeuverGen
     /// </summary>
     internal static Maneuver? RecoverCandidate(State start, sbyte holdX, bool wallJumpFirst, in Params p, int bucket)
     {
-        Policy pol = (int f, in State st) => new InputFrame(holdX, F(f == 0 && wallJumpFirst));
+        float keepY = start.Center.y;
+        Policy pol = (int f, in State st) => new InputFrame(holdX, F((f == 0 && wallJumpFirst) || (f > 0 && SwimJump(in st, keepY))));
         var o = Simulate(start, pol, in p, MaxFrames);
         if (!o.Ok) return null;
         var to = SurfaceGraph.SpanUnderBody(o.End);
@@ -499,11 +663,53 @@ internal static class ManeuverGen
         };
     }
 
+    /// <summary>
+    /// 从绳上起步：沿绳爬/滑到若干出口高度，朝左/右跳离，落到哪个段就是一个候选（Kind=Recover，落地后正常规划）。
+    /// 与 TryRopes 用同一爬绳策略；起始状态取 State.FromBody（含 climbableProgress/climbVelocity）。
+    /// </summary>
+    internal static List<Maneuver> RopeExits(State st, in Params p, int bucket)
+    {
+        var list = new List<Maneuver>();
+        if (st.Rope < 0 || st.Rope >= Ropes.Length) return list;
+        var r = Ropes[st.Rope];
+        float len = r.YTop - r.YBottom;
+        int exits = Mathf.Clamp(Mathf.CeilToInt(len / 3f), 1, 8);
+        for (int ei = 0; ei < exits; ei++)
+        {
+            float target = exits == 1 ? len : Mathf.Lerp(0.5f, len, ei / (float)(exits - 1));
+            for (int xd = 0; xd < 2; xd++)
+            {
+                sbyte exitDir = xd == 0 ? (sbyte)-1 : (sbyte)1;
+                Policy climb = (int f, in State s) =>
+                {
+                    if (s.Rope < 0) return new InputFrame(exitDir);
+                    float d = target - s.RopeProgress;
+                    if (Mathf.Abs(d) <= 0.35f)
+                        return s.JumpCooldown <= 0f ? new InputFrame(exitDir, InputFrame.FlagJump) : new InputFrame(0);
+                    return new InputFrame(0, d > 0f ? InputFrame.FlagUp : InputFrame.FlagDown);
+                };
+                var o = Simulate(st, climb, in p, MaxFrames);
+                if (!o.Ok) continue;
+                var to = SurfaceGraph.SpanUnderBody(o.End);
+                if (to == null) continue;
+                list.Add(new Maneuver
+                {
+                    From = to, To = to, Kind = ManeuverKind.Recover, Dir = exitDir, Variant = (byte)(16 + ei),
+                    Script = _script.ToArray(), Trajectory = _traj.ToArray(),
+                    ReleaseFrame = o.Release, CorrectFromFrame = o.Release >= 0 ? o.Release + 1 : int.MaxValue,
+                    RopeId = r.Id, LandX = o.End.x, Duration = o.Frames * Dt,
+                    Impact = FallImpactRatio(o.LandVy, p.BaseJumpSpeed), Bucket = bucket, Cost = o.Frames * Dt,
+                });
+            }
+        }
+        return list;
+    }
+
     /// <summary>空中恢复：朝指定落点 x 转向（与边生成同一控制律）。</summary>
     internal static Maneuver? RecoverSteer(State start, float tx, float ty, in Params p, int bucket)
     {
         var pp = p;
-        Policy pol = (int f, in State st) => new InputFrame(SteerX(st.Center, st.Vel, tx, ty, in pp));
+        Policy pol = (int f, in State st) => new InputFrame(SteerX(st.Center, st.Vel, tx, ty, in pp), F(SwimJump(in st, ty)));
         var o = Simulate(start, pol, in p, MaxFrames);
         if (!o.Ok) return null;
         var to = SurfaceGraph.SpanUnderBody(o.End);
@@ -524,8 +730,11 @@ internal static class ManeuverGen
     {
         float impact = FallImpactRatio(o.LandVy, p.BaseJumpSpeed);
         if (impact > GenMaxImpact) return null; // 超过健康腿部的脱臼起点：任何伤情下都不可走
-        float stamina = (o.Jumps - wall.Length) * 1f + wall.Length * 0.7f;
-        float dur = o.Frames * Dt;
+        float wet = o.LiquidFrames * Dt;
+        if (wet > MaxLiquidSeconds) return null; // 长时间泡在液体里（呼吸/体温）：不作为可规划边
+        // 体力：地面跳 1、蹬墙 0.7、水中跳 0.35（Body 2395）
+        float stamina = (o.Jumps - wall.Length - o.SwimJumps) * 1f + wall.Length * 0.7f + o.SwimJumps * 0.35f;
+        float dur = o.Frames * Dt + wet * 0.5f; // 泡水（湿身、降温）按时间额外计价
         return new Maneuver
         {
             From = from, To = to, Kind = kind, Dir = dir, Variant = variant,
@@ -541,8 +750,9 @@ internal static class ManeuverGen
     /// 每个目标段保留：按健康状态综合代价最低的一条；冲击明显更小的一条（伤情加重时搜索会改选它）；
     /// 起跳位置明显不同的一条。再为入选边求窗口与容差。
     /// </summary>
-    private static void Select(List<Maneuver> cands, List<Maneuver> edges, in Params p, int bucket)
+    private static List<Maneuver> SelectKept(List<Maneuver> cands)
     {
+        var result = new List<Maneuver>();
         var healthy = FallRisk.Healthy;
         cands.Sort((a, b) => (a.Cost + healthy.Cost(a.Impact)).CompareTo(b.Cost + healthy.Cost(b.Impact)));
         var kept = new Dictionary<long, List<Maneuver>>();
@@ -563,12 +773,8 @@ internal static class ManeuverGen
             }
             list.Add(m);
         }
-        foreach (var list in kept.Values)
-            foreach (var m in list)
-            {
-                ComputeWindow(m, in p, bucket);
-                edges.Add(m);
-            }
+        foreach (var list in kept.Values) result.AddRange(list);
+        return result;
     }
 
     private static State LaunchState(Maneuver m, float x, float vx, in Params p, out bool ok)
@@ -576,7 +782,9 @@ internal static class ManeuverGen
         ok = true;
         if (m.Kind != ManeuverKind.WalkOff) return State.Standing(m.From.BodyCenterAt(x), vx);
         float edgeX = m.Dir > 0 ? m.From.WorldXMax : m.From.WorldXMin;
-        var st = State.Standing(m.From.BodyCenterAt(m.From.ClampWorldX(edgeX - m.Dir * x)), vx);
+        float sx = FreeX(m.From, m.From.ClampWorldX(edgeX - m.Dir * x));
+        if (float.IsNaN(sx)) sx = m.From.ClampWorldX(edgeX - m.Dir * x);
+        var st = State.Standing(m.From.BodyCenterAt(sx), vx);
         ok = PreWalkToLiftoff(ref st, m.From, m.Dir, in p);
         return st;
     }

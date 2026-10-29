@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using CUMoreNpcMod.Behavior;
 using CUMoreNpcMod.Core;
@@ -132,7 +132,7 @@ public static class SpawnPlacementService
                 side * horizontal,
                 vertical);
 
-            if (!NpcPathfinder.TryFindStandableNear(candidate, request.StandableSearchRadius, out var standable))
+            if (!NavQuery.TryFindStandableNear(candidate, request.StandableSearchRadius, out var standable))
             {
                 lastFailure = PlacementFailure.NoStandablePoint;
                 continue;
@@ -150,7 +150,7 @@ public static class SpawnPlacementService
         if (WorldGeneration.world == null)
             return SpawnPlacementResult.Failed(PlacementFailure.WorldUnavailable, 0);
 
-        if (!NpcPathfinder.TryFindStandableNear(requested, searchRadius, out var standable))
+        if (!NavQuery.TryFindStandableNear(requested, searchRadius, out var standable))
             return SpawnPlacementResult.Failed(PlacementFailure.NoStandablePoint, 1);
 
         NpcKrokMpCompat.CaptureAlivePlayerBodies(Players);
@@ -167,8 +167,8 @@ public static class SpawnPlacementService
         out PlacementFailure failure)
     {
         failure = PlacementFailure.None;
-        var block = NpcPathfinder.BodyCenterToStandableBlock(position);
-        if (!NpcPathfinder.IsStandable(block))
+        var block = NavQuery.StandCell(position);
+        if (!NavQuery.IsStandable(block))
         {
             failure = PlacementFailure.NoStandablePoint;
             return false;
@@ -202,19 +202,19 @@ public static class SpawnPlacementService
             return false;
         }
 
-        if (NpcPathfinder.GetLiquid(block.x, block.y) != 0)
+        if (NavQuery.Liquid(block) != 0)
         {
             failure = PlacementFailure.Liquid;
             return false;
         }
 
-        if (NpcPathfinder.GetGroundHazard(block.x, block.y - 1) != 0)
+        if (NavQuery.GroundHazard(block) != 0)
         {
             failure = PlacementFailure.GroundHazard;
             return false;
         }
 
-        if (Physics2D.OverlapBox(position, BodyBoxSize, 0f, NpcPathfinder.GroundMask) != null)
+        if (Physics2D.OverlapBox(position, BodyBoxSize, 0f, NavQuery.GroundMask) != null)
         {
             failure = PlacementFailure.TerrainOverlap;
             return false;
@@ -237,8 +237,8 @@ public static class SpawnPlacementService
             var reachable = false;
             for (var i = 0; i < players.Count; i++)
             {
-                var playerBlock = NpcPathfinder.BodyCenterToStandableBlock(players[i].transform.position);
-                if (NpcPathfinder.IsRegionReachable(block, playerBlock))
+                var playerBlock = NavQuery.StandCell(players[i].transform.position);
+                if (NavQuery.IsAirConnected(block, playerBlock))
                 {
                     reachable = true;
                     break;

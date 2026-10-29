@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using CUMoreNpcMod.Ecology;
 using UnityEngine;
 
@@ -181,7 +181,7 @@ public sealed class NpcCatchUp
         if (Vector2.Distance(_npcBody.transform.position, playerPos) <= EmergencyTeleportMinDist)
             return false;
 
-        var playerBlock = NpcPathfinder.BodyCenterToStandableBlock(playerPos);
+        var playerBlock = NavQuery.StandCell(playerPos);
         var hiddenCandidates = new List<(Vector2 pos, float dist)>();
         var visibleCandidates = new List<(Vector2 pos, float dist)>();
         for (var i = 0; i < SampleCount * 2; i++)
@@ -190,16 +190,16 @@ public sealed class NpcCatchUp
             var candidate = playerPos + new Vector2(
                 side * UnityEngine.Random.Range(EmergencyRingMin, EmergencyRingMax),
                 UnityEngine.Random.Range(-3f, 3f));
-            if (!NpcPathfinder.TryFindStandableNear(candidate, 3, out var standable)) continue;
+            if (!NavQuery.TryFindStandableNear(candidate, 3, out var standable)) continue;
             var distance = Vector2.Distance(standable, playerPos);
             if (distance < EmergencyRingMin || distance > EmergencyRingMax + 2f) continue;
             if (Mathf.Abs(standable.y - playerPos.y) > 3f) continue;
             if (standable.y < playerPos.y - 1f) continue;
-            var block = NpcPathfinder.BodyCenterToStandableBlock(standable);
-            if (NpcPathfinder.GetGroundHazard(block.x, block.y - 1) != 0 ||
-                NpcPathfinder.GetLiquid(block.x, block.y) != 0 ||
+            var block = NavQuery.StandCell(standable);
+            if (NavQuery.GroundHazard(block) != 0 ||
+                NavQuery.Liquid(block) != 0 ||
                 !IsLandingBoxFree(standable) ||
-                !NpcPathfinder.IsRegionReachable(block, playerBlock))
+                !NavQuery.IsAirConnected(block, playerBlock))
                 continue;
             // v5.7: 紧急救援优先离屏/无 LOS 落点；若整片地形找不到隐藏点，
             // 允许在玩家濒死时使用可见落点作为救援例外（日志会标记 visible=true）。
@@ -254,7 +254,7 @@ public sealed class NpcCatchUp
     private static bool IsHiddenFromPlayer(Vector2 pos, Vector2 playerPos)
     {
         if (IsOffScreen(pos)) return true;
-        return !NpcPathfinder.HasLineOfSight(playerPos, pos);
+        return !NavQuery.HasLineOfSight(playerPos, pos);
     }
 
     /// <summary>该点是否在玩家视口外（外扩 10%）。Camera.main 缺失时按"非离屏"处理。</summary>
@@ -297,7 +297,7 @@ public sealed class NpcCatchUp
     private static bool IsLandingBoxFree(Vector2 pos)
     {
         var size = ColSize * 0.9f;
-        return Physics2D.OverlapBox(pos + ColOffset, size, 0f, NpcPathfinder.GroundMask) == null;
+        return Physics2D.OverlapBox(pos + ColOffset, size, 0f, NavQuery.GroundMask) == null;
     }
 
     private bool HasApproachPath(Vector2 landing, Vector2 playerPos, out bool budgetLimited)
@@ -306,7 +306,7 @@ public sealed class NpcCatchUp
         var offsets = new[] { Vector2.zero, Vector2.left * 2f, Vector2.right * 2f };
         foreach (var offset in offsets)
         {
-            if (!NpcPathfinder.TryFindStandableNear(playerPos + offset, 3, out var approach)) continue;
+            if (!NavQuery.TryFindStandableNear(playerPos + offset, 3, out var approach)) continue;
             if (HasDirectionalPath(landing, approach, out var limited))
             {
                 DebugTools.NpcDbg.Log($"[CatchUp] executable landing={landing} approach={approach}");
@@ -326,30 +326,15 @@ public sealed class NpcCatchUp
     /// FindPath 会先返回“到 relay 的部分路径”；旧 HasCompletePath 会把这种长路线
     /// 直接判失败（离屏传送落点常在 30 格外），这里沿 relay 继续搜索，最多 4 段。
     /// </summary>
+    /// <remarks>
+    /// P3：改用 NavQuery.CanReach（与路径跟随同一个输入序列规划器、同一能力档与伤情）。
+    /// 旧版需要沿 relay 分 4 段拼接局部图路径；新规划器在段图上一次搜到底，不再分段。
+    /// </remarks>
     private bool HasDirectionalPath(Vector2 from, Vector2 to, out bool budgetLimited)
     {
-        budgetLimited = false;
-        var current = from;
-        var seen = new HashSet<Vector2Int>();
-        for (var segment = 0; segment < 4; segment++)
-        {
-            var path = NpcPathfinder.FindPath(current, to, _npcBody);
-            if (NpcPathfinder.LastFindPathBudgetLimited)
-            {
-                budgetLimited = true;
-                return false;
-            }
-            if (path.Count == 0) return false;
-
-            var end = path[path.Count - 1];
-            // 完整路径也要校验实际终点：目标块被投影到 5 格外时，末点不是请求坐标。
-            if (NpcPathfinder.LastFindPathReachedGoal)
-                return Vector2.Distance(end.Position, to) <= 3f;
-            if (Vector2.Distance(end.Position, current) < 1f) return false;
-            if (!seen.Add(end.ToBlock)) return false;
-            current = end.Position;
-        }
-        return false;
+        var r = NavQuery.CanReach(_npcBody, from, to, 3f);
+        budgetLimited = r == NavQuery.Reach.Pending;
+        return r == NavQuery.Reach.Yes;
     }
 
     private void TryTeleport(Vector2 playerPos, Body player, float lockedSide)
@@ -361,7 +346,7 @@ public sealed class NpcCatchUp
         if (approachSide == 0f) approachSide = -1f;
         var preferDir = new Vector2(approachSide, 0f);
 
-        var playerBlock = NpcPathfinder.BodyCenterToStandableBlock(playerPos);
+        var playerBlock = NavQuery.StandCell(playerPos);
 
         // v5.7: 先收集通过基础过滤的候选，再对得分最高的若干个做方向性路径校验。
         // 旧版只保存最高分的一个，路径不可执行时整轮直接放弃（或干脆不校验）。
@@ -401,7 +386,7 @@ public sealed class NpcCatchUp
                     UnityEngine.Random.Range(-maxDy, maxDy));
 
                 // 可站立
-                if (!NpcPathfinder.TryFindStandableNear(candidate, 3, out var standable)) { rejStand++; continue; }
+                if (!NavQuery.TryFindStandableNear(candidate, 3, out var standable)) { rejStand++; continue; }
 
                 // 实际距离下限：standable 修正可能把候选拉回玩家同层近旁（贴脸蹦出）
                 if (Vector2.Distance(standable, playerPos) < 12f) { rejDy++; continue; }
@@ -416,13 +401,13 @@ public sealed class NpcCatchUp
                 if (!hidden) { rejHidden++; continue; }
 
                 // 非危害：脚下地面无毒/非冰 + 站格无液体
-                var block = NpcPathfinder.BodyCenterToStandableBlock(standable);
-                if (NpcPathfinder.GetGroundHazard(block.x, block.y - 1) != 0) { rejHazard++; continue; }
-                if (NpcPathfinder.GetLiquid(block.x, block.y) != 0) { rejHazard++; continue; }
+                var block = NavQuery.StandCell(standable);
+                if (NavQuery.GroundHazard(block) != 0) { rejHazard++; continue; }
+                if (NavQuery.Liquid(block) != 0) { rejHazard++; continue; }
 
                 // 先做廉价防嵌墙检查，再做可能触发分块初始化的区域连通查询。
                 if (!IsLandingBoxFree(standable)) { rejBox++; continue; }
-                if (!NpcPathfinder.IsRegionReachable(block, playerBlock)) { rejRegion++; continue; }
+                if (!NavQuery.IsAirConnected(block, playerBlock)) { rejRegion++; continue; }
 
                 // 评分：保持原来一侧，并尽量沿伙伴掉队前所在高度从原路追入。
                 var toLanding = (standable - playerPos).normalized;

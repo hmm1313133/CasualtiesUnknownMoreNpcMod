@@ -3512,6 +3512,8 @@ public static class NpcPathfinder
         RegionGraph.ClearAll();
         WorldGrid.ClearAll();
         SurfaceGraph.ClearAll();
+        SurfacePrewarm.Clear();
+        NavQuery.ClearAll();
         ClearCache();
     }
 

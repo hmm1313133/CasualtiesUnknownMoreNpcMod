@@ -988,6 +988,8 @@ public abstract class NpcBehaviorBase
         if (SurfaceNavigator.Enabled && !PathFollower.IsCommittedMobilityAction)
         {
             _surfaceNav.RiskTolerance = FallRiskTolerance;
+            float speedMult = GetSpeedMultiplier();
+            _surfaceNav.PlanSpeedScale = speedMult > 1f ? 1f / speedMult : 1f; // 冲刺不换能力档
             var ns = _surfaceNav.Tick(target, dt, GetPathTargetDriftThreshold(), repathInterval);
             switch (ns)
             {
@@ -1148,8 +1150,11 @@ public abstract class NpcBehaviorBase
         var world = WorldGeneration.world;
         if (world == null) return center;
 
-        Vector2 firstStandable = default;
+        Vector2 firstStandable = default, firstPending = default;
         var hasStandable = false;
+        var hasPending = false;
+        var budgetLeft = true;
+        var from = (Vector2)NpcBody.transform.position;
         // v2架构: 两轮搜索（B5修复）——正常半径6次失败后半径×2再来6次，
         // 蜂窝层可站立点稀疏时NPC不再轻易原地站桩
         for (var round = 0; round < 2; round++)
@@ -1159,17 +1164,27 @@ public abstract class NpcBehaviorBase
             {
                 var a = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
                 var r = UnityEngine.Random.Range(2f, radius);
-                var candidate = center + new Vector2(Mathf.Cos(a) * r, Mathf.Sin(a) * r);
+                var raw = center + new Vector2(Mathf.Cos(a) * r, Mathf.Sin(a) * r);
 
-                if (!NpcPathfinder.IsStandable(world.WorldToBlockPos(candidate))) continue;
+                // P3：吸附到最近的可站立点（Body 中心口径）；旧版直接拿 Body 中心当站立格，几乎总是落在空气里
+                if (!NavQuery.TryFindStandableNear(raw, 2, out var candidate)) continue;
                 if (!hasStandable) { firstStandable = candidate; hasStandable = true; }
+                if (!budgetLeft) continue;
 
-                // 连通性验证：从当前位置能寻路到才采用（WanderRadius内局部图开销小）
-                if (NpcPathfinder.FindPath(NpcBody.transform.position, candidate, NpcBody).Count > 0)
-                    return candidate;
+                // 能力可达验证：与路径跟随同一规划器；本帧预算用完后不再发起新查询
+                switch (NavQuery.CanReach(NpcBody, from, candidate, 2f))
+                {
+                    case NavQuery.Reach.Yes:
+                        return candidate;
+                    case NavQuery.Reach.Pending:
+                        if (!hasPending) { firstPending = candidate; hasPending = true; }
+                        budgetLeft = false;
+                        break;
+                }
             }
         }
-        return hasStandable ? firstStandable : center;
+        // 未验证的点交给移动层：真不可达时由不可达协议处理
+        return hasPending ? firstPending : hasStandable ? firstStandable : center;
     }
 
     /// <summary>

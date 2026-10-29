@@ -1,4 +1,4 @@
-using UnityEngine;
+﻿using UnityEngine;
 
 namespace CUMoreNpcMod.Behavior;
 
@@ -89,7 +89,7 @@ public sealed class CompanionOwnerView
         if (now >= _nextLos)
         {
             _nextLos = now + LosInterval;
-            _los = NpcPathfinder.HasLineOfSight(selfPos, pos);
+            _los = NavQuery.HasLineOfSight(selfPos, pos);
         }
     }
 

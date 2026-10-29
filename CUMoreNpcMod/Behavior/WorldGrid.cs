@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -23,10 +23,16 @@ internal static class WorldGrid
     public const int ChunkSize = 1 << ChunkShift; // 64，与 WorldGeneration.CHUNKSIZE 一致
     private const int ChunkMask = ChunkSize - 1;
 
-    /// <summary>站立格中心 → 身体中心的竖直偏移（碰撞盒高 5，脚底 = 格底）。</summary>
-    public const float StandToCenterY = 2f;
-    /// <summary>站姿需要的净空格数（碰撞盒高 5）。</summary>
-    public const int StandClearance = 5;
+    /// <summary>
+    /// 站立格中心 → 身体中心的竖直偏移。碰撞盒核心 1.6×5、edgeRadius 0.1 → 接触盒 1.8×5.2，
+    /// 站立中心 = 地面 + 2.6（simcheck 实测 2.59）= 格中心 + 2.1。
+    /// </summary>
+    public const float StandToCenterY = 2.1f;
+    /// <summary>
+    /// 站姿需要的净空格数：接触盒高 5.2 &gt; 5，且 Body 3304 用核心盒上半部检测强制蹲下
+    /// （站立时核心顶 = 地面 + 5.1），所以 5 格高的通道里会被强制蹲下，站立需要 6 格。
+    /// </summary>
+    public const int StandClearance = 6;
     /// <summary>蹲姿需要的净空格数（碰撞盒高 2.5 → 3 格）。</summary>
     public const int CrouchClearance = 3;
 
@@ -180,14 +186,24 @@ internal static class WorldGrid
     /// </summary>
     public static void InvalidateCell(int x, int y)
     {
+        // 实心性没变（换了一种实心方块、受损未碎）：只需重算毒性/打滑标志，不影响任何轨迹
+        bool solidChanged = true;
+        var blocks = WorldGeneration.world?.worldBlocks;
+        if (blocks != null && InBounds(x, y) && _chunks.TryGetValue(Key(x >> ChunkShift, y >> ChunkShift), out var own) && !own.Dirty)
+            solidChanged = own.TerrainSolid[((x & ChunkMask) << ChunkShift) | (y & ChunkMask)] != (blocks[x, y] != 0);
+
         var cx0 = (x - 1) >> ChunkShift;
         var cx1 = (x + 1) >> ChunkShift;
         var cy0 = (y - StandClearance + 1) >> ChunkShift;
         var cy1 = (y + 1) >> ChunkShift;
         for (var cx = cx0; cx <= cx1; cx++)
         for (var cy = cy0; cy <= cy1; cy++)
-            InvalidateChunk(cx, cy);
+            if (_chunks.TryGetValue(Key(cx, cy), out var c)) c.Dirty = true; // 懒重建：版本号 +1，SurfaceGraph 按几何复用段
+        if (solidChanged) CellChanged?.Invoke(x, y);
     }
+
+    /// <summary>单个方块的实心性变化（x, y）。SurfaceGraph 据此只丢弃轨迹经过该格的边。</summary>
+    public static event Action<int, int>? CellChanged;
 
     public static void InvalidateChunk(int cx, int cy)
     {
@@ -218,7 +234,7 @@ internal static class WorldGrid
         if (chunk.Dirty)
         {
             BuildTerrain(chunk, cx, cy);
-            ApplyDynamic(chunk, cx, cy);
+            ApplyDynamic(chunk, cx, cy, notify: false); // 重建本身已让版本号 +1，不再额外广播 3×3 失效
             chunk.Dirty = false;
             chunk.Version++;
         }
@@ -318,12 +334,13 @@ internal static class WorldGrid
     // ───────────────────────── 动态障碍 ─────────────────────────
 
     private static readonly HashSet<int> _dynScratch = new();
+    private static readonly byte[] _flagsBefore = new byte[ChunkSize * ChunkSize];
 
     /// <summary>
     /// 叠加 BuildingEntity（Ground 层、非网格）为实心格。必须在主线程调用。
     /// 返回实心布局是否发生变化。
     /// </summary>
-    private static bool ApplyDynamic(Chunk chunk, int cx, int cy)
+    private static bool ApplyDynamic(Chunk chunk, int cx, int cy, bool notify = true)
     {
         chunk.DynamicStamp = Time.time;
         var world = WorldGeneration.world;
@@ -336,7 +353,7 @@ internal static class WorldGrid
         var pad = StandClearance;
         var min = CellToWorld(baseX - pad, baseY - pad) - Vector2.one * 0.5f;
         var max = CellToWorld(baseX + ChunkSize + pad, baseY + ChunkSize + pad) - Vector2.one * 0.5f;
-        var cols = Physics2D.OverlapAreaAll(min, max, NpcPathfinder.GroundMask);
+        var cols = Physics2D.OverlapAreaAll(min, max, NavQuery.GroundMask);
         foreach (var col in cols)
         {
             if (col == null || !col.TryGetComponent<BuildingEntity>(out _)) continue;
@@ -356,9 +373,15 @@ internal static class WorldGrid
         chunk.DynamicHash = hash;
 
         var blocks = world.worldBlocks;
+        Buffer.BlockCopy(chunk.Flags, 0, _flagsBefore, 0, _flagsBefore.Length);
         RecomputeStanding(chunk, cx, cy, (x, y) =>
             RawSolid(blocks, x, y) || _dynScratch.Contains(PackLocal(x - baseX, y - baseY)));
-        ChunkInvalidated?.Invoke(cx, cy);
+        // 动态集合哈希变了但格标志没变（建筑在格内微动、区块外的建筑等）：不触发失效
+        bool changed = false;
+        for (int i = 0; i < _flagsBefore.Length; i++)
+            if (_flagsBefore[i] != chunk.Flags[i]) { changed = true; break; }
+        if (!changed) return false;
+        if (notify) ChunkInvalidated?.Invoke(cx, cy);
         return true;
     }
 

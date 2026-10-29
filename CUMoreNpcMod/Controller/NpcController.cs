@@ -671,7 +671,7 @@ public sealed class NpcController : MonoBehaviour, INpcCommandTarget
             var a = (float)i / count * Mathf.PI * 2f;
             var r = UnityEngine.Random.Range(8f, 15f);
             var candidate = center + new Vector2(Mathf.Cos(a) * r, Mathf.Sin(a) * r);
-            if (CUMoreNpcMod.Behavior.NpcPathfinder.TryFindStandableNear(candidate, 6, out var standable))
+            if (CUMoreNpcMod.Behavior.NavQuery.TryFindStandableNear(candidate, 6, out var standable))
                 pts.Add(standable);
         }
         if (pts.Count == 0) pts.Add(center);

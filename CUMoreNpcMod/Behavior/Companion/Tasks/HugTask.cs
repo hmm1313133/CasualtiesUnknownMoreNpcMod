@@ -300,9 +300,12 @@ internal sealed class HugOfferTask : CompanionTask
         if (!TryGetLiveOwner(out var player)) return TaskStatus.Failed;
         var npcPos = NpcPos;
         var playerPos = (Vector2)player.transform.position;
-        if (!NpcPathfinder.CanReachDirectly(npcPos, playerPos, Npc) &&
-            !NpcPathfinder.HasCompletePath(npcPos, playerPos, Npc, out _))
-            return TaskStatus.Failed;
+        // P3：与路径跟随同一规划器判定能否走到玩家身边；预算不够时下一帧再问（任务保持运行）
+        switch (NavQuery.CanReach(Npc, npcPos, playerPos, 3f))
+        {
+            case NavQuery.Reach.Pending: return TaskStatus.Running;
+            case NavQuery.Reach.No: return TaskStatus.Failed;
+        }
         _hug.OpenInvite();
         return TaskStatus.Succeeded;
     }

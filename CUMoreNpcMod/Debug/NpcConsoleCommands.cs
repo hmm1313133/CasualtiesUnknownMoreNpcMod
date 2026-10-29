@@ -61,10 +61,16 @@ public static class NpcConsoleCommands
 
         TryRegister("npcnav", () => new Command(
             "npcnav",
-            "Input-sequence planner: npcnav [on|off|clear|stats]. Shows launch/landing success rate and edge build cost. (CUMoreNpcMod)",
+            "Input-sequence planner: npcnav [stats|on|off|clear|bench [radius] [maxSpans] [warm]|bench stop|simcheck on [all]|simcheck off|report|reset]. (CUMoreNpcMod)",
             NavCmd,
-            new Dictionary<int, List<string>> { { 0, new List<string> { "stats", "on", "off", "clear" } } },
-            ("string action", "Optional: on, off, clear, stats (default)")));
+            new Dictionary<int, List<string>>
+            {
+                { 0, new List<string> { "stats", "on", "off", "clear", "bench", "simcheck" } },
+                { 1, new List<string> { "on", "off", "report", "reset", "stop", "0", "1", "2" } },
+            },
+            ("string action", "Optional: stats (default), on, off, clear, bench, simcheck"),
+            ("string arg", "bench: chunk radius or stop; simcheck: on/off/report/reset"),
+            ("string arg2", "bench: max spans; simcheck on: all = include NPCs")));
 
         TryRegister("npcai", () => new Command(
             "npcai",
@@ -262,8 +268,10 @@ public static class NpcConsoleCommands
 
     // ─── npcnav ───
 
-    private static void NavCmd(string[] args)
+    private static void NavCmd(string[] rawArgs)
     {
+        // ConsoleScript.TryExecuteCommand 传入的 args[0] 是命令名本身（同 SpawnCmd 用 args[1] 取第一个参数）
+        var args = rawArgs.Length > 0 ? rawArgs.Skip(1).ToArray() : rawArgs;
         var action = args.Length > 0 ? args[0].ToLowerInvariant() : "stats";
         switch (action)
         {
@@ -279,6 +287,48 @@ public static class NpcConsoleCommands
                 Behavior.NpcPathfinder.ClearAllCaches();
                 Echo("Pathfinding caches cleared (WorldGrid, SurfaceGraph, legacy caches)");
                 return;
+            case "dump":
+            {
+                // npcnav dump [halfWidth=30] [halfHeight=18]
+                int hw = args.Length > 1 && int.TryParse(args[1], out var w0) ? Mathf.Clamp(w0, 5, 60) : 30;
+                int hh = args.Length > 2 && int.TryParse(args[2], out var h0) ? Mathf.Clamp(h0, 5, 40) : 18;
+                NavBench.Dump(hw, hh);
+                return;
+            }
+            case "bench":
+            {
+                // npcnav bench [chunkRadius=0] [maxSpans=300] [warm] | npcnav bench stop
+                if (args.Length > 1 && args[1].Equals("stop", StringComparison.OrdinalIgnoreCase)) { NavBench.Stop(); return; }
+                int radius = args.Length > 1 && int.TryParse(args[1], out var rr) ? rr : 0;
+                int max = args.Length > 2 && int.TryParse(args[2], out var mm) ? mm : 300;
+                bool warm = args.Any(a => a.Equals("warm", StringComparison.OrdinalIgnoreCase));
+                NavBench.Start(radius, max, !warm);
+                return;
+            }
+            case "simcheck":
+            {
+                // npcnav simcheck [on|off|report|reset] [all]
+                var sub = args.Length > 1 ? args[1].ToLowerInvariant() : "report";
+                bool all = args.Any(a => a.Equals("all", StringComparison.OrdinalIgnoreCase));
+                switch (sub)
+                {
+                    case "on":
+                        SimCheck.Enabled = true;
+                        SimCheck.IncludeNpcs = all;
+                        Echo($"simcheck ON ({(all ? "player + NPCs" : "player only")}); jump around, then: npcnav simcheck report");
+                        return;
+                    case "off":
+                        SimCheck.Enabled = false;
+                        Echo("simcheck OFF");
+                        break;
+                    case "reset":
+                        SimCheck.Reset();
+                        Echo("simcheck results cleared");
+                        return;
+                }
+                foreach (var line in SimCheck.Report()) Echo(line);
+                return;
+            }
         }
 
         int launches = Behavior.SurfaceGraph.StatLaunches;
@@ -286,8 +336,18 @@ public static class NpcConsoleCommands
         float rate = launches > 0 ? 100f * ok / launches : 0f;
         Echo($"planner={(Behavior.SurfaceNavigator.Enabled ? "ON" : "OFF")} chunks={Behavior.SurfaceGraph.ChunkCount} buckets={Behavior.SurfaceGraph.BucketCount} ropes={Behavior.NpcTraversalSim.Ropes.Length}");
         Echo($"maneuvers: launched={launches} landedOnTarget={ok} ({rate:F0}%) wrongSpan={Behavior.SurfaceGraph.StatWrongSpan} aborted={Behavior.SurfaceGraph.StatAborted} recovered={Behavior.SurfaceGraph.StatRecovered} rejected={Behavior.SurfaceGraph.StatRejected}");
+        Echo($"invalidation: cellChanges={Behavior.SurfaceGraph.StatCellChanges} edgeListsDropped={Behavior.SurfaceGraph.StatEdgeListsDropped} dynamic={Behavior.SurfaceGraph.StatDynamicInvalidations} chunkRebuilds={Behavior.SurfaceGraph.StatChunkRebuilds} spansReused={Behavior.SurfaceGraph.StatSpansReused} maxStep={Behavior.ManeuverGen.StatMaxStepMs:F1}ms");
         int builds = Behavior.SurfaceGraph.StatEdgeBuilds;
         Echo($"edge builds={builds} sims={Behavior.SurfaceGraph.StatSims} total={Behavior.SurfaceGraph.StatEdgeBuildMs:F0}ms avg={(builds > 0 ? Behavior.SurfaceGraph.StatEdgeBuildMs / builds : 0):F2}ms/span");
+        Echo($"prewarm built={Behavior.SurfacePrewarm.StatBuilt} ({Behavior.SurfacePrewarm.StatMs:F0}ms, max slice {Behavior.SurfacePrewarm.StatMaxSliceMs:F1}ms) queued={Behavior.SurfacePrewarm.QueueRemaining} skippedFanOuts={Behavior.ManeuverGen.StatSkippedFanOuts}");
+        Echo($"planner max frame {Behavior.SurfacePlanner.StatMaxFrameMs:F1}ms");
+        Echo($"NavQuery.CanReach: {Behavior.NavQuery.StatQueries} queries yes={Behavior.NavQuery.StatYes} no={Behavior.NavQuery.StatNo} pending={Behavior.NavQuery.StatPending} cached={Behavior.NavQuery.StatCacheHits}");
+        var unav = Behavior.SurfaceNavigator.StatUnavailable;
+        int unavTotal = unav.Sum();
+        int ticks = Math.Max(1, Behavior.SurfaceNavigator.StatTicks);
+        var reasons = string.Join(" ", Enumerable.Range(0, unav.Length).Where(i => unav[i] > 0)
+            .Select(i => $"{(Behavior.SurfaceNavigator.UnavReason)i}={unav[i]}"));
+        Echo($"fallback to legacy: {100.0 * unavTotal / ticks:F1}% of {ticks} ticks  {reasons}  freeStarts={Behavior.SurfaceNavigator.StatFreeStarts}");
         Echo($"plans={Behavior.SurfacePlanner.StatPlans} found={Behavior.SurfacePlanner.StatFound} partial={Behavior.SurfacePlanner.StatPartial} noPath={Behavior.SurfacePlanner.StatNoPath} budget={Behavior.SurfacePlanner.StatBudget} total={Behavior.SurfacePlanner.StatPlanMs:F0}ms");
     }
 
