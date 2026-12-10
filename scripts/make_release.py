@@ -8,7 +8,7 @@ plugins directory into a flat-root zip at Release/CUMoreNpcMod_v<ver>.zip.
 Usage:
   python scripts/make_release.py                     # auto-detect version
   python scripts/make_release.py --version 0.7.0.0   # explicit version
-  python scripts/make_release.py --gamepath "O:/..."  # override game path
+  python scripts/make_release.py --gamepath "E:/SteamLibrary/steamapps/common/Casualties Unknown"  # override game path
 """
 
 import argparse
@@ -101,7 +101,7 @@ def main():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
 
-    exclude_exts = {".pdb", ".xml"}
+    exclude_exts = {".pdb", ".xml", ".csv"}
 
     # DLL at root
     shutil.copy2(dll_path, staging / dll_path.name)

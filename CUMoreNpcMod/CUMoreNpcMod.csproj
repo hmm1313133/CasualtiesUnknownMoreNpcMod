@@ -6,7 +6,7 @@
     <AssemblyName>CUMoreNpcMod</AssemblyName>
     <RootNamespace>CUMoreNpcMod</RootNamespace>
     <Product>Casualties: Unknown - More NPCs Mod</Product>
-    <Version>0.11.0.0</Version>
+    <Version>0.11.1.0</Version>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>$(NoWarn);0649</NoWarn>
     <Platforms>AnyCPU;x64;x86</Platforms>
@@ -29,8 +29,8 @@
     <Reference Include="Assembly-CSharp" Publicize="true">
       <HintPath>$(GameAssembliesDir)/Assembly-CSharp.dll</HintPath>
     </Reference>
-    <Reference Include="UnityEngine.AI">
-      <HintPath>$(GameAssembliesDir)/UnityEngine.AI.dll</HintPath>
+    <Reference Include="UnityEngine.AIModule">
+      <HintPath>$(GameAssembliesDir)/UnityEngine.AIModule.dll</HintPath>
     </Reference>
     <Reference Include="UnityEngine.UI">
       <HintPath>$(GameAssembliesDir)/UnityEngine.UI.dll</HintPath>

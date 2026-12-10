@@ -22,7 +22,7 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string ModGuid = "com.cu.morenpcmod";
     public const string ModName = "Casualties: Unknown - More NPCs Mod";
-    public const string ModVersion = "0.11.0.0";
+    public const string ModVersion = "0.11.1.0";
 
     internal static ManualLogSource Log = null!;
 

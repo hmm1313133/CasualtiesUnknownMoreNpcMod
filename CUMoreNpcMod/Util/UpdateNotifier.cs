@@ -19,10 +19,10 @@ namespace CUMoreNpcMod.Util;
 public sealed class UpdateNotifier
 {
     private const string GitHubApiUrl =
-        "https://api.github.com/repos/hmm1313133/CUMoreNpcMod/releases/latest";
+        "https://api.github.com/repos/hmm1313133/CasualtiesUnknownMoreNpcMod/releases/latest";
 
     private const string ReleasePageUrl =
-        "https://github.com/hmm1313133/CUMoreNpcMod/releases/tag/release";
+        "https://github.com/hmm1313133/CasualtiesUnknownMoreNpcMod/releases/tag/release";
 
     private const float CheckDelaySeconds = 2f;
     private const int StallTimeoutSeconds = 30;

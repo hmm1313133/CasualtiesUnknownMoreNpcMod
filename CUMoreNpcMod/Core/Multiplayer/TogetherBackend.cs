@@ -148,7 +148,7 @@ internal static class TogetherBackend
     {
         canCarry = false;
         var target = body.GetComponent<Together.NetBody>();
-        var local = Together.ScavPlayer.GetLocalNetBodyNullable();
+        var local = Together.NetBody.GetLocalNetBodyNullable();
         if (target == null || local == null) return false;
         canCarry = target.CanBeCarriedBySomeone() && local.carrying_person == null;
         return true;
