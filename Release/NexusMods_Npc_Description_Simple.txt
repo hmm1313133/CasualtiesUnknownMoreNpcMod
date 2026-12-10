@@ -1,4 +1,4 @@
-Version: 0.11.0.0
+Version: 0.11.1.0
 Author: hmm1313133
 Mod GUID: com.cu.morenpcmod
 
@@ -8,7 +8,7 @@ Mod GUID: com.cu.morenpcmod
 
   /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\  /!\
 
-   This is an EARLY PREVIEW release (v0.11.0.0).
+   This is an EARLY PREVIEW release (v0.11.1.0).
 
    - It is a work-in-progress build, NOT a finished product.
    - You WILL encounter bugs, glitches, and rough edges.
@@ -26,7 +26,7 @@ Mod GUID: com.cu.morenpcmod
 DESCRIPTION
 ===========================================================
 
-A BepInEx mod for Casualties: Unknown Demo that adds more NPCs to the game.
+A BepInEx mod for Casualties: Unknown (release build 1.0.2) that adds more NPCs to the game.
 NPCs are built on the game's native character system (cloned Experiment body),
 featuring full limb physics, animation, blood circulation, and combat.
 
@@ -344,16 +344,16 @@ REQUIREMENTS
 ===========================================================
 
 - BepInEx 5.x
-- Casualties: Unknown Demo
+- Casualties: Unknown 1.0.2 (release build)
 - .NET Framework 4.8
-- Optional: Together (for multiplayer NPC sync; assembly CasualtiesMP)
+- Optional: Together 5.5.8 (for multiplayer NPC sync; assembly CasualtiesMP)
 
 ===========================================================
 INSTALLATION
 ===========================================================
 
 1. Install BepInEx 5.x if not already installed.
-2. Download CUMoreNpcMod_v0.11.0.0.zip
+2. Download CUMoreNpcMod_v0.11.1.0.zip
 3. Extract into BepInEx/plugins/CUMoreNpcMod/
    BepInEx/
    └── plugins/
@@ -379,6 +379,18 @@ Enable Debug > VerboseNpcLogs or press F10 in-game for detailed diagnostics.
 ===========================================================
 CHANGELOG
 ===========================================================
+
+v0.11.1.0 (2026-12-10)
+----------------------
+Release build support and Together 5.5.8.
+
+- Release build support: the mod is now compiled against Casualties Unknown 1.0.2
+  (release build) instead of the demo build; every native patch target and
+  reflected member was re-verified against the new assemblies.
+- Together 5.5.8: switched to the new NetBody.GetLocalNetBodyNullable; the old
+  ScavPlayer version is marked deprecated.
+- Build fix: the release build renamed UnityEngine.AI to UnityEngine.AIModule;
+  the reference was updated.
 
 v0.11.0.0 (2026-10-28)
 ----------------------
