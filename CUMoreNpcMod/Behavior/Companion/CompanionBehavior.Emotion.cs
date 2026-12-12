@@ -278,7 +278,7 @@ public sealed partial class CompanionBehavior
 
     /// <summary>
     /// 陪伴光环（§3.3）：伙伴 8 格内时，玩家负心情向 0 回归减速 20%——"有人在，痛苦没那么难熬"。
-    /// 补偿量对齐原生回归公式（Body:3142：dt×0.01×moodnormalizationrate，负值区间），只减速不改方向。
+    /// 补偿量对齐原生回归公式（Body:3495：dt×0.01×moodnormalizationrate，负值区间），只减速不改方向。
     /// P4-5（§5.3）：伙伴携带舒缓水晶碎片（soothingcrystalshard）时减速强化为 30%。
     /// </summary>
     private void TickCompanionAura(float dt, Body? owner, bool ownerAlive, float distToOwner)

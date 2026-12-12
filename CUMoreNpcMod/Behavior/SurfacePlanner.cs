@@ -281,6 +281,7 @@ internal sealed class SurfacePlanner
         foreach (var m in edges)
         {
             if (m.To.Stale) continue;
+            if (SurfaceGraph.IsBanned(m)) continue; // 执行器已判定几何不可行（助跑不够），封禁期内不选
             if (!_risk.Allowed(m.Impact)) continue; // 按当前腿部伤情：会脱臼/骨折的落差不走
             float lx = Mathf.Clamp(n.X, m.LaunchXMin, m.LaunchXMax);
             float walk = Mathf.Abs(n.X - lx) / p.MaxSpeed;

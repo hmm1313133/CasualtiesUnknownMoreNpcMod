@@ -131,8 +131,8 @@ public sealed class NpcMotor
     public NpcMotor(Body body)
     {
         _body = body;
-        // 枢轴约定：transform.position = 碰撞体中心（Body.cs:1959 从position向下2.5=半高
-        // 找地面站起无位移可证；col.offset站立时≈0，Body.cs:3319）。
+        // 枢轴约定：transform.position = 碰撞体中心（Body.cs:2146 从position向下2.5=半高
+        // 找地面站起无位移可证；col.offset站立时≈0，Body.cs:3685）。
         // 不可用 col.bounds 捕获：克隆预制体激活前 bounds 是陈旧值（运行时日志实测
         // 全部NPC的bounds.center=(0,-85)模板存放点），贴墙探测会被偏移到百里之外。
         _colOffset = Vector2.zero;
@@ -278,7 +278,7 @@ public sealed class NpcMotor
 
         // ── 已抓绳：按目标方位决定继续爬 / 跳跃离开 / 松手 ──
         // v3.1: 原生HandleClimbing在progress>=totalLength时只是把progress钳住
-        // （Body.cs:2664-2667），不会自动脱绳，必须由本层主动离开。
+        // （Body.cs:2971-2974），不会自动脱绳，必须由本层主动离开。
         if (_body.currentClimbable != null)
         {
             var rope = _body.currentClimbable;
@@ -508,7 +508,7 @@ public sealed class NpcMotor
         // ── 空中 ──
         // v3.1: 空中抓绳。起跳/蹬墙途中若目标在高处且附近有绳，优先抓绳（绳比
         // 蹬墙可靠），形成 Jump->Rope / WallJump->Rope 的操作链。TryGrabRope
-        // 设moveDir.y=1，原生HandlePhysics会调StartClimbing（Body.cs:3299）。
+        // 设moveDir.y=1，原生HandlePhysics会调StartClimbing（Body.cs:3665）。
         if (targetAbove && dir.y > RopeGrabMinDy && TryGrabRope(pos))
             return MotorStatus.Moving;
 
@@ -578,7 +578,7 @@ public sealed class NpcMotor
                     }
                 }
 
-                // v5.4: 速度公式与原生蹬墙跳（Assembly-CSharp Body.Jump:3360）逐字对齐：
+                // v5.4: 速度公式与原生蹬墙跳（Assembly-CSharp Body.Jump:2752）逐字对齐：
                 //   rb.velocity = new Vector2(vector.x * actualJumpSpeed, actualJumpSpeed * num)
                 // 旧版用 WallPushOff=2.5 覆盖水平分量（只有玩家的 ~1/10），垂直用未修正的
                 // jumpSpeed —— 表现为"贴墙蹭/原地抖"而非玩家的 45° 对角弹射，是伪人感最重的一处。
@@ -651,7 +651,7 @@ public sealed class NpcMotor
         // v4.1: 必须先 Jump()（此时 currentClimbable 仍在，走原生绳分支：
         // StopClimbing + 水平速度 moveDir.x*actualMaxSpeed*0.5 + jumpCooldown=0.25 +
         // 装备跳跃倍率）。旧版先 StopClimbing 会使 Jump() 落到蹬墙分支
-        // （Body.Jump:2423 无墙时直接 return），丢失全部原生语义，只能靠手写速度兜底。
+        // （Body.Jump:2715 无墙时直接 return），丢失全部原生语义，只能靠手写速度兜底。
         var ropeBefore = _body.currentClimbable;
         try { _body.Jump(); } catch { }
         if (_body.currentClimbable != null) { try { _body.StopClimbing(); } catch { } }  // Jump未执行的兜底
@@ -816,7 +816,7 @@ public sealed class NpcMotor
         => Physics2D.Raycast(pos, Vector2.right, 1.45f, NpcPathfinder.GroundMask).collider != null
         || Physics2D.Raycast(pos, Vector2.left, 1.45f, NpcPathfinder.GroundMask).collider != null;
 
-    // 蹲下判定与原生强制蹲下完全同式（Body.cs:3304：position+(0,origColSize.y*0.25)
+    // 蹲下判定与原生强制蹲下完全同式（Body.cs:3670：position+(0,origColSize.y*0.25)
     // 盒 (1.6,2.5) 查上半身被挡→crouching=true）。旧版射线从中心上探2.7格严于原生，
     // 5格净空洞窟（合法站立高度）里NPC被误判成必须蹲→蹲着爬行/蹲原地。
     private static readonly Vector2 UpperBoxCenter = new(0f, 1.25f); // 站立时新增占用的上半身
@@ -998,8 +998,8 @@ public sealed class NpcMotor
 
     /// <summary>
     /// v4: 上升段头顶余量不足时把垂直速度钳到"刚好到天花板下沿"，不再置 endedJump。
-    /// 旧版置 endedJump 会让整段上升都变成 2.5 倍重力（Body.FixedUpdate:2556），且
-    /// endedJump 直到落地才复位（:2552），后续空中蹬墙/抓绳的推进段也一起被削弱——
+    /// 旧版置 endedJump 会让整段上升都变成 2.5 倍重力（Body.FixedUpdate:2863），且
+    /// endedJump 直到落地才复位（:2859），后续空中蹬墙/抓绳的推进段也一起被削弱——
     /// 是"贴墙爬不上去、坑底原地跳"的机制之一；旧探测距离用 vy²/2g（假设
     /// gravityScale=1，vy=26 时达 37 格），洞穴里几乎每次起跳都命中，等于跳跃永远被截断。
     /// </summary>

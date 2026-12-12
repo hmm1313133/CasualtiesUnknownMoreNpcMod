@@ -188,7 +188,7 @@ public static class NpcNativeSuppressor
     // ─── Limb.ImpactDamage: 抑制PlayerCamera引用，让NPC使用原生伤害系统 ───
 
     /// <summary>
-    /// 原生Limb.ImpactDamage在第390行调用PlayerCamera.main.shaker.Shake(force)，
+    /// 原生Limb.ImpactDamage在第515行调用PlayerCamera.main.shaker.Shake(force)，
     /// 对NPC会导致NRE。通过Prefix设置fallShakeCooldown>=0使该分支被跳过。
     ///
     /// 这样NPC就能完整使用原生伤害系统：
@@ -240,6 +240,29 @@ public static class NpcNativeSuppressor
     }
 
     // ─── 完全跳过的原生方法 ───
+
+    // ─── 蹲姿上台阶（Body.TryStepUp 2575）───
+    // 原生在 crouching=true 时直接 return，除非视线朝下（normalized.y > -0.9）：
+    // 玩家靠压低视角解锁“蹲着上台阶”。NPC 的 targetLookPos 会被行为层 ApplyLook 每帧改写，
+    // 走视线这条路不可靠，所以 NPC 侧直接放开这一门控；射线与抬升后净空判定仍走原生。
+    [HarmonyPatch(typeof(Body), nameof(Body.TryStepUp))]
+    public static class Body_TryStepUp_Patch
+    {
+        [HarmonyPrefix]
+        public static void Prefix(Body __instance, out bool __state)
+        {
+            __state = false;
+            if (!IsNpc(__instance) || !__instance.crouching) return;
+            __instance.crouching = false;
+            __state = true;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(Body __instance, bool __state)
+        {
+            if (__state) __instance.crouching = true;
+        }
+    }
 
     [HarmonyPatch(typeof(Limb), "Update")]
     public static class Limb_Update_Patch
@@ -450,7 +473,7 @@ public static class NpcNativeSuppressor
                 LayerMask.GetMask("Ground")) == null;
         }
 
-        /// <summary>v5: 按当前 crouchAmount 同步碰撞盒（与原生 HandlePhysics:3318-3319 同一公式）。</summary>
+        /// <summary>v5: 按当前 crouchAmount 同步碰撞盒（与原生 HandlePhysics:3684-3685 同一公式）。</summary>
         private static void ApplyCrouchCollider(Body body)
         {
             var t = Mathf.Clamp01(body.crouchAmount);
@@ -487,7 +510,7 @@ public static class NpcNativeSuppressor
             else if (hasRoom)
             {
                 __instance.crouching = false;
-                // v4: 反制原生本帧已执行的蹲下累积。原生 HandlePhysics(3304) 只有
+                // v4: 反制原生本帧已执行的蹲下累积。原生 HandlePhysics(3670) 只有
                 // OverlapBox(上半身)→crouching=true，NPC 没有玩家输入重写；Postfix 在上面
                 // 只影响"下一帧 lerp 之前"，而下一帧 OverlapBox 仍会命中（贴墙/贴坡上半身
                 // 被挡、落地 crouchAmount+=0.42）→ crouchAmount 被持续 lerp 到 1 且永不回落，

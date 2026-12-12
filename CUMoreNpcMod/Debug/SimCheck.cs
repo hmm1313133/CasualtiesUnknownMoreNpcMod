@@ -38,7 +38,7 @@ internal static class SimCheck
         public sbyte X;
         public bool Jump;
         public float Gs;
-        public float HalfH; // 本帧核心半高（蹲姿插值，Body 3318）
+        public float HalfH; // 本帧核心半高（蹲姿插值，Body 3684）
     }
 
     private sealed class Track
@@ -108,7 +108,7 @@ internal static class SimCheck
     [HarmonyPostfix]
     public static void Postfix(Body __instance)
     {
-        // gravityScale 由 FixedUpdate 本帧写入（2556），物理步进用的是写入后的值
+        // gravityScale 由 FixedUpdate 本帧写入（2863），物理步进用的是写入后的值
         if (!Enabled || __instance == null || __instance.rb == null) return;
         if (!_tracks.TryGetValue(__instance.GetInstanceID(), out var t) || !t.InAir || t.Frames.Count == 0) return;
         var f = t.Frames[t.Frames.Count - 1];

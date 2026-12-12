@@ -49,7 +49,7 @@ internal sealed class PlanExecutor
     private float _t0;
     private int _shift, _lastIdx = -1, _lastJumpFrame = -1;
     private int _waitStartRaw = -1, _holdI;
-    private bool _backingUp, _runningUp;
+    private bool _backingUp, _runningUp, _crouchEdge;
     private float _stepTimer, _blockedTimer, _committedTime, _noLandingTimer;
 
     public string LastEvent { get; private set; } = "";
@@ -163,12 +163,14 @@ internal sealed class PlanExecutor
         if (_body.currentClimbable != null) { Log("on rope outside plan"); return ExecStatus.Replan; }
 
         var cur = CurrentStep;
+        _crouchEdge = cur != null && cur.CrouchLaunch; // 蹲姿起跳的边：助跑阶段就提前蹲下（蹲姿最高速只有一半）
         var under = SurfaceGraph.SpanUnderBody(pos);
         if (!_body.grounded)
         {
             if (cur != null && cur.Kind == ManeuverKind.WalkOff && WalkOffLifted(cur, pos))
             {
                 SurfaceGraph.StatLaunches++;
+                SurfaceGraph.NoteLaunch(cur);
                 BeginReplay(cur);
                 return ExecStatus.Running;
             }
@@ -229,10 +231,24 @@ internal sealed class PlanExecutor
         {
             // 该边要求接近满速离地：助跑距离不够先后退
             float edgeX = d > 0 ? m.From.WorldXMax : m.From.WorldXMin;
-            float need = SurfaceGraph.RunwayFor(_plan!.Bucket, m.RequiredVx) + 0.5f;
+            float runway = SurfaceGraph.RunwayFor(_plan!.Bucket, m.RequiredVx);
+            float need = runway + 0.5f;
+            // 身体真正能退到的最远处（段端外紧邻实心格时比格中心少 0.4）
+            float lim = ManeuverGen.ReachLimit(m.From, (sbyte)-d);
+            float avail = Mathf.Max(0f, d > 0 ? edgeX - lim : lim - edgeX) + ManeuverGen.WalkOffLiftMargin;
+            // 从最远处助跑到离地点也跑不出所需速度、现在速度又不够：这条边不可能完成，直接判失败重规划
+            if (!_runningUp && runway > avail && vel.x * d < Mathf.Abs(m.RequiredVx) - m.VxTol)
+                return FailRunup(m, pos, runway, avail);
+            float haveV = vel.x * d > 0f ? SurfaceGraph.RunwayFor(_plan!.Bucket, vel.x) : 0f;
+            if (vel.x * d < Mathf.Abs(m.RequiredVx) - m.VxTol
+                && NeedsStandingSpeed(m.RequiredVx, m.VxTol, in p)
+                && CrouchOnRunup(m.From, edgeX, d, Mathf.Max(0f, runway - haveV) + 0.5f))
+                return FailRunup(m, pos, runway, avail, "run-up blocked by low ceiling");
+
             if (_backingUp)
             {
                 float startX = m.From.ClampWorldX(edgeX - d * need);
+                startX = d > 0 ? Mathf.Max(startX, lim) : Mathf.Min(startX, lim);
                 if ((pos.x - startX) * d <= 0.05f || AtSpanEnd(m.From, pos.x, (sbyte)-d)) { _backingUp = false; _runningUp = true; }
                 else return Drive((sbyte)-d, pos, vel, dt);
             }
@@ -246,8 +262,43 @@ internal sealed class PlanExecutor
         return Drive(d, pos, vel, dt);
     }
 
+    /// <summary>身体中心是否已退到段在 dir 方向上能到达的极限（考虑半宽，见 ManeuverGen.ReachLimit）。</summary>
     private static bool AtSpanEnd(Span s, float x, sbyte dir)
-        => dir > 0 ? x >= s.WorldXMax - 0.1f : x <= s.WorldXMin + 0.1f;
+    {
+        float lim = ManeuverGen.ReachLimit(s, dir);
+        return dir > 0 ? x >= lim - 0.1f : x <= lim + 0.1f;
+    }
+
+    /// <summary>该边是否需要站立速度：蹲姿最高速只有一半（Body 589），蹲着永远达不到。</summary>
+    private static bool NeedsStandingSpeed(float req, float tol, in NpcTraversalSim.Params p)
+        => p.MaxSpeed > 0.1f && Mathf.Abs(req) - tol > p.MaxSpeed * 0.5f + 1e-3f;
+
+    /// <summary>
+    /// 最后 runway 长度的助跑路径上是否存在强制蹲姿位置（站姿上半身盒与地形重叠，Body 3670）。
+    /// 身体进入这种位置就被钳到半速，从这里到窗口前沿跑不出所需速度。
+    /// </summary>
+    private static bool CrouchOnRunup(Span from, float front, sbyte d, float runway)
+    {
+        float back = front - d * Mathf.Max(runway, 0.5f);
+        // 不越过身体能退到的极限：再往后是墙，不属于助跑路径
+        float lim = ManeuverGen.ReachLimit(from, (sbyte)-d);
+        back = d > 0 ? Mathf.Max(back, lim) : Mathf.Min(back, lim);
+        float x0 = Mathf.Min(back, front), x1 = Mathf.Max(back, front);
+        for (float x = x0; x <= x1 + 1e-3f; x += 0.5f)
+            if (NpcTraversalSim.ForcedCrouch(from.BodyCenterAt(x))) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// 窗口 [near, far] 内是否**没有任何**起跳点能凑出干净的助跑段。
+    /// 窗口内任意点都可以起跳：近端被低顶压住时，身体仍可能越过它、在窗口后段重新加速。
+    /// </summary>
+    private static bool CrouchBlocksWindow(Span from, float near, float far, sbyte d, float need)
+    {
+        for (float xw = near; d > 0 ? xw <= far + 1e-3f : xw >= far - 1e-3f; xw += d * 0.25f)
+            if (!CrouchOnRunup(from, xw, d, need)) return false;
+        return true;
+    }
 
     private ExecStatus ApproachLaunch(Maneuver m, Vector2 pos, Vector2 vel, in NpcTraversalSim.Params p, float dt)
     {
@@ -260,8 +311,19 @@ internal sealed class PlanExecutor
 
         if (Mathf.Abs(req) < 0.1f * p.MaxSpeed)
         {
-            // 静止起跳：走到窗口中心，窗口内松方向刹停（地面阻尼 1-slowdown*leg/帧）
-            if (!inWin) return Drive(c > x ? (sbyte)1 : (sbyte)-1, pos, vel, dt);
+            // 静止起跳：走到窗口中心再刹停。地面阻尼每帧 1-slowdown*leg，停车距离约 v*dt/(slowdown*leg)，
+            // 全速冲向窗口中心必然冲过窄窗口（实测 35% 的空中边窗口宽度 < 0.25），
+            // 所以按"剩余距离还刹得住"限速：刹不住就松手靠阻尼减速，刹得住才继续推。
+            if (!inWin)
+            {
+                float gap = c - x;
+                sbyte dir = gap > 0f ? (sbyte)1 : (sbyte)-1;
+                float vToward = vx * dir;
+                float stopDist = Mathf.Max(0f, vToward) * NpcTraversalSim.Dt
+                                 / Mathf.Max(0.05f, p.SlowdownAmount * p.LegSpeedMult);
+                if (vToward > 0f && stopDist >= Mathf.Abs(gap) - 0.02f) { Drive(0, pos); return ExecStatus.Running; }
+                return Drive(dir, pos, vel, dt);
+            }
             Drive(0, pos);
             return ExecStatus.Running;
         }
@@ -269,10 +331,26 @@ internal sealed class PlanExecutor
         sbyte d = req > 0f ? (sbyte)1 : (sbyte)-1;
         float front = d > 0 ? hi : lo;
         int bucket = _plan!.Bucket;
+        float runway = SurfaceGraph.RunwayFor(bucket, req);
+        float lim = ManeuverGen.ReachLimit(m.From, (sbyte)-d);
+        float avail = Mathf.Max(0f, d > 0 ? front - lim : lim - front);
+        // 从最远处助跑到窗口前沿也跑不出所需速度、现在速度又不够：这条边不可能完成
+        if (!_runningUp && runway > avail && vx * d < Mathf.Abs(req) - tol)
+            return FailRunup(m, pos, runway, avail);
+        // 蹲姿限速：需要站立速度的边，助跑被低顶压住就永远跑不出所需速度（静态不可能，直接快速失败）。
+        // 窗口是"进入即起跳"，所以只需要跑到窗口近端：近端之前的助跑段有强制蹲姿格就已不可能。
+        float near = d > 0 ? lo : hi;
+        float haveV = vx * d > 0f ? SurfaceGraph.RunwayFor(bucket, vx) : 0f; // 当前速度已经跑出来的距离
+        if (vx * d < Mathf.Abs(req) - tol
+            && NeedsStandingSpeed(req, tol, in p)
+            && CrouchBlocksWindow(m.From, near, front, d, Mathf.Max(0f, runway - haveV) + 0.3f))
+            return FailRunup(m, pos, runway, avail, "run-up blocked by low ceiling");
+
         if (_backingUp)
         {
-            float need = SurfaceGraph.RunwayFor(bucket, req) + 0.3f;
+            float need = runway + 0.3f;
             float startX = m.From.ClampWorldX(c - d * need);
+            startX = d > 0 ? Mathf.Max(startX, lim) : Mathf.Min(startX, lim);
             if ((x - startX) * d <= 0.05f || AtSpanEnd(m.From, x, (sbyte)-d)) { _backingUp = false; _runningUp = true; }
             else return Drive((sbyte)-d, pos, vel, dt);
         }
@@ -302,7 +380,8 @@ internal sealed class PlanExecutor
     {
         var f0 = m.Script.Length > 0 ? m.Script[0] : default;
         _body.moveDir = new Vector2(f0.X, f0.MoveY);
-        try { NpcNativeSuppressor.SetCrouchRequested(_body, false); } catch { }
+        // 蹲姿起跳的边在助跑阶段就已预蹲；空中预蹲的边从脚本第 0 帧开始请求蹲姿
+        try { NpcNativeSuppressor.SetCrouchRequested(_body, m.CrouchLaunch || f0.Crouch); } catch { }
         if (f0.Jump)
         {
             _body.endedJump = false;
@@ -317,6 +396,7 @@ internal sealed class PlanExecutor
             _lastJumpFrame = 0;
         }
         SurfaceGraph.StatLaunches++;
+        SurfaceGraph.NoteLaunch(m);
         BeginReplay(m);
         return ExecStatus.Running;
     }
@@ -343,6 +423,9 @@ internal sealed class PlanExecutor
     {
         var m = _active;
         bool onRope = _body.currentClimbable != null;
+        // 蹲姿起跳的边全程保持蹲姿（仿真按固定半高跑，站起会撞进低顶）；
+        // 其余边按脚本逐帧请求蹲姿（空中预蹲），脚本耗尽后沿用最后一帧的请求
+        if (m == null) { try { NpcNativeSuppressor.SetCrouchRequested(_body, false); } catch { } }
         if (m == null)
         {
             // 无可用恢复策略：松手等落地后重规划；速度近零却不 grounded（卡在 NPC/建筑上）也视为落地
@@ -359,6 +442,11 @@ internal sealed class PlanExecutor
 
         int raw = Mathf.RoundToInt((Time.fixedTime - _t0) / NpcTraversalSim.Dt);
         int i = _waitStartRaw >= 0 ? _holdI : Mathf.Max(0, raw - _shift);
+        if (m.Script.Length > 0)
+        {
+            bool wantCrouch = m.CrouchLaunch || m.Script[Mathf.Min(i, m.Script.Length - 1)].Crouch;
+            try { NpcNativeSuppressor.SetCrouchRequested(_body, wantCrouch); } catch { }
+        }
 
         if (i < m.Script.Length)
         {
@@ -458,15 +546,36 @@ internal sealed class PlanExecutor
         {
             SurfaceGraph.RecordOutcome(m, true);
             SurfaceGraph.StatSuccess++;
+            SurfaceGraph.NoteSuccess(m);
             _idx++;
             ResetStep();
             return ExecStatus.Running;
         }
         SurfaceGraph.RecordOutcome(m, false);
         SurfaceGraph.StatWrongSpan++;
+        SurfaceGraph.NoteWrongSpan(m);
         Log($"landed on {under?.ToString() ?? "?"} instead of {m.To} via {m}");
         ResetStep();
         return ExecStatus.Replan;
+    }
+
+    /// <summary>
+    /// 助跑距离不够且当前速度也不够：这条边从现在起不可能完成。
+    /// 记一次失败；同一条边连续 <see cref="SurfaceGraph.RunupBanThreshold"/> 次才封禁若干秒（单次失败多半只是当时速度不够），
+    /// 该边一旦成功立即解封。返回 Failed——不去顶墙等 BlockedTimeout。
+    /// 返回 Failed 而不是 Replan：Replan 在上层不计数，缺替代边时会每帧重规划空转；
+    /// Failed 会计入 ExecFailLimit，连续多次后上层转不可达协议。
+    /// </summary>
+    private ExecStatus FailRunup(Maneuver m, Vector2 pos, float need, float avail, string reason = "run-up impossible")
+    {
+        SurfaceGraph.RecordOutcome(m, false);
+        SurfaceGraph.StatAborted++;
+        SurfaceGraph.NoteAborted(m);
+        bool banned = SurfaceGraph.NoteRunupFail(m);
+        Log($"{reason} (need {need:F1} > avail {avail:F1}) at {pos} step={m}{(banned ? " [banned]" : "")}");
+        _phase = Phase.Approach;
+        ResetStep();
+        return ExecStatus.Failed;
     }
 
     private ExecStatus Abort(Vector2 pos, string reason)
@@ -476,6 +585,7 @@ internal sealed class PlanExecutor
         {
             SurfaceGraph.RecordOutcome(m, false);
             SurfaceGraph.StatAborted++;
+            SurfaceGraph.NoteAborted(m);
         }
         Log($"abort ({reason}) {m}");
         if (_body.grounded || _body.currentClimbable != null)
@@ -565,6 +675,7 @@ internal sealed class PlanExecutor
             for (int k = 1; k <= 2 && !crouch; k++)
                 for (int dy = -1; dy <= 1 && !crouch; dy++)
                     crouch = WorldGrid.IsCrouchOnly(cell.x + x * k, cell.y + dy);
+        if (_crouchEdge) crouch = true;
         try { NpcNativeSuppressor.SetCrouchRequested(_body, crouch); } catch { }
     }
 

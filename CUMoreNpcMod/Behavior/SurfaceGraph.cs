@@ -87,6 +87,10 @@ internal sealed class Maneuver
     /// <summary>落地冲击比 |vy| / body.jumpSpeed。</summary>
     public float Impact;
     public int Bucket;
+    /// <summary>蹲姿起跳并全程保持蹲姿（落点净空 3~5 格，站姿身体进不去）。</summary>
+    public bool CrouchLaunch;
+    /// <summary>空中预蹲：站姿起跳/走出后立刻请求蹲姿，身体在空中缩到蹲姿再钻进低顶（保留满速助跑）。</summary>
+    public bool AirCrouch;
 
     public float LaunchCenter => (LaunchXMin + LaunchXMax) * 0.5f;
 
@@ -127,7 +131,7 @@ internal sealed class Maneuver
             {
                 long h = From.GeoKey * 1000003L;
                 h ^= To.GeoKey * 7919L;
-                h ^= ((long)Kind << 56) ^ ((long)(Dir + 1) << 52) ^ ((long)Variant << 44) ^ ((long)Bucket << 8);
+                h ^= ((long)Kind << 56) ^ ((long)(Dir + 1) << 52) ^ ((long)Variant << 44) ^ ((long)Bucket << 8) ^ (CrouchLaunch ? 1L : 0L);
                 return h;
             }
         }
@@ -182,9 +186,13 @@ internal static class SurfaceGraph
         _runwayCache.Clear();
         _outcomes.Clear();
         _pairFails.Clear();
+        _bans.Clear();
+        _runupFails.Clear();
         StatLaunches = StatSuccess = StatWrongSpan = StatRejected = StatAborted = StatRecovered = 0;
         StatEdgeBuilds = StatSims = 0;
         StatEdgeBuildMs = 0;
+        ByLaunchSpan.Clear();
+        ByLandSpan.Clear();
     }
 
     /// <summary>清空全部边缓存（绳索表变化等全局事件）。</summary>
@@ -196,6 +204,64 @@ internal static class SurfaceGraph
 
     private static readonly Dictionary<long, Span> _reuse = new();
     public static int StatChunkRebuilds, StatSpansReused, StatCellChanges, StatEdgeListsDropped, StatDynamicInvalidations;
+
+    // ───────────────────────── 按段宽分组的机动统计 ─────────────────────────
+    // 窄段（≤2 格，身体宽 1.8）助跑距离不足、落点容错也小，是落点失败的主要假设；
+    // 分组只看宽度，不看边种类，launched 与三个结局各自计数（结局可能多于起跳，如中途 abort）。
+    public const int WidthBucketCount = 5;
+
+    public sealed class WidthCounters
+    {
+        public readonly int[] Launches = new int[WidthBucketCount];
+        public readonly int[] Success = new int[WidthBucketCount];
+        public readonly int[] WrongSpan = new int[WidthBucketCount];
+        public readonly int[] Aborted = new int[WidthBucketCount];
+
+        public void Clear()
+        {
+            System.Array.Clear(Launches, 0, Launches.Length);
+            System.Array.Clear(Success, 0, Success.Length);
+            System.Array.Clear(WrongSpan, 0, WrongSpan.Length);
+            System.Array.Clear(Aborted, 0, Aborted.Length);
+        }
+    }
+
+    public static readonly WidthCounters ByLaunchSpan = new WidthCounters();
+    public static readonly WidthCounters ByLandSpan = new WidthCounters();
+
+    /// <summary>段宽 → 分组：≤2 / 3-5 / 6-15 / &gt;15；段对象缺失记 4（未知）。</summary>
+    public static int WidthBucket(Span? s)
+        => s == null ? 4 : s.Width <= 2 ? 0 : s.Width <= 5 ? 1 : s.Width <= 15 ? 2 : 3;
+
+    public static string WidthBucketName(int i)
+    {
+        switch (i)
+        {
+            case 0: return "≤2 格";
+            case 1: return "3-5 格";
+            case 2: return "6-15 格";
+            case 3: return ">15 格";
+            default: return "未知";
+        }
+    }
+
+    private static void NoteWidth(Maneuver? m, int outcome)
+    {
+        if (m == null) return;
+        int a = WidthBucket(m.From), b = WidthBucket(m.To);
+        switch (outcome)
+        {
+            case 0: ByLaunchSpan.Launches[a]++; ByLandSpan.Launches[b]++; break;
+            case 1: ByLaunchSpan.Success[a]++; ByLandSpan.Success[b]++; break;
+            case 2: ByLaunchSpan.WrongSpan[a]++; ByLandSpan.WrongSpan[b]++; break;
+            default: ByLaunchSpan.Aborted[a]++; ByLandSpan.Aborted[b]++; break;
+        }
+    }
+
+    public static void NoteLaunch(Maneuver? m) => NoteWidth(m, 0);
+    public static void NoteSuccess(Maneuver? m) => NoteWidth(m, 1);
+    public static void NoteWrongSpan(Maneuver? m) => NoteWidth(m, 2);
+    public static void NoteAborted(Maneuver? m) => NoteWidth(m, 3);
 
     /// <summary>动态障碍（建筑）布局改变：影响范围不可精确计算，3×3 区块的边全部重建。段对象由 GetChunk 按几何复用。</summary>
     private static void OnChunkInvalidated(int cx, int cy)
@@ -455,6 +521,45 @@ internal static class SurfaceGraph
         return table[idx];
     }
 
+    // ───────────────────────── 临时封边（执行器判定几何不可行） ─────────────────────────
+
+    // 失败惩罚只是代价乘数：段上没有替代出边时 A* 仍会选回同一条边，
+    // 执行器每帧判失败 → 上层每帧重规划（实测层 6 / 层 10 各有一对空转 2400+ 次）。
+    // 封边按 StatKey（起止段几何 + 类型 + 方向 + 变体 + 能力档）计时，过期自动恢复，不永久砍边。
+    private static readonly Dictionary<long, float> _bans = new();
+    private static readonly Dictionary<long, (int consec, float last)> _runupFails = new();
+    public const float DefaultBanSeconds = 10f;
+    /// <summary>同一条边连续多少次“助跑不可能”才封禁。单次失败往往只是当时速度不够，直接封会误伤之后能走通的同一条边。</summary>
+    public const int RunupBanThreshold = 2;
+
+    /// <summary>封禁一条边若干秒：规划器展开时跳过它。</summary>
+    public static void BanEdge(Maneuver m, float seconds = DefaultBanSeconds)
+    {
+        if (m.Kind == ManeuverKind.Recover) return;
+        _bans[m.StatKey] = Time.time + seconds;
+    }
+
+    /// <summary>记一次“助跑不可能”；连续达到 <see cref="RunupBanThreshold"/> 次才封边。返回这次是否已封禁。</summary>
+    public static bool NoteRunupFail(Maneuver m, float seconds = DefaultBanSeconds)
+    {
+        if (m.Kind == ManeuverKind.Recover) return false;
+        _runupFails.TryGetValue(m.StatKey, out var f);
+        int c = f.consec + 1;
+        _runupFails[m.StatKey] = (c, Time.time);
+        if (c < RunupBanThreshold) return false;
+        BanEdge(m, seconds);
+        return true;
+    }
+
+    public static bool IsBanned(Maneuver m)
+    {
+        if (_bans.Count == 0) return false;
+        if (!_bans.TryGetValue(m.StatKey, out float until)) return false;
+        if (Time.time < until) return true;
+        _bans.Remove(m.StatKey);
+        return false;
+    }
+
     // ───────────────────────── 成功率代价（不永久禁边） ─────────────────────────
 
     // 段对级连续失败：同一 From→To 有多条近似变体，只按单条边计会在变体间轮换、反复原地起跳
@@ -489,6 +594,8 @@ internal static class SurfaceGraph
         // 衰减：成功逐步抵消旧失败，边不会被永久禁用
         if (success && o.fails > 0 && o.tries > 4) { o.fails--; o.tries--; }
         _outcomes[m.StatKey] = o;
+        // 成功一次就清掉助跑失败计数与封禁：之前判“助跑不可能”多半只是当时站位/速度不对
+        if (success) { _runupFails.Remove(m.StatKey); _bans.Remove(m.StatKey); }
 
         var pk = PairKey(m);
         if (success) _pairFails.Remove(pk);

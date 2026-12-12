@@ -9,6 +9,7 @@ public readonly struct InputFrame
     public const byte FlagJump = 1;   // 本帧调用 Body.Jump()
     public const byte FlagUp = 2;     // moveDir.y = 1（抓绳/爬绳）
     public const byte FlagDown = 4;   // moveDir.y = -1
+    public const byte FlagCrouch = 8; // 本帧请求蹲姿（等价玩家按住下蹲键；NPC 由 NpcNativeSuppressor 代发）
 
     public readonly sbyte X;
     public readonly byte Flags;
@@ -16,27 +17,28 @@ public readonly struct InputFrame
     public InputFrame(sbyte x, byte flags = 0) { X = x; Flags = flags; }
 
     public bool Jump => (Flags & FlagJump) != 0;
+    public bool Crouch => (Flags & FlagCrouch) != 0;
     public float MoveY => (Flags & FlagUp) != 0 ? 1f : (Flags & FlagDown) != 0 ? -1f : 0f;
 
     public InputFrame WithX(sbyte x) => new(x, Flags);
-    public override string ToString() => $"{X}{(Jump ? "J" : "")}";
+    public override string ToString() => $"{X}{(Jump ? "J" : "")}{(Crouch ? "c" : "")}";
 }
 
 /// <summary>
 /// 前向物理仿真器——规划层与执行层共享的唯一运动模型。
 ///
 /// 对照反编译 Body（行号为 decompiled/Body.decompiled.cs）：
-/// - Jump() 2365：地面/土狼(timeSinceGrounded ≤ 0.11)起跳 vy = actualJumpSpeed，冷却 0.25；
-///   否则蹬墙 2421-2474：canWalljump* = timeSinceSlid* &lt; 0.21，同墙连蹬需 firstWallJump（爪子），
+/// - Jump() 2653：地面/土狼(timeSinceGrounded ≤ 0.11)起跳 vy = actualJumpSpeed，冷却 0.25；
+///   否则蹬墙 2713-2766：canWalljump* = timeSinceSlid* &lt; 0.21，同墙连蹬需 firstWallJump（爪子），
 ///   蹬出速度 (±actualJumpSpeed, actualJumpSpeed)。
-/// - FixedUpdate() 2548：|vx| &lt; max 时 AddForce(moveForce)；地面钳速；
+/// - FixedUpdate() 2855：|vx| &lt; max 时 AddForce(moveForce)；地面钳速；
 ///   无输入/反向输入时阻尼（地面 1-slowdown*leg，空中 1-slowdown*0.5*leg）；
 ///   TryStepUp ≤1 格；贴墙下滑 vy *= 1-wallSlideSlowdown。
 /// - NPC 不松跳（endedJump 永不置位），gravityScale 恒 1。
 ///
 /// 碰撞直接查 <see cref="WorldGrid"/>（不调用 Unity 物理 API），轴分离推进并贴边吸附。
-/// - 绳索：StartClimbing 806（距离 &lt;1、同绳 1.25s、jumpCooldown=0.5）、HandleClimbing 2635
-///   （climbVel Lerp 到 moveDir.y*12*leg - downwardsVelocity）、绳上 Jump 2383（vx = moveDir.x*max*0.5）。
+/// - 绳索：StartClimbing 904（距离 &lt;1、同绳 1.25s、jumpCooldown=0.5）、HandleClimbing 2941
+///   （climbVel Lerp 到 moveDir.y*12*leg - downwardsVelocity）、绳上 Jump 2675（vx = moveDir.x*max*0.5）。
 /// 未建模：斜面法向力（2584）、液体。这些误差交给执行层纠偏 + 空中重规划。
 /// </summary>
 internal static class NpcTraversalSim
@@ -63,7 +65,7 @@ internal static class NpcTraversalSim
     {
         public float MaxSpeed;          // actualMaxSpeed
         public float JumpSpeed;         // actualJumpSpeed
-        public float JumpMult;          // 物品 jumpHeightMultChange 连乘（Body 2371）
+        public float JumpMult;          // 物品 jumpHeightMultChange 连乘（Body 2659）
         public float BaseJumpSpeed;     // body.jumpSpeed（Limb.ImpactDamage 摔伤阈值用基础值）
         public float MoveForce;         // actualMoveForce
         public float Mass;              // rb.mass
@@ -108,7 +110,7 @@ internal static class NpcTraversalSim
             {
                 JumpMult = jm,
                 BaseJumpSpeed = Mathf.Max(1f, body.jumpSpeed),
-                // actualMaxSpeed（Body 542）去掉蹲姿与倒地起身两项：蹲姿减速由仿真器按 crouchAmount 自行建模，
+                // actualMaxSpeed（Body 589）去掉蹲姿与倒地起身两项：蹲姿减速由仿真器按 crouchAmount 自行建模，
                 // 倒地起身是瞬态。否则 NPC 一蹲下就换能力档、整组边重建（实测 buckets=4）
                 MaxSpeed = Mathf.Max(1f, Mathf.Min(body.legSpeedMult * body.maxSpeed * (body.forceWalk ? 0.5f : 1f),
                     body.maxSpeed * (1f + body.stimulantMultiplier))),
@@ -154,7 +156,7 @@ internal static class NpcTraversalSim
         public float RopeProgress, ClimbVel;
         /// <summary>上一步身体中心所在格的液体类型（= LiquidAffect.wasWater；非 0 时可随时起跳）。</summary>
         public byte Liquid;
-        /// <summary>蹲姿比例 crouchAmount（Body 3307-3318），决定碰撞盒高度与最大速度。</summary>
+        /// <summary>蹲姿比例 crouchAmount（Body 3674-3684），决定碰撞盒高度与最大速度。</summary>
         public float Crouch;
         /// <summary>最近一次抓的绳 id 与剩余冷却（Climbable.lastStartedClimbing 1.25s）。</summary>
         public int RopeBan;
@@ -234,7 +236,7 @@ internal static class NpcTraversalSim
         InLiquid = 256,
     }
 
-    // ───────────────────────── 液体（FluidManager.WaterInfo 267） ─────────────────────────
+    // ───────────────────────── 液体（FluidManager.WaterInfo 268） ─────────────────────────
 
     /// <summary>1 水 / 5 脏水：(0.6, 0.915)；2：(2, 0.8) 会浮起；3 油：(0.5, 0.75)；4：(1, 0.8)；6 烫：(3, 0.7) 且每秒皮肤 -50。</summary>
     public static (float buoyancy, float drag) LiquidCoeffs(byte type) => type switch
@@ -335,7 +337,7 @@ internal static class NpcTraversalSim
         float mx = input.X;
         bool wasSettled = s.Grounded && s.Vel.y <= 0.5f && s.Rope < 0;
 
-        // ── 绳索：HandlePhysics 3299 抓绳 / Jump 2383 离绳 / HandleClimbing 2635 爬绳 ──
+        // ── 绳索：HandlePhysics 3665 抓绳 / Jump 2675 离绳 / HandleClimbing 2941 爬绳 ──
         if (s.Rope < 0 && input.MoveY > 0.5f && s.JumpCooldown <= 0f && Ropes.Length > 0)
         {
             int idx = ClosestRope(s.Center, out float dist);
@@ -396,7 +398,7 @@ internal static class NpcTraversalSim
         // ── Body.Jump() ──
         if (input.Jump)
         {
-            // Body.Jump 2367：冷却未到直接 return；地面/土狼起跳与蹬墙互斥（if/else）
+            // Body.Jump 2655：冷却未到直接 return；地面/土狼起跳与蹬墙互斥（if/else）
             if (s.JumpCooldown > 0f) ev |= StepEvent.JumpRejected;
             else if (s.Grounded || s.TimeSinceGrounded <= CoyoteTime || s.Liquid != 0) // 2380：wasWater 时随时可跳（游泳）
             {
@@ -408,7 +410,7 @@ internal static class NpcTraversalSim
             }
             else
             {
-                // ── 蹬墙 Body.Jump() 2421-2474 ──
+                // ── 蹬墙 Body.Jump() 2713-2766 ──
                 bool canL = s.SinceSlidLeft < WallJumpWindow;
                 bool canR = s.SinceSlidRight < WallJumpWindow;
                 bool lastRight = s.LastJumpedOnRightWall;
@@ -418,7 +420,7 @@ internal static class NpcTraversalSim
                 else
                 {
                     float dir = canL ? 1f : -1f;
-                    s.LastJumpedOnRightWall = canR; // Body 2433
+                    s.LastJumpedOnRightWall = canR; // Body 2725
                     s.FirstWallJump = p.HasClimbingClaws;
                     s.JumpCooldown = JumpCooldown;
                     s.Vel = new Vector2(dir * p.JumpSpeed, p.JumpSpeed * p.JumpMult);
@@ -429,23 +431,31 @@ internal static class NpcTraversalSim
             }
         }
 
-        // ── 蹲姿（Body 3304-3318）：halfH < 0 = 自动，头顶被挡就蹲、有空才站起；脚底位置不随蹲姿变化 ──
+        // ── 蹲姿（Body 3670-3684 + NpcNativeSuppressor.HandlePhysics_Patch）──
+        // halfH < 0 = 跟随输入与地形：请求蹲姿（input.Crouch）或头顶被挡（ForcedCrouch）→ 蹲；
+        // 两者都不成立且站姿盒放得下 → 立刻站起。脚底位置不随蹲姿变化。
         if (halfH < 0f)
         {
-            float target = ForcedCrouch(s.Center) ? 1f : 0f;
-            float na = Mathf.Lerp(s.Crouch, target, Dt * CrouchLerpRate);
-            if (target > 0.5f && na < 0.999f && s.Crouch >= 0.999f) na = 1f;
-            if (na < s.Crouch)
+            if (input.Crouch || ForcedCrouch(s.Center))
             {
-                float nh = HalfHeightForCrouch(na);
-                if (Overlaps(s.Center, nh - StandHalfHeight, new Vector2(BodyHalfWidth + EdgeRadius, nh + EdgeRadius))) na = s.Crouch;
+                // 原生 HandlePhysics 每帧 lerp 一次（dt*6），抑制器 Postfix 为补偿 1 帧延迟再 lerp 一次：
+                // 请求蹲姿时每帧推进两次（约 0.2s 蹲满；单次 lerp 要 0.7s，NPC 运行时是前者）
+                float na = Mathf.Lerp(s.Crouch, 1f, Dt * CrouchLerpRate);
+                na = Mathf.Lerp(na, 1f, Dt * CrouchLerpRate);
+                if (na < 0.999f && s.Crouch >= 0.999f) na = 1f; // 已蹲满就不因 lerp 抖动回退
+                s.Crouch = na;
             }
-            s.Crouch = na;
-            halfH = HalfHeightForCrouch(na);
+            else if (s.Crouch > 0f
+                     && !Overlaps(s.Center, 0f, new Vector2(BodyHalfWidth + EdgeRadius, StandHalfHeight + EdgeRadius)))
+            {
+                // 抑制器：未请求蹲姿且头顶有空 → crouchAmount 直接归零（落地压蹲等瞬态同样被抹掉）
+                s.Crouch = 0f;
+            }
+            halfH = HalfHeightForCrouch(s.Crouch);
         }
         else s.Crouch = Mathf.Clamp01(2f * (1f - halfH / StandHalfHeight));
 
-        // ── FixedUpdate 速度修正 ── 蹲下时 actualMaxSpeed = Lerp(max, max*0.5, crouchAmount)（Body 542）
+        // ── FixedUpdate 速度修正 ── 蹲下时 actualMaxSpeed = Lerp(max, max*0.5, crouchAmount）（Body 589）
         float maxV = p.MaxSpeed * (1f - 0.5f * s.Crouch);
         float accel = p.MoveForce / p.Mass * Dt;
         if (s.Vel.x < maxV && mx > 0f) s.Vel.x += accel;
@@ -472,13 +482,13 @@ internal static class NpcTraversalSim
         if (p.LinearDrag > 0f) s.Vel *= 1f / (1f + Dt * p.LinearDrag);
 
         // ── 积分（轴分离）──
-        // Body 3318-3320：col.size.y = 5·(1-0.5a)，col.offset.y = -1.25a → 中心偏移 = halfH - 2.5（任意蹲姿比例 a 都成立）
+        // Body 3684-3686：col.size.y = 5·(1-0.5a)，col.offset.y = -1.25a → 中心偏移 = halfH - 2.5（任意蹲姿比例 a 都成立）
         float yOff = halfH - StandHalfHeight;
         float e = EdgeRadius;
         // 接触盒 = 核心盒 + edgeRadius（Box2D 多边形半径；实测站立中心 = 地面 + 2.59，核心半高 2.5 + 0.1）
         var half = new Vector2(BodyHalfWidth + e, halfH + e);
 
-        // TryStepUp（Body 2283），在 FixedUpdate 内、物理步进之前执行。
+        // TryStepUp（Body 2573），在 FixedUpdate 内、物理步进之前执行。
         bool wasGroundedForStep = s.Grounded;
         if (mx != 0f && (StepUp == StepUpMode.NativeRay || (StepUp == StepUpMode.GroundedRay && wasGroundedForStep)))
             TryStepUpNative(ref s, mx > 0f ? 1 : -1, yOff, halfH, half, ref ev);
@@ -515,7 +525,7 @@ internal static class NpcTraversalSim
             else s.Center = next;
         }
 
-        // ── 接地判定（HandleGroundedState 2833）──
+        // ── 接地判定（HandleGroundedState 3147）──
         // 整个碰撞盒向下 BoxCast edgeRadius+0.2，**与速度无关**：上升途中脚下擦到台沿也算 grounded
         // （此时地面钳速与地面阻尼生效）。"落地"事件另外要求 vy ≤ 0.5，避免把起跳擦边当成落地。
         // BoxCast 用核心尺寸（不含 edgeRadius）、距离 edge+0.2：相对接触面 = 核心宽度、向下 0.2。
@@ -525,7 +535,7 @@ internal static class NpcTraversalSim
         bool settled = s.Grounded && s.Vel.y <= 0.5f;
         if (settled && !wasSettled) ev |= StepEvent.Landed;
 
-        // ── 贴墙判定（HandleGroundedState 2834-2838）：核心盒左右 BoxCast edge+0.1 → 接触面外 0.1，sliding = 朝墙输入 && 命中 ──
+        // ── 贴墙判定（HandleGroundedState 3148-3152）：核心盒左右 BoxCast edge+0.1 → 接触面外 0.1，sliding = 朝墙输入 && 命中 ──
         const float wallReach = 0.1f;
         var wallHalf = new Vector2(wallReach * 0.5f, halfH);
         bool wallL = WorldGrid.BoxOverlapsSolid(s.Center + new Vector2(-half.x - wallReach * 0.5f, yOff), wallHalf);
@@ -533,7 +543,7 @@ internal static class NpcTraversalSim
         s.SlidingLeft = mx < 0f && wallL;
         s.SlidingRight = mx > 0f && wallR;
 
-        // ── 计时器（HandlePhysics 3266 / 3558）──
+        // ── 计时器（HandlePhysics 3632 / 3953）──
         s.SinceSlidLeft += Dt;
         s.SinceSlidRight += Dt;
         if (s.SlidingLeft) s.SinceSlidLeft = 0f;
@@ -558,7 +568,7 @@ internal static class NpcTraversalSim
     public static float EdgeRadius { get; private set; } = 0.02f;
 
     /// <summary>
-    /// Body.TryStepUp 2283 的网格版：
+    /// Body.TryStepUp 2573 的网格版：
     ///   脚底中心沿 moveDir 水平射线，长 size.x/2 + 5·edgeRadius；命中墙面后
     ///   从 (命中点 + 0.5·dir, 脚底+1) 向上 size.y 必须无遮挡，向下 1 格找到台面，
     ///   位移 = (命中距离 - size.x/2, 台面 - 脚底 + 0.1)，保留水平速度、不改竖直速度。
@@ -572,11 +582,11 @@ internal static class NpcTraversalSim
     /// <summary>simcheck 第三轮 A/B：NativeRay 在 walkoff/jump/蹬墙三组的落点误差 p90 都最低（1.50 / 6.10 / 11.16）。</summary>
     public static StepUpMode StepUp = StepUpMode.NativeRay;
 
-    /// <summary>蹲姿比例 a ∈ [0,1] 对应的核心半高（Body 3318）。</summary>
+    /// <summary>蹲姿比例 a ∈ [0,1] 对应的核心半高（Body 3684）。</summary>
     public static float HalfHeightForCrouch(float a) => StandHalfHeight * (1f - 0.5f * Mathf.Clamp01(a));
 
     /// <summary>
-    /// Body 3304：站姿核心盒上半部（中心 +1.25、尺寸 1.6×2.5）与地形重叠 → 强制 crouching。
+    /// Body 3670：站姿核心盒上半部（中心 +1.25、尺寸 1.6×2.5）与地形重叠 → 强制 crouching。
     /// NPC 没有玩家输入复位，NpcNativeSuppressor 只在头顶有空时才把 crouching 置回 false，所以这就是蹲/站的判据。
     /// </summary>
     public static bool ForcedCrouch(Vector2 center)
@@ -586,7 +596,7 @@ internal static class NpcTraversalSim
     private const float CrouchLerpRate = 6f; // crouchAmount = Lerp(.., target, dt*6)
 
     /// <summary>
-    /// Body.TryStepUp 2283 的网格版（坐标以接触盒为准；原生射线起点是核心盒底 = 接触面 + edge）：
+    /// Body.TryStepUp 2573 的网格版（坐标以接触盒为准；原生射线起点是核心盒底 = 接触面 + edge）：
     ///   沿 moveDir 水平射线，长 size.x/2 + 5·edge（从中心起）；命中墙面后
     ///   从 (命中点 + 0.5·dir, 核心底+1) 向上 size.y 必须无遮挡，向下 1 格找到台面；
     ///   位移 = (贴到墙面, 台面 + 0.1 - 核心底)，保留水平速度、不改竖直速度。
@@ -709,7 +719,7 @@ internal static class NpcTraversalSim
     public const float GenMaxImpact = 3.6f;
 
     /// <summary>
-    /// 落地风险模型（Limb.ImpactDamage 379，force ≈ 落地 |vy|，比值 r = force / body.jumpSpeed）：
+    /// 落地风险模型（Limb.ImpactDamage 506，force ≈ 落地 |vy|，比值 r = force / body.jumpSpeed）：
     ///   r ≤ 1            无伤
     ///   r &gt; 1            肌肉 -force*0.33/armor，疼痛 +force*0.4/armor（必然发生）
     ///   r &gt; U(1.55,4.4)   皮肤 -force*0.33/armor（肌肉 &lt;50 时阈值 ×0.632）；r &gt; 2.6 时附带出血

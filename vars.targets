@@ -1,7 +1,7 @@
 ﻿<Project>
   <PropertyGroup>
     <!-- Set this to the game's main folder -->
-    <BaseGamePath>E:/SteamLibrary/steamapps/common/Casualties Unknown</BaseGamePath>
+    <BaseGamePath>M:/SteamLibrary/steamapps/common/Casualties Unknown</BaseGamePath>
     <BepInExDir>$(BaseGamePath)/BepInEx</BepInExDir>
     <GameAssembliesDir>$(BaseGamePath)/CasualtiesUnknown_Data/Managed</GameAssembliesDir>
     <PluginDirName>CUMoreNpcMod</PluginDirName>

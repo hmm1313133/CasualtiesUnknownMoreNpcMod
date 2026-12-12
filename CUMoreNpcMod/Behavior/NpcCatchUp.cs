@@ -15,7 +15,7 @@ namespace CUMoreNpcMod.Behavior;
 /// ③ 确认期内没有通过正常奔跑追回至少 6 格
 /// ④ 非战斗状态（由调用方保证：仅 Follow/Idle 状态调用本类）
 /// ⑤ NPC 可移动：IsMobile = conscious && standing && shock&lt;=10 && legSpeedMult&gt;0.01
-///    （与 Body.cs:3005 ragdoll 条件、:1938 起身条件同源；昏迷/倒地/休克/断腿不传送，
+///    （与 Body.cs:3357 ragdoll 条件、:2125 起身条件同源；昏迷/倒地/休克/断腿不传送，
 ///     状态恢复后自然可重新确认）
 /// ⑥ 距上次成功评估 ≥30s；落点失败后 3s 再试
 /// ⑦ 玩家存活且意识清醒

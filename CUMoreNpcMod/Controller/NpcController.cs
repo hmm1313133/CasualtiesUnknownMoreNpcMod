@@ -519,7 +519,7 @@ public sealed class NpcController : MonoBehaviour, INpcCommandTarget
 
     /// <summary>
     /// 掉落全部物品：手持物品（武器弹药/耐久随物品保留）+ 穿戴装备 + 按类型杂物表。
-    /// 用原生 DropItem/DropWearable 解除父级落地（Body.cs:1727/1814），
+    /// 用原生 DropItem/DropWearable 解除父级落地（Body.cs:1861/1985），
     /// 尸体 30s 清理不影响掉落物（独立 GameObject，父级已解除）。
     /// 死亡时由 OnNpcDeath 调用；投降 Raider 被搜身时由 NpcCommandMenu 调用（P3）。
     /// </summary>

@@ -52,9 +52,13 @@ internal static class NavBench
     private static Job? _job;
     public static bool Running => _job != null;
 
+    /// <summary>报告行回调（NpcAutoTest 用它把 bench 输出收进自动测试报告）。</summary>
+    public static Action<string>? OnEcho;
+
     public static void Echo(string msg)
     {
         Plugin.Log.LogInfo($"[NavBench] {msg}");
+        try { OnEcho?.Invoke(msg); } catch { }
         try { ConsoleScript.instance?.Alert(msg); } catch { }
     }
 

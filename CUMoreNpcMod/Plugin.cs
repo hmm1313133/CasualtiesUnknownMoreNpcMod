@@ -83,6 +83,10 @@ public sealed class Plugin : BaseUnityPlugin
         CUMoreNpcMod.Behavior.SurfaceNavigator.Enabled = Config.Bind("Pathfinding", "InputSequencePlanner", true,
             "路径跟随使用输入序列规划器（规划逐帧操作脚本，执行层回放）。关闭则使用旧的反应式管线。控制台 npcnav on/off 可临时切换。").Value;
 
+        // 起跳窗口求解：关闭=线性扫描（每侧最多 10 次回放，窗口保证连续）；开启=指数探测 + 二分（省回放，但窗口内部可能出现未校验的失败点）
+        CUMoreNpcMod.Behavior.ManeuverGen.BinaryWindow = Config.Bind("Pathfinding", "WindowBinarySearch", false,
+            "起跳窗口用指数探测+二分求解（省建边回放次数）。关闭则用线性扫描。开启后请用 npcnav stats 对比边落点成功率、npcnav bench 看 window 阶段耗时。").Value;
+
         // 行为层任务仲裁器（档位 + 护盾 + 抢占退出 + 超时）。关闭后 Raider/Companion 回到旧的优先级链/FSM，便于对比
         TaskArbiterEntry = Config.Bind("Behavior", "TaskArbiter", true,
             "Raider/伙伴使用任务仲裁器决策。关闭则使用旧的优先级链与状态机。控制台 npcai arbiter on/off 可临时切换。");
@@ -245,6 +249,7 @@ public sealed class Plugin : BaseUnityPlugin
         _updateNotifier?.Tick();
         _debugHotkeys?.Tick();
         NavBench.Tick();
+        NpcAutoTest.Tick();
         if (!NavBench.Running) CUMoreNpcMod.Behavior.SurfacePrewarm.Tick();
         NpcCommandMenu.Tick();
         NpcSettingMenu.Tick();

@@ -10,7 +10,7 @@ namespace CUMoreNpcMod.Behavior;
 /// 参考游戏原生 SpiderHandler 的检测模式（OverlapCircle + Linecast）。
 ///
 /// 泛化内容：
-/// - 动物扫描：0.25s 节流 OverlapCircleAll（Descriptor/Body/Limb 层，与 TurretScript.Shoot:129
+/// - 动物扫描：0.25s 节流 OverlapCircleAll（Descriptor/Body/Limb 层，与 TurretScript.Shoot:134
 ///   可命中动物的层一致，排除 Ground 避免命中 tilemap 复合碰撞体），
 ///   过滤 BuildingEntity.animal 且 health>=0.5f（存活阈值与 BuildingEntity.Update:83 一致）。
 /// - 敌对 NPC 扫描：NpcController.Instances 中 Hostile 个体（Friendly 护卫用）。
@@ -312,10 +312,10 @@ public sealed class NpcCombatHandler
 
     /// <summary>
     /// 尝试射击目标点（NPC_REDESIGN §3.2）。
-    /// 复用 TurretScript.Shoot（public static，TurretScript.cs:127）：
+    /// 复用 TurretScript.Shoot（public static，TurretScript.cs:132）：
     /// - ignoreBody=false 才能伤害玩家 Body（原生 GunScript.Fire 传 true 是因为单机只有玩家自己）；
     /// - 枪口取胸口+方向×1.2 前移出自身碰撞体（Shoot 的 ignoreTrans 只跳过精确 transform，
-    ///   挡不住自身 limb，见 TurretScript.cs:147）；
+    ///   挡不住自身 limb，见 TurretScript.cs:152）；
     /// - doTinnitus=false（与原生 GunScript.Fire:284 一致）。
     /// 返回 true=本帧执行了射击或处于射击流程（换弹/点射停火中），false=无法射击。
     /// </summary>

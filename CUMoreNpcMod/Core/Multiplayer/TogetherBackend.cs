@@ -15,12 +15,12 @@ namespace CUMoreNpcMod.Core.Multiplayer;
 /// 只有 <see cref="NpcKrokMpCompat"/> 在确认 Together 程序集已加载后才会调用本类；
 /// 未安装 Together 时本类的方法体永远不会被 JIT，因此不会触发程序集加载失败。
 ///
-/// 已对照 _decompiled_together 核实的语义：
-/// - Net.IsRunning / Multiplayer.IsNetworkActiveAndIsServer/Client/WorldGenerated（Multiplayer.cs:974-1016）；
-/// - NetBody.CreateNewNPC(pos, name, null) 仅服务器可调，客户端经 SyncBody 复制（NetBody.cs:863, SyncBody.cs:345）；
+/// 已对照 _decompiled_together（Together 5.5.8 反编译）核实的语义：
+/// - Net.IsRunning / Multiplayer.IsNetworkActiveAndIsServer/Client/WorldGenerated（Multiplayer.cs:1004-1047）；
+/// - NetBody.CreateNewNPC(pos, name, null) 仅服务器可调，客户端经 SyncBody 复制（NetBody.cs:1966, SyncBody.cs:417-426）；
 /// - NetBody.DestroyNPC(NetBody) → OnDestroy → syncBody.Destroy() → 客户端 SyncBody.OnDestroy 跟随销毁；
-/// - SyncBody.Update 只为 IsLocal 身体写同步变量（SyncBody.cs:473），服务器 NPC 需要本后端代写；
-/// - NetBody.FixedUpdate 对超过 55ms 未收到同步包的非本地身体清零 moveDir（NetBody.cs:1220）；
+/// - SyncBody.Update 只为 IsLocal 身体写同步变量（SyncBody.cs:677-684），服务器 NPC 需要本后端代写；
+/// - NetBody.FixedUpdate 对超过 55ms 未收到同步包的非本地身体清零 moveDir（NetBody.cs:2386）；
 /// - Together 不同步 NPC 名字（客户端为 bot_&lt;id&gt;），类型/皮肤/显示名走本 Mod 快照包；
 /// - 自定义消息：Multiplayer.RegisterCustomServer/ClientReceiver + CreateNamedWriter（消息号 70 通道）。
 /// </summary>

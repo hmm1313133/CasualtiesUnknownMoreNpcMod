@@ -19,7 +19,7 @@ public static class NpcPathfinder
 {
     // ─── 常量 ───
     // Fix 7.3: MaxJumpHeight静态常量已移除，跳跃窗口改由GetMaxJumpDy按vy²/2g动态计算
-    // v4: 10 -> 36。反编译Body.OnCollisionEnter2D:2963：坠落Ragdoll阈值是
+    // v4: 10 -> 36。反编译Body.OnCollisionEnter2D:2273：坠落Ragdoll阈值是
     // max(actualJumpSpeed*2, jumpSpeed*1.5)=52格/s（对应自由落体约138格），
     // 36格落差落地速度仅~26.6（≈jumpSpeed，Limb.ImpactDamage的伤害阈值），安全。
     // 注意：该常量只有在 v4.2 修好 CanDropBetween 的"起点列=站立平台"缺陷后
@@ -1657,7 +1657,7 @@ public static class NpcPathfinder
 
     /// <summary>
     /// 为攀爬绳添加Climb上行/下行边。v3.1: 下行改为沿绳下爬（原生HandleClimbing
-    /// moveDir.y&lt;0即下降，Body.cs:2655），不再无条件Drop；短绳仍保留Drop作为
+    /// moveDir.y&lt;0即下降，Body.cs:2962），不再无条件Drop；短绳仍保留Drop作为
     /// 更快备选，长绳（超过安全下落深度）只能沿绳下。
     /// </summary>
     private static void BuildClimbableEdges(WaypointGraph graph, in TerrainBitmap bitmap,
@@ -3089,7 +3089,7 @@ public static class NpcPathfinder
     // ─── 物理参数获取 ───
     /// <summary>
     /// Fix 7.3: 统一重力来源。游戏未重写Physics2D.gravity（反编译全库无赋值），
-    /// NPC的endedJump恒为false -> gravityScale恒=1（Body.cs:2556），跳跃全程使用此重力。
+    /// NPC的endedJump恒为false -> gravityScale恒=1（Body.cs:2863），跳跃全程使用此重力。
     /// </summary>
     private static float GetGravity()
     {
@@ -3099,7 +3099,7 @@ public static class NpcPathfinder
 
     /// <summary>
     /// Fix 7.3: 动态跳跃高度窗口。maxDy = floor(vy²/2|g|) - 1格安全余量，clamp[1,MaxJumpRise]。
-    /// v4: 上限 6 -> 12。反编译确认NPC恒全高跳（endedJump不会被原生设置，见Body.FixedUpdate:2556），
+    /// v4: 上限 6 -> 12。反编译确认NPC恒全高跳（endedJump不会被原生设置，见Body.FixedUpdate:2863），
     /// jumpSpeed=26时理论跳高约34格；旧上限6把7~12格的平台跳跃全判成不可达。
     /// 天花板撞头风险由TrajectoryClearBlocks的5格盒体扫掠兜住（会拒绝顶不住的跳跃）。
     /// 受伤/超重NPC的actualJumpSpeed下降时窗口自动收缩。
@@ -3957,7 +3957,7 @@ public sealed class NpcPathFollower
         _lastPos = pos;
 
         // v3.1: 绳端处理。原生HandleClimbing到端点只会把progress钳住不动
-        // （Body.cs:2664-2667），不会自动StopClimbing；而路点锚点可能离绳端
+        // （Body.cs:2971-2974），不会自动StopClimbing；而路点锚点可能离绳端
         // 1-2格（FindNearestStandable的3格搜索），dist<1.2可能永远不成立
         // -> NPC挂在绳端不跳，直到TIMEOUT。这里用climbableProgress直接判断绳端：
         // 上爬到底跳离绳索，下爬到底主动脱绳并推进。
@@ -4348,7 +4348,7 @@ public sealed class NpcPathFollower
         // v4.1: 顺序修正——必须先设 moveDir 再 Jump()（currentClimbable 仍在，走原生
         // 绳分支：StopClimbing + 水平速度 + jumpCooldown=0.25 + 装备跳跃倍率），
         // 之后再用更强的水平速度覆盖 x、保留 Jump() 的 y 速度。旧版先 StopClimbing
-        // 会让 Jump() 落到蹬墙分支（Body.Jump:2423 无墙时直接 return），丢失全部原生
+        // 会让 Jump() 落到蹬墙分支（Body.Jump:2715 无墙时直接 return），丢失全部原生
         // 语义，只能靠手写速度兜底，且漏了 endedJump 的短跳残留清除。
         var ropeBefore = _body.currentClimbable;
         _body.moveDir = new Vector2(exitDir, 0f);
@@ -4375,9 +4375,9 @@ public sealed class NpcPathFollower
 
     /// <summary>
     /// Fix 4.1: 攀爬绳执行。
-    /// currentClimbable==null时：设moveDir.y触发原生StartClimbing（Body.cs:3299）
+    /// currentClimbable==null时：设moveDir.y触发原生StartClimbing（Body.cs:3665）
     /// currentClimbable!=null时：原生HandleClimbing按moveDir.y正负决定上/下爬
-    /// （Body.cs:2655: moveDir.y*12*legSpeedMult，负值即沿绳下降）。
+    /// （Body.cs:2962: moveDir.y*12*legSpeedMult，负值即沿绳下降）。
     /// v3.1: 同一PathAction.Climb按目标在上/下自动决定方向，A*可以规划"沿绳下降"
     /// 而不是只能Drop。
     /// </summary>
@@ -4438,7 +4438,7 @@ public sealed class NpcPathFollower
 
     /// <summary>
     /// v5.4: 头顶净空判定——只问"头顶之上是否有东西"，用于姿态（蹲/站）决策。
-    /// 与原生 Body.HandlePhysics:3304 同源（判断"要不要蹲"用的是上半身净空），
+    /// 与原生 Body.HandlePhysics:3670 同源（判断"要不要蹲"用的是上半身净空），
     /// 但把探测盒收到身体中段宽度、抬到头顶之上：这样贴墙/贴坡时侧面的墙不算数，
     /// 只有真正的低矮天花板才算"站不起来"。
     /// 旧版直接复用 HasStandingClearance（整个身体盒无碰撞），在低顶隧道里永远返回

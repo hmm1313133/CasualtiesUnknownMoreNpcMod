@@ -79,7 +79,7 @@ F10 切换详细日志。
 ## 已知问题
 
 - 寻路 v4（统一查询入口、空闲预建边）刚合入，尚未长时间验证。如出现异常可先关闭 `InputSequencePlanner`。
-- 11 月底的运行日志显示，Together 5.5.5 在 1.0.2 上有两个补丁未能应用（MovementCourse、FixChunkHashes），5.5.8 是否修复尚未验证。
+- 11 月底的运行日志显示，Together 5.5.5 在 1.0.2 上有两个补丁未能应用（MovementCourse、FixChunkHashes）。5.5.8 程序集里这两个补丁类型都在（`Together.MovementCourse_Start_MultiplayerPatch`、`KrokV5Optimization.FixChunkHashes`），但补丁能否成功应用仍需游戏内验证。
 - 同伴的拥抱动作直接写入玩家身体，联机下不同步。
 - 游戏内自动更新此前指向的仓库地址有误，现已改为本仓库；由于尚未发布 release，更新提示暂时不会触发。
 

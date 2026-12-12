@@ -29,7 +29,7 @@ internal static class WorldGrid
     /// </summary>
     public const float StandToCenterY = 2.1f;
     /// <summary>
-    /// 站姿需要的净空格数：接触盒高 5.2 &gt; 5，且 Body 3304 用核心盒上半部检测强制蹲下
+    /// 站姿需要的净空格数：接触盒高 5.2 &gt; 5，且 Body 3670 用核心盒上半部检测强制蹲下
     /// （站立时核心顶 = 地面 + 5.1），所以 5 格高的通道里会被强制蹲下，站立需要 6 格。
     /// </summary>
     public const int StandClearance = 6;

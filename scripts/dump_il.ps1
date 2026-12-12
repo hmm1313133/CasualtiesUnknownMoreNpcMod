@@ -3,8 +3,8 @@ param(
     [string]$MethodName = 'HandleInput',
     [string]$FindString = ''
 )
-Add-Type -Path 'E:/SteamLibrary/steamapps/common/Casualties Unknown/BepInEx/core/Mono.Cecil.dll'
-$asm = [Mono.Cecil.AssemblyDefinition]::ReadAssembly('E:/SteamLibrary/steamapps/common/Casualties Unknown/CasualtiesUnknown_Data/Managed/Assembly-CSharp.dll')
+Add-Type -Path 'M:/SteamLibrary/steamapps/common/Casualties Unknown/BepInEx/core/Mono.Cecil.dll'
+$asm = [Mono.Cecil.AssemblyDefinition]::ReadAssembly('M:/SteamLibrary/steamapps/common/Casualties Unknown/CasualtiesUnknown_Data/Managed/Assembly-CSharp.dll')
 
 function Format-Instr($i) {
     $op = $i.Operand

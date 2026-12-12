@@ -2,8 +2,8 @@ param(
     [string]$TypeName,
     [string]$MethodName
 )
-Add-Type -Path 'E:/SteamLibrary/steamapps/common/Casualties Unknown/BepInEx/core/Mono.Cecil.dll'
-$asm = [Mono.Cecil.AssemblyDefinition]::ReadAssembly('E:/SteamLibrary/steamapps/common/Casualties Unknown/CasualtiesUnknown_Data/Managed/Assembly-CSharp.dll')
+Add-Type -Path 'M:/SteamLibrary/steamapps/common/Casualties Unknown/BepInEx/core/Mono.Cecil.dll'
+$asm = [Mono.Cecil.AssemblyDefinition]::ReadAssembly('M:/SteamLibrary/steamapps/common/Casualties Unknown/CasualtiesUnknown_Data/Managed/Assembly-CSharp.dll')
 $t = $asm.MainModule.Types | Where-Object { $_.Name -eq $TypeName }
 foreach ($m in $t.Methods) {
     if ($m.Name -like $MethodName) {

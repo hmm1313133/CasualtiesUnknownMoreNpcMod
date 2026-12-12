@@ -84,7 +84,7 @@ public static class NpcTargeting
     public static bool IsAnimalAlive(BuildingEntity? b) => b != null && b.animal && b.health >= 0.5f;
 
     /// <summary>
-    /// 对动物造成近战伤害。模式与 TurretScript.Shoot 的动物分支一致（TurretScript.cs:151-158）：
+    /// 对动物造成近战伤害。模式与 TurretScript.Shoot 的动物分支一致（TurretScript.cs:163-168）：
     /// 扣 health → SendMessage("AnimalHit") → 血液音效 → 伤害数字。
     /// 死亡（health&lt;0.5f）由 BuildingEntity.Update 下一帧自动处理（AnimalDeath + 掉落）。
     /// </summary>

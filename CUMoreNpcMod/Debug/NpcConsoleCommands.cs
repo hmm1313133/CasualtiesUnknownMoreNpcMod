@@ -61,12 +61,12 @@ public static class NpcConsoleCommands
 
         TryRegister("npcnav", () => new Command(
             "npcnav",
-            "Input-sequence planner: npcnav [stats|on|off|clear|bench [radius] [maxSpans] [warm]|bench stop|simcheck on [all]|simcheck off|report|reset]. (CUMoreNpcMod)",
+            "Input-sequence planner: npcnav [stats|on|off|clear|bench [radius] [maxSpans] [warm]|bench stop|simcheck on [all]|simcheck off|report|reset|autotest start [phaseMinutes] [benchRadius] [maxSpans]|autotest stop|status|report]. (CUMoreNpcMod)",
             NavCmd,
             new Dictionary<int, List<string>>
             {
-                { 0, new List<string> { "stats", "on", "off", "clear", "bench", "simcheck" } },
-                { 1, new List<string> { "on", "off", "report", "reset", "stop", "0", "1", "2" } },
+                { 0, new List<string> { "stats", "on", "off", "clear", "bench", "simcheck", "autotest" } },
+                { 1, new List<string> { "on", "off", "report", "reset", "stop", "start", "status", "0", "1", "2" } },
             },
             ("string action", "Optional: stats (default), on, off, clear, bench, simcheck"),
             ("string arg", "bench: chunk radius or stop; simcheck: on/off/report/reset"),
@@ -287,6 +287,20 @@ public static class NpcConsoleCommands
                 Behavior.NpcPathfinder.ClearAllCaches();
                 Echo("Pathfinding caches cleared (WorldGrid, SurfaceGraph, legacy caches)");
                 return;
+            case "autotest":
+                NpcAutoTest.Handle(args.Skip(1).ToArray());
+                return;
+            case "dumpmap":
+            {
+                // npcnav dumpmap [路径]：导出整层地形（方块/属性/液体/绳索/建筑碰撞体）给离线沙盒
+                try
+                {
+                    var p = MapDump.Write(args.Length > 1 ? args[1] : null);
+                    Echo($"地图已导出：{p}（绳索 {MapDump.LastRopes}，Climbable {MapDump.LastClimbables}，其中未激活 {MapDump.LastInactiveRopes}，建筑碰撞体 {MapDump.LastBuildings}）");
+                }
+                catch (Exception ex) { Echo($"导出失败：{ex.Message}"); }
+                return;
+            }
             case "dump":
             {
                 // npcnav dump [halfWidth=30] [halfHeight=18]
@@ -337,6 +351,13 @@ public static class NpcConsoleCommands
         Echo($"planner={(Behavior.SurfaceNavigator.Enabled ? "ON" : "OFF")} chunks={Behavior.SurfaceGraph.ChunkCount} buckets={Behavior.SurfaceGraph.BucketCount} ropes={Behavior.NpcTraversalSim.Ropes.Length}");
         Echo($"maneuvers: launched={launches} landedOnTarget={ok} ({rate:F0}%) wrongSpan={Behavior.SurfaceGraph.StatWrongSpan} aborted={Behavior.SurfaceGraph.StatAborted} recovered={Behavior.SurfaceGraph.StatRecovered} rejected={Behavior.SurfaceGraph.StatRejected}");
         Echo($"invalidation: cellChanges={Behavior.SurfaceGraph.StatCellChanges} edgeListsDropped={Behavior.SurfaceGraph.StatEdgeListsDropped} dynamic={Behavior.SurfaceGraph.StatDynamicInvalidations} chunkRebuilds={Behavior.SurfaceGraph.StatChunkRebuilds} spansReused={Behavior.SurfaceGraph.StatSpansReused} maxStep={Behavior.ManeuverGen.StatMaxStepMs:F1}ms");
+        var wl = Behavior.SurfaceGraph.ByLaunchSpan;
+        var wt = Behavior.SurfaceGraph.ByLandSpan;
+        string WidthLine(Behavior.SurfaceGraph.WidthCounters c) => string.Join(" ", Enumerable.Range(0, Behavior.SurfaceGraph.WidthBucketCount)
+            .Where(i => c.Launches[i] > 0 || c.Success[i] > 0 || c.WrongSpan[i] > 0 || c.Aborted[i] > 0)
+            .Select(i => $"{Behavior.SurfaceGraph.WidthBucketName(i)} launched={c.Launches[i]} ok={c.Success[i]} wrong={c.WrongSpan[i]} aborted={c.Aborted[i]}"));
+        Echo($"by launch span width: {WidthLine(wl)}");
+        Echo($"by land span width: {WidthLine(wt)}");
         int builds = Behavior.SurfaceGraph.StatEdgeBuilds;
         Echo($"edge builds={builds} sims={Behavior.SurfaceGraph.StatSims} total={Behavior.SurfaceGraph.StatEdgeBuildMs:F0}ms avg={(builds > 0 ? Behavior.SurfaceGraph.StatEdgeBuildMs / builds : 0):F2}ms/span");
         Echo($"prewarm built={Behavior.SurfacePrewarm.StatBuilt} ({Behavior.SurfacePrewarm.StatMs:F0}ms, max slice {Behavior.SurfacePrewarm.StatMaxSliceMs:F1}ms) queued={Behavior.SurfacePrewarm.QueueRemaining} skippedFanOuts={Behavior.ManeuverGen.StatSkippedFanOuts}");
