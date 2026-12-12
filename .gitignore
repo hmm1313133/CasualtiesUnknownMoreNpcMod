@@ -24,3 +24,20 @@
 # 仍然排除构建产物
 CUMoreNpcMod/bin/
 CUMoreNpcMod/obj/
+
+# 离线寻路沙盒：源码、脚本与真实地图导出入库；构建产物与仿真产物不入库
+!sandbox/
+!sandbox/NavSandbox.csproj
+!sandbox/README.md
+!sandbox/*.ps1
+!sandbox/Map/
+!sandbox/Map/**
+!sandbox/Run/
+!sandbox/Run/**
+!sandbox/Shims/
+!sandbox/Shims/**
+!sandbox/maps/
+!sandbox/maps/**
+sandbox/bin/
+sandbox/obj/
+sandbox/out_*/
